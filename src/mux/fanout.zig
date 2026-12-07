@@ -346,3 +346,306 @@ test "MuxFanout isolates single local sink failure while preserving healthy sibl
     try std.testing.expectEqual(@as(u64, 3), fanout.sinkStats(0).packets_written);
     try std.testing.expectEqual(@as(u64, 0), fanout.sinkStats(1).packets_written);
 }
+
+// Reachable-RTMP fan-out scenarios (issue #7 acceptance): real FFmpeg listeners receive the
+// streams, so delivery is verified by the receiver's own frame count, not by sink counters.
+
+const ffmpeg_bin = "/usr/bin/ffmpeg";
+const first_rtmp_port: u16 = 19431;
+const warmup_packets: usize = 10;
+
+fn ffmpegAvailable() bool {
+    return c.access(ffmpeg_bin, c.X_OK) == 0;
+}
+
+fn sleepMs(ms: i64) void {
+    const ts = c.struct_timespec{ .tv_sec = @divTrunc(ms, 1000), .tv_nsec = @rem(ms, 1000) * 1_000_000 };
+    _ = c.nanosleep(&ts, null);
+}
+
+/// Payload that starts with a valid IDR NAL so FFmpeg's H.264 parser can resolve stream dimensions.
+fn idrPayload(comptime n: usize) [n]u8 {
+    @setEvalBranchQuota(100_000);
+    var buf: [n]u8 = @splat(0x55);
+    const prefix = [_]u8{ 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0 };
+    for (prefix, 0..) |b, i| buf[i] = b;
+    return buf;
+}
+
+const burst_payload: [16 * 1024]u8 = idrPayload(16 * 1024);
+
+fn tmpPath(dir: []const u8, name: []const u8) ![:0]u8 {
+    const joined = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ dir, name });
+    defer std.testing.allocator.free(joined);
+    return std.testing.allocator.dupeSentinel(u8, joined, 0);
+}
+
+fn rtmpUrl(port: u16, name: []const u8) ![]u8 {
+    return std.fmt.allocPrint(std.testing.allocator, "rtmp://127.0.0.1:{d}/live/{s}", .{ port, name });
+}
+
+fn spawnReceiver(io: std.Io, url: []const u8, log_path: []const u8) !std.process.Child {
+    const cmd = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "exec {s} -hide_banner -loglevel info -listen 1 -i {s} -c copy -f null - 2> {s}",
+        .{ ffmpeg_bin, url, log_path },
+    );
+    defer std.testing.allocator.free(cmd);
+    return std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", cmd },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+}
+
+/// SIGKILL first: std's kill only requests termination, which a SIGSTOPped receiver never handles.
+fn killReceiver(io: std.Io, child: *std.process.Child) void {
+    if (child.id) |pid| {
+        std.posix.kill(pid, .KILL) catch |err| std.log.debug("receiver SIGKILL: {s}", .{@errorName(err)});
+    }
+    child.kill(io);
+}
+
+fn readLog(path: [:0]const u8, buf: []u8) []const u8 {
+    const fd = c.open(path.ptr, c.O_RDONLY);
+    if (fd < 0) return buf[0..0];
+    defer _ = c.close(fd);
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = c.read(fd, &buf[len], buf.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    return buf[0..len];
+}
+
+/// Parse the last `frame=<n>` progress counter that FFmpeg printed to the receiver log.
+fn framesReceived(path: [:0]const u8) ?u64 {
+    var buf: [64 * 1024]u8 = undefined;
+    const text = readLog(path, &buf);
+    const marker = "frame=";
+    const idx = std.mem.lastIndexOf(u8, text, marker) orelse return null;
+    var start = idx + marker.len;
+    while (start < text.len and text[start] == ' ') start += 1;
+    var end = start;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    return std.fmt.parseInt(u64, text[start..end], 10) catch null;
+}
+
+/// Wait (bounded) until the receiver printed its final summary, i.e. it saw EOF and flushed.
+fn waitForSummary(path: [:0]const u8) void {
+    var buf: [64 * 1024]u8 = undefined;
+    var attempt: usize = 0;
+    while (attempt < 60) : (attempt += 1) {
+        if (std.mem.indexOf(u8, readLog(path, &buf), "Lsize=") != null) return;
+        sleepMs(100);
+    }
+}
+
+fn sendBurst(fanout: *MuxFanout, base_pts: i64, count: usize, gap_ms: i64) !void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const pts = base_pts + @as(i64, @intCast(i)) * 33;
+        const vpkt = try sink.buildTestPacket(.{ .data = &burst_payload, .pts = pts, .duration = 33, .key = i % 5 == 0 });
+        var vholder: ?*c.AVPacket = vpkt;
+        defer c.av_packet_free(&vholder);
+        try fanout.writeVideoPacket(vpkt);
+
+        const apkt = try sink.buildTestPacket(sink.testAudioSpecs(pts * 48)[0]);
+        var aholder: ?*c.AVPacket = apkt;
+        defer c.av_packet_free(&aholder);
+        try fanout.writeAudioPacket(apkt);
+
+        if (gap_ms > 0) sleepMs(gap_ms);
+    }
+}
+
+const Scenario = enum { delivery, disconnect, stall };
+
+const ScenarioPlan = struct { count: usize, gap_ms: i64 };
+
+fn planFor(scenario: Scenario) ScenarioPlan {
+    return switch (scenario) {
+        .delivery => .{ .count = 10, .gap_ms = 20 },
+        .disconnect => .{ .count = 60, .gap_ms = 25 },
+        .stall => .{ .count = 1000, .gap_ms = 10 },
+    };
+}
+
+const ScenarioResult = struct {
+    video_sent: u64,
+    stats: [3]sink.MuxStats,
+    failed: usize,
+    frames_a: ?u64,
+    frames_b: ?u64,
+};
+
+fn freeCodec(ctx: *c.AVCodecContext) void {
+    var opt: ?*c.AVCodecContext = ctx;
+    c.avcodec_free_context(&opt);
+}
+
+const TestCodecs = struct {
+    video: *c.AVCodecContext,
+    audio: *c.AVCodecContext,
+
+    fn init() !TestCodecs {
+        const video = try sink.allocTestH264Context(true);
+        errdefer freeCodec(video);
+        const audio = try sink.allocTestAacContext();
+        return .{ .video = video, .audio = audio };
+    }
+
+    fn deinit(self: *TestCodecs) void {
+        freeCodec(self.video);
+        freeCodec(self.audio);
+    }
+};
+
+/// Temp directory, archive path, receiver log paths and RTMP URLs for one scenario.
+const RtmpPaths = struct {
+    dir: [:0]u8,
+    mp4: [:0]u8,
+    log_a: [:0]u8,
+    log_b: [:0]u8,
+    url_a: []u8,
+    url_b: []u8,
+
+    fn init(port_base: u16) !RtmpPaths {
+        const alloc = std.testing.allocator;
+        var tpl = "/tmp/wlrec-rtmp-fanout-XXXXXX".*;
+        const dir_ptr = c.mkdtemp(&tpl[0]) orelse return error.TempDirFailed;
+        const dir = try alloc.dupeSentinel(u8, std.mem.span(dir_ptr), 0);
+        errdefer alloc.free(dir);
+        const mp4 = try tmpPath(dir, "archive.mp4");
+        errdefer alloc.free(mp4);
+        const log_a = try tmpPath(dir, "a.log");
+        errdefer alloc.free(log_a);
+        const log_b = try tmpPath(dir, "b.log");
+        errdefer alloc.free(log_b);
+        const url_a = try rtmpUrl(port_base, "a");
+        errdefer alloc.free(url_a);
+        const url_b = try rtmpUrl(port_base + 1, "b");
+        return .{ .dir = dir, .mp4 = mp4, .log_a = log_a, .log_b = log_b, .url_a = url_a, .url_b = url_b };
+    }
+
+    fn deinit(self: *RtmpPaths) void {
+        const alloc = std.testing.allocator;
+        for ([_][:0]const u8{ self.mp4, self.log_a, self.log_b }) |path| _ = c.unlink(path.ptr);
+        _ = c.rmdir(self.dir.ptr);
+        alloc.free(self.dir);
+        alloc.free(self.mp4);
+        alloc.free(self.log_a);
+        alloc.free(self.log_b);
+        alloc.free(self.url_a);
+        alloc.free(self.url_b);
+    }
+};
+
+const Receivers = struct {
+    io: std.Io,
+    a: std.process.Child,
+    b: std.process.Child,
+
+    fn start(io: std.Io, paths: *const RtmpPaths) !Receivers {
+        var a = try spawnReceiver(io, paths.url_a, paths.log_a);
+        errdefer killReceiver(io, &a);
+        const b = try spawnReceiver(io, paths.url_b, paths.log_b);
+        return .{ .io = io, .a = a, .b = b };
+    }
+
+    fn deinit(self: *Receivers) void {
+        killReceiver(self.io, &self.a);
+        killReceiver(self.io, &self.b);
+    }
+
+    /// Disturb receiver B: disconnect it (SIGKILL) or freeze it (SIGSTOP).
+    fn disturbB(self: *Receivers, scenario: Scenario) !void {
+        switch (scenario) {
+            .delivery => {},
+            .disconnect => killReceiver(self.io, &self.b),
+            .stall => try std.posix.kill(self.b.id.?, .STOP),
+        }
+    }
+};
+
+fn collectResult(fanout: *const MuxFanout, paths: *const RtmpPaths, video_sent: u64) ScenarioResult {
+    return .{
+        .video_sent = video_sent,
+        .stats = .{ fanout.sinkStats(0), fanout.sinkStats(1), fanout.sinkStats(2) },
+        .failed = fanout.failedCount(),
+        .frames_a = framesReceived(paths.log_a),
+        .frames_b = framesReceived(paths.log_b),
+    };
+}
+
+/// One fan-out session over [archive.mp4, rtmp A, rtmp B]; receiver B is optionally disturbed mid-stream.
+fn runRtmpScenario(scenario: Scenario, port_base: u16) !ScenarioResult {
+    if (!ffmpegAvailable()) return error.SkipZigTest;
+
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var codecs = try TestCodecs.init();
+    defer codecs.deinit();
+    var paths = try RtmpPaths.init(port_base);
+    defer paths.deinit();
+    var receivers = try Receivers.start(io, &paths);
+    defer receivers.deinit();
+    sleepMs(1000);
+
+    const targets = [_][]const u8{ paths.mp4, paths.url_a, paths.url_b };
+    var fanout = try MuxFanout.init(std.testing.allocator, &targets);
+    defer fanout.deinit();
+    try fanout.openStreams(codecs.video, codecs.audio);
+
+    const plan = planFor(scenario);
+    try sendBurst(&fanout, 0, warmup_packets, 20);
+    sleepMs(300);
+    try receivers.disturbB(scenario);
+    sleepMs(200);
+    try sendBurst(&fanout, 10_000, plan.count, plan.gap_ms);
+    sleepMs(300);
+    try fanout.finish();
+
+    waitForSummary(paths.log_a);
+    if (scenario == .delivery) waitForSummary(paths.log_b);
+    return collectResult(&fanout, &paths, warmup_packets + plan.count);
+}
+
+fn expectFullDelivery(st: sink.MuxStats, video_sent: u64) !void {
+    try std.testing.expectEqual(video_sent * 2, st.packets_written);
+    try std.testing.expectEqual(@as(u64, 0), st.packets_dropped);
+}
+
+/// Receiver B misbehaves; the archive and receiver A must still get every packet.
+fn expectSiblingsUnaffected(scenario: Scenario, port_base: u16) !void {
+    const r = try runRtmpScenario(scenario, port_base);
+    try expectFullDelivery(r.stats[0], r.video_sent);
+    try expectFullDelivery(r.stats[1], r.video_sent);
+    try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
+    try std.testing.expect(r.stats[2].packets_dropped > 0);
+    try std.testing.expectEqual(@as(usize, 0), r.failed);
+}
+
+test "MuxFanout delivers to a container and multiple reachable RTMP endpoints" {
+    const r = try runRtmpScenario(.delivery, first_rtmp_port);
+    for (r.stats) |st| try expectFullDelivery(st, r.video_sent);
+    try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
+    try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_b);
+    try std.testing.expectEqual(@as(usize, 0), r.failed);
+}
+
+test "MuxFanout isolates an RTMP endpoint that disconnects mid-stream" {
+    try expectSiblingsUnaffected(.disconnect, first_rtmp_port + 2);
+}
+
+test "MuxFanout isolates an RTMP endpoint that stalls mid-stream" {
+    try expectSiblingsUnaffected(.stall, first_rtmp_port + 4);
+}
