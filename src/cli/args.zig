@@ -18,6 +18,7 @@ pub const RecordOptions = struct {
     device_path: []const u8 = "/dev/dri/renderD128",
     fps: u32 = 60,
     qp: u8 = 23,
+    qp_explicit: bool = false,
     bitrate: ?u32 = null,
     audio_mode: common.AudioSourceMode = .none,
     audio_bitrate: u32 = audio.default_bitrate_bps,
@@ -57,6 +58,7 @@ fn setDevice(opts: *RecordOptions, val: []const u8) CliError!void {
 
 fn setQp(opts: *RecordOptions, val: []const u8) CliError!void {
     opts.qp = std.fmt.parseInt(u8, val, 10) catch return error.InvalidNumber;
+    opts.qp_explicit = true;
     opts.bitrate = null;
 }
 
@@ -161,7 +163,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  -o, --output <path>    Output file (.mp4/.mkv/.flv/.h264) or rtmp:// URL; repeatable (default: output.h264)
         \\  -d, --device <path>    DRM render node path (default: /dev/dri/renderD128)
         \\  -f, --fps <num>        Capture framerate (default: 60)
-        \\  -q, --qp <num>          H.264 CQP quantization parameter (default: 23)
+        \\  -q, --qp <num>          H.264 CQP quantization parameter (default: 23; forces CQP even with rtmp targets)
         \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
         \\  --audio <source>        Audio capture: none|desktop|mic|both|<source> (default: none)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
@@ -198,6 +200,7 @@ test "parseFromSlice record defaults and options" {
     try std.testing.expectEqualStrings("output.h264", d_opts.record.outputs()[0]);
     try std.testing.expectEqual(@as(u32, 60), d_opts.record.fps);
     try std.testing.expectEqual(@as(u8, 23), d_opts.record.qp);
+    try std.testing.expectEqual(false, d_opts.record.qp_explicit);
     try std.testing.expectEqual(@as(?u32, null), d_opts.record.bitrate);
 
     const rec_custom = [_][]const u8{
@@ -235,6 +238,7 @@ test "parseFromSlice record defaults and options" {
     const q_opts = try parseFromSlice(&cqp_override);
     try std.testing.expectEqual(@as(?u32, null), q_opts.record.bitrate);
     try std.testing.expectEqual(@as(u8, 20), q_opts.record.qp);
+    try std.testing.expectEqual(true, q_opts.record.qp_explicit);
 }
 
 test "parseFromSlice error handling" {

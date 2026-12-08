@@ -26,6 +26,7 @@ pub const RecordConfig = struct {
     device_path: ?[*:0]const u8 = null,
     fps: u32 = 60,
     qp: u8 = 23,
+    qp_explicit: bool = false,
     bitrate: ?u32 = null,
     audio_mode: common.AudioSourceMode = .none,
     audio_bitrate: u32 = audio.default_bitrate_bps,
@@ -61,6 +62,7 @@ pub fn selectRateControl(config: RecordConfig) common.RateControlProfile {
         const bufsize_kb = @max(@as(u32, 1), kbps / 4);
         return common.RateControlProfile.vbr(kbps, maxrate, bufsize_kb);
     }
+    if (config.qp_explicit) return common.RateControlProfile.cqp(config.qp);
     for (config.output_paths) |path| {
         if (mux.parseTarget(path)) |target| {
             if (target.sink_type == .rtmp) {
@@ -585,6 +587,14 @@ test "RecordStats default values and rate control selection" {
     });
     try std.testing.expectEqual(common.RateControlProfile.Mode.vbr, vbr_rc.mode);
     try std.testing.expectEqual(@as(u32, 6000), vbr_rc.bitrate_kbps);
+
+    const explicit_qp_rc = selectRateControl(.{
+        .output_paths = &.{ "archive.mp4", "rtmp://127.0.0.1/live/key" },
+        .qp = 23,
+        .qp_explicit = true,
+    });
+    try std.testing.expectEqual(common.RateControlProfile.Mode.cqp, explicit_qp_rc.mode);
+    try std.testing.expectEqual(@as(u8, 23), explicit_qp_rc.qp);
 
     try std.testing.expectEqual(RecordError.UnsupportedTarget, mapMuxError(mux.MuxError.UnsupportedTarget));
     try std.testing.expectEqual(RecordError.MuxInitFailed, mapMuxError(mux.MuxError.OutputOpenFailed));
