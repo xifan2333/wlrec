@@ -480,6 +480,8 @@ const ScenarioResult = struct {
     failed: usize,
     frames_a: ?u64,
     frames_b: ?u64,
+    /// Video frames FFmpeg demuxes when it re-reads the finished archive.
+    archive_frames: ?u64 = null,
 };
 
 fn freeCodec(ctx: *c.AVCodecContext) void {
@@ -510,6 +512,7 @@ const RtmpPaths = struct {
     mp4: [:0]u8,
     log_a: [:0]u8,
     log_b: [:0]u8,
+    log_v: [:0]u8,
     url_a: []u8,
     url_b: []u8,
 
@@ -525,20 +528,23 @@ const RtmpPaths = struct {
         errdefer alloc.free(log_a);
         const log_b = try tmpPath(dir, "b.log");
         errdefer alloc.free(log_b);
+        const log_v = try tmpPath(dir, "verify.log");
+        errdefer alloc.free(log_v);
         const url_a = try rtmpUrl(port_base, "a");
         errdefer alloc.free(url_a);
         const url_b = try rtmpUrl(port_base + 1, "b");
-        return .{ .dir = dir, .mp4 = mp4, .log_a = log_a, .log_b = log_b, .url_a = url_a, .url_b = url_b };
+        return .{ .dir = dir, .mp4 = mp4, .log_a = log_a, .log_b = log_b, .log_v = log_v, .url_a = url_a, .url_b = url_b };
     }
 
     fn deinit(self: *RtmpPaths) void {
         const alloc = std.testing.allocator;
-        for ([_][:0]const u8{ self.mp4, self.log_a, self.log_b }) |path| _ = c.unlink(path.ptr);
+        for ([_][:0]const u8{ self.mp4, self.log_a, self.log_b, self.log_v }) |path| _ = c.unlink(path.ptr);
         _ = c.rmdir(self.dir.ptr);
         alloc.free(self.dir);
         alloc.free(self.mp4);
         alloc.free(self.log_a);
         alloc.free(self.log_b);
+        alloc.free(self.log_v);
         alloc.free(self.url_a);
         alloc.free(self.url_b);
     }
@@ -588,6 +594,25 @@ fn collectResult(fanout: *const MuxFanout, paths: *const RtmpPaths, video_sent: 
     };
 }
 
+/// Re-read the finished archive with FFmpeg and report how many video frames it demuxes.
+fn archiveFrames(io: std.Io, paths: *const RtmpPaths) !?u64 {
+    const cmd = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "exec {s} -hide_banner -loglevel info -i {s} -map 0:v:0 -c copy -f null - 2> {s}",
+        .{ ffmpeg_bin, paths.mp4, paths.log_v },
+    );
+    defer std.testing.allocator.free(cmd);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", cmd },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const term = try child.wait(io);
+    if (!term.success()) return null;
+    return framesReceived(paths.log_v);
+}
+
 /// One fan-out session over [archive.mp4, rtmp A, rtmp B]; receiver B is optionally disturbed mid-stream.
 fn runRtmpScenario(scenario: Scenario, port_base: u16) !ScenarioResult {
     if (!ffmpegAvailable()) return error.SkipZigTest;
@@ -624,7 +649,9 @@ fn runRtmpScenario(scenario: Scenario, port_base: u16) !ScenarioResult {
 
     waitForSummary(paths.log_a);
     if (scenario == .delivery or scenario == .reconnect) waitForSummary(paths.log_b);
-    return collectResult(&fanout, &paths, warmup_packets + plan.count);
+    var result = collectResult(&fanout, &paths, warmup_packets + plan.count);
+    result.archive_frames = try archiveFrames(io, &paths);
+    return result;
 }
 
 fn expectFullDelivery(st: sink.MuxStats, video_sent: u64) !void {
@@ -639,6 +666,7 @@ fn expectSiblingsUnaffected(scenario: Scenario, port_base: u16) !void {
     try expectFullDelivery(r.stats[1], r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
     try std.testing.expect(r.stats[2].packets_dropped > 0);
+    try std.testing.expectEqual(@as(?u64, r.video_sent), r.archive_frames);
     try std.testing.expectEqual(@as(usize, 0), r.failed);
 }
 
@@ -647,6 +675,7 @@ test "MuxFanout delivers to a container and multiple reachable RTMP endpoints" {
     for (r.stats) |st| try expectFullDelivery(st, r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_b);
+    try std.testing.expectEqual(@as(?u64, r.video_sent), r.archive_frames);
     try std.testing.expectEqual(@as(usize, 0), r.failed);
 }
 
@@ -664,6 +693,7 @@ test "MuxFanout reconnects an RTMP endpoint without disturbing its siblings" {
     try expectFullDelivery(r.stats[1], r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
     try std.testing.expect(r.stats[2].reconnects >= 1);
+    try std.testing.expectEqual(@as(?u64, r.video_sent), r.archive_frames);
     try std.testing.expect((r.frames_b orelse 0) > 0);
     try std.testing.expectEqual(@as(usize, 0), r.failed);
 }
