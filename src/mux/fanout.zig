@@ -351,11 +351,12 @@ test "MuxFanout isolates single local sink failure while preserving healthy sibl
 // streams, so delivery is verified by the receiver's own frame count, not by sink counters.
 
 const ffmpeg_bin = "/usr/bin/ffmpeg";
+const ffprobe_bin = "/usr/bin/ffprobe";
 const first_rtmp_port: u16 = 19431;
 const warmup_packets: usize = 10;
 
 fn ffmpegAvailable() bool {
-    return c.access(ffmpeg_bin, c.X_OK) == 0;
+    return c.access(ffmpeg_bin, c.X_OK) == 0 and c.access(ffprobe_bin, c.X_OK) == 0;
 }
 
 fn sleepMs(ms: i64) void {
@@ -384,11 +385,12 @@ fn rtmpUrl(port: u16, name: []const u8) ![]u8 {
     return std.fmt.allocPrint(std.testing.allocator, "rtmp://127.0.0.1:{d}/live/{s}", .{ port, name });
 }
 
-fn spawnReceiver(io: std.Io, url: []const u8, log_path: []const u8) !std.process.Child {
+/// Listen on `url` and record the received stream to `rec_path` (FLV); progress text goes to `log_path`.
+fn spawnReceiver(io: std.Io, url: []const u8, rec_path: []const u8, log_path: []const u8) !std.process.Child {
     const cmd = try std.fmt.allocPrint(
         std.testing.allocator,
-        "exec {s} -hide_banner -loglevel info -listen 1 -i {s} -c copy -f null - 2> {s}",
-        .{ ffmpeg_bin, url, log_path },
+        "exec {s} -hide_banner -loglevel info -y -listen 1 -i {s} -c copy -f flv {s} 2> {s}",
+        .{ ffmpeg_bin, url, rec_path, log_path },
     );
     defer std.testing.allocator.free(cmd);
     return std.process.spawn(io, .{
@@ -420,17 +422,26 @@ fn readLog(path: [:0]const u8, buf: []u8) []const u8 {
     return buf[0..len];
 }
 
-/// Parse the last `frame=<n>` progress counter that FFmpeg printed to the receiver log.
-fn framesReceived(path: [:0]const u8) ?u64 {
-    var buf: [64 * 1024]u8 = undefined;
-    const text = readLog(path, &buf);
-    const marker = "frame=";
-    const idx = std.mem.lastIndexOf(u8, text, marker) orelse return null;
-    var start = idx + marker.len;
-    while (start < text.len and text[start] == ' ') start += 1;
-    var end = start;
-    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
-    return std.fmt.parseInt(u64, text[start..end], 10) catch null;
+/// Count the video packets in a media file with ffprobe. FFmpeg's progress text (`frame=`) differs
+/// between versions, ffprobe's machine-readable output does not.
+fn videoPackets(io: std.Io, media: [:0]const u8, out_path: [:0]const u8) !?u64 {
+    const cmd = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "exec {s} -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 {s} > {s}",
+        .{ ffprobe_bin, media, out_path },
+    );
+    defer std.testing.allocator.free(cmd);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", cmd },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const term = try child.wait(io);
+    if (!term.success()) return null;
+    var buf: [64]u8 = undefined;
+    const text = std.mem.trim(u8, readLog(out_path, &buf), " \r\n,");
+    return std.fmt.parseInt(u64, text, 10) catch null;
 }
 
 /// Wait (bounded) until the receiver printed its final summary, i.e. it saw EOF and flushed.
@@ -438,7 +449,7 @@ fn waitForSummary(path: [:0]const u8) void {
     var buf: [64 * 1024]u8 = undefined;
     var attempt: usize = 0;
     while (attempt < 60) : (attempt += 1) {
-        if (std.mem.indexOf(u8, readLog(path, &buf), "Lsize=") != null) return;
+        if (std.mem.indexOf(u8, readLog(path, &buf), "video:") != null) return;
         sleepMs(100);
     }
 }
@@ -513,6 +524,8 @@ const RtmpPaths = struct {
     log_a: [:0]u8,
     log_b: [:0]u8,
     log_v: [:0]u8,
+    rec_a: [:0]u8,
+    rec_b: [:0]u8,
     url_a: []u8,
     url_b: []u8,
 
@@ -530,21 +543,27 @@ const RtmpPaths = struct {
         errdefer alloc.free(log_b);
         const log_v = try tmpPath(dir, "verify.log");
         errdefer alloc.free(log_v);
+        const rec_a = try tmpPath(dir, "a.flv");
+        errdefer alloc.free(rec_a);
+        const rec_b = try tmpPath(dir, "b.flv");
+        errdefer alloc.free(rec_b);
         const url_a = try rtmpUrl(port_base, "a");
         errdefer alloc.free(url_a);
         const url_b = try rtmpUrl(port_base + 1, "b");
-        return .{ .dir = dir, .mp4 = mp4, .log_a = log_a, .log_b = log_b, .log_v = log_v, .url_a = url_a, .url_b = url_b };
+        return .{ .dir = dir, .mp4 = mp4, .log_a = log_a, .log_b = log_b, .log_v = log_v, .rec_a = rec_a, .rec_b = rec_b, .url_a = url_a, .url_b = url_b };
     }
 
     fn deinit(self: *RtmpPaths) void {
         const alloc = std.testing.allocator;
-        for ([_][:0]const u8{ self.mp4, self.log_a, self.log_b, self.log_v }) |path| _ = c.unlink(path.ptr);
+        for ([_][:0]const u8{ self.mp4, self.log_a, self.log_b, self.log_v, self.rec_a, self.rec_b }) |path| _ = c.unlink(path.ptr);
         _ = c.rmdir(self.dir.ptr);
         alloc.free(self.dir);
         alloc.free(self.mp4);
         alloc.free(self.log_a);
         alloc.free(self.log_b);
         alloc.free(self.log_v);
+        alloc.free(self.rec_a);
+        alloc.free(self.rec_b);
         alloc.free(self.url_a);
         alloc.free(self.url_b);
     }
@@ -556,9 +575,9 @@ const Receivers = struct {
     b: std.process.Child,
 
     fn start(io: std.Io, paths: *const RtmpPaths) !Receivers {
-        var a = try spawnReceiver(io, paths.url_a, paths.log_a);
+        var a = try spawnReceiver(io, paths.url_a, paths.rec_a, paths.log_a);
         errdefer killReceiver(io, &a);
-        const b = try spawnReceiver(io, paths.url_b, paths.log_b);
+        const b = try spawnReceiver(io, paths.url_b, paths.rec_b, paths.log_b);
         return .{ .io = io, .a = a, .b = b };
     }
 
@@ -577,40 +596,21 @@ const Receivers = struct {
             .reconnect => {
                 killReceiver(self.io, &self.b);
                 sleepMs(200);
-                self.b = try spawnReceiver(self.io, paths.url_b, paths.log_b);
+                self.b = try spawnReceiver(self.io, paths.url_b, paths.rec_b, paths.log_b);
                 sleepMs(1000);
             },
         }
     }
 };
 
-fn collectResult(fanout: *const MuxFanout, paths: *const RtmpPaths, video_sent: u64) ScenarioResult {
+fn collectResult(io: std.Io, fanout: *const MuxFanout, paths: *const RtmpPaths, video_sent: u64) !ScenarioResult {
     return .{
         .video_sent = video_sent,
         .stats = .{ fanout.sinkStats(0), fanout.sinkStats(1), fanout.sinkStats(2) },
         .failed = fanout.failedCount(),
-        .frames_a = framesReceived(paths.log_a),
-        .frames_b = framesReceived(paths.log_b),
+        .frames_a = try videoPackets(io, paths.rec_a, paths.log_v),
+        .frames_b = try videoPackets(io, paths.rec_b, paths.log_v),
     };
-}
-
-/// Re-read the finished archive with FFmpeg and report how many video frames it demuxes.
-fn archiveFrames(io: std.Io, paths: *const RtmpPaths) !?u64 {
-    const cmd = try std.fmt.allocPrint(
-        std.testing.allocator,
-        "exec {s} -hide_banner -loglevel info -i {s} -map 0:v:0 -c copy -f null - 2> {s}",
-        .{ ffmpeg_bin, paths.mp4, paths.log_v },
-    );
-    defer std.testing.allocator.free(cmd);
-    var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", cmd },
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    });
-    const term = try child.wait(io);
-    if (!term.success()) return null;
-    return framesReceived(paths.log_v);
 }
 
 /// One fan-out session over [archive.mp4, rtmp A, rtmp B]; receiver B is optionally disturbed mid-stream.
@@ -649,8 +649,8 @@ fn runRtmpScenario(scenario: Scenario, port_base: u16) !ScenarioResult {
 
     waitForSummary(paths.log_a);
     if (scenario == .delivery or scenario == .reconnect) waitForSummary(paths.log_b);
-    var result = collectResult(&fanout, &paths, warmup_packets + plan.count);
-    result.archive_frames = try archiveFrames(io, &paths);
+    var result = try collectResult(io, &fanout, &paths, warmup_packets + plan.count);
+    result.archive_frames = try videoPackets(io, paths.mp4, paths.log_v);
     return result;
 }
 
