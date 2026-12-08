@@ -461,7 +461,7 @@ fn sendBurst(fanout: *MuxFanout, base_pts: i64, count: usize, gap_ms: i64) !void
     }
 }
 
-const Scenario = enum { delivery, disconnect, stall };
+const Scenario = enum { delivery, disconnect, stall, reconnect };
 
 const ScenarioPlan = struct { count: usize, gap_ms: i64 };
 
@@ -470,6 +470,7 @@ fn planFor(scenario: Scenario) ScenarioPlan {
         .delivery => .{ .count = 10, .gap_ms = 20 },
         .disconnect => .{ .count = 60, .gap_ms = 25 },
         .stall => .{ .count = 1000, .gap_ms = 10 },
+        .reconnect => .{ .count = 100, .gap_ms = 25 },
     };
 }
 
@@ -560,12 +561,19 @@ const Receivers = struct {
         killReceiver(self.io, &self.b);
     }
 
-    /// Disturb receiver B: disconnect it (SIGKILL) or freeze it (SIGSTOP).
-    fn disturbB(self: *Receivers, scenario: Scenario) !void {
+    /// Disturb receiver B: disconnect it (SIGKILL), freeze it (SIGSTOP), or replace it with a fresh
+    /// listener on the same URL so the sink has something to reconnect to.
+    fn disturbB(self: *Receivers, scenario: Scenario, paths: *const RtmpPaths) !void {
         switch (scenario) {
             .delivery => {},
             .disconnect => killReceiver(self.io, &self.b),
             .stall => try std.posix.kill(self.b.id.?, .STOP),
+            .reconnect => {
+                killReceiver(self.io, &self.b);
+                sleepMs(200);
+                self.b = try spawnReceiver(self.io, paths.url_b, paths.log_b);
+                sleepMs(1000);
+            },
         }
     }
 };
@@ -608,14 +616,14 @@ fn runRtmpScenario(scenario: Scenario, port_base: u16) !ScenarioResult {
     const plan = planFor(scenario);
     try sendBurst(&fanout, 0, warmup_packets, 20);
     sleepMs(300);
-    try receivers.disturbB(scenario);
+    try receivers.disturbB(scenario, &paths);
     sleepMs(200);
     try sendBurst(&fanout, 10_000, plan.count, plan.gap_ms);
     sleepMs(300);
     try fanout.finish();
 
     waitForSummary(paths.log_a);
-    if (scenario == .delivery) waitForSummary(paths.log_b);
+    if (scenario == .delivery or scenario == .reconnect) waitForSummary(paths.log_b);
     return collectResult(&fanout, &paths, warmup_packets + plan.count);
 }
 
@@ -648,4 +656,14 @@ test "MuxFanout isolates an RTMP endpoint that disconnects mid-stream" {
 
 test "MuxFanout isolates an RTMP endpoint that stalls mid-stream" {
     try expectSiblingsUnaffected(.stall, first_rtmp_port + 4);
+}
+
+test "MuxFanout reconnects an RTMP endpoint without disturbing its siblings" {
+    const r = try runRtmpScenario(.reconnect, first_rtmp_port + 6);
+    try expectFullDelivery(r.stats[0], r.video_sent);
+    try expectFullDelivery(r.stats[1], r.video_sent);
+    try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
+    try std.testing.expect(r.stats[2].reconnects >= 1);
+    try std.testing.expect((r.frames_b orelse 0) > 0);
+    try std.testing.expectEqual(@as(usize, 0), r.failed);
 }
