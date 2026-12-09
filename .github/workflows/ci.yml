@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config wayland-protocols libwayland-dev libwayland-bin \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
-            libpulse-dev libdrm-dev libva-dev
+            libpulse-dev libdrm-dev libva-dev ffmpeg
 
       - uses: jdx/mise-action@v3
 
