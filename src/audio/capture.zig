@@ -62,14 +62,6 @@ pub const EventFd = struct {
     }
 };
 
-pub fn monotonicNs() u64 {
-    var ts: c.struct_timespec = undefined;
-    if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0) return 1;
-    const sec: u64 = @intCast(@max(@as(i64, 0), ts.tv_sec));
-    const nsec: u64 = @intCast(@max(@as(i64, 0), ts.tv_nsec));
-    return @max(@as(u64, 1), sec * std.time.ns_per_s + nsec);
-}
-
 pub const BoundedEndpointName = struct {
     buf: [128]u8 = @splat(0),
     len: usize = 0,
@@ -203,7 +195,7 @@ const PulseConnection = struct {
 };
 
 fn computeStreamStartNs(stream: *c.pa_stream) u64 {
-    const now_ns = monotonicNs();
+    const now_ns = common.clock.monotonicNs();
     var lat_usec: c.pa_usec_t = 0;
     var negative: c_int = 0;
     if (c.pa_stream_get_latency(stream, &lat_usec, &negative) == 0 and negative == 0) {

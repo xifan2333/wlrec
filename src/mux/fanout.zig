@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("c");
+const common = @import("../common/lib.zig");
 const sink = @import("sink.zig");
 
 const FanoutSlot = struct {
@@ -14,6 +15,11 @@ fn slotStats(slot: *const FanoutSlot) sink.MuxStats {
     var st = slot.sink.getStats();
     st.packets_dropped += slot.dropped.load(.monotonic);
     return st;
+}
+
+/// A slot is failed once the fan-out isolated it or its file writer thread reported a write error.
+fn slotFailed(slot: *const FanoutSlot) bool {
+    return slot.failed.load(.acquire) or slot.sink.hasFailed();
 }
 
 fn hasDuplicateTarget(targets: []const []const u8) bool {
@@ -109,7 +115,7 @@ pub const MuxFanout = struct {
     }
 
     fn writeToSlot(slot: *FanoutSlot, comptime is_video: bool, raw_pkt: *const c.AVPacket) bool {
-        if (slot.failed.load(.acquire)) {
+        if (slotFailed(slot)) {
             _ = slot.dropped.fetchAdd(1, .monotonic);
             return false;
         }
@@ -152,7 +158,7 @@ pub const MuxFanout = struct {
         var healthy_finished: usize = 0;
         var first_err: ?sink.MuxError = null;
         for (self.slots) |*slot| {
-            const was_failed = slot.failed.load(.acquire);
+            const was_failed = slotFailed(slot);
             slot.sink.finish() catch |err| {
                 slot.failed.store(true, .release);
                 std.log.warn("mux fanout finish failed ({s}): {s}", .{ slot.sink.target_z, @errorName(err) });
@@ -187,14 +193,14 @@ pub const MuxFanout = struct {
     /// Return true when the sink hit a terminal failure (write or finish error) and was isolated.
     /// RTMP sinks reconnect on their own, so an outage never sets this; read their drops and reconnects.
     pub fn sinkFailed(self: *const MuxFanout, index: usize) bool {
-        return self.slots[index].failed.load(.acquire);
+        return slotFailed(&self.slots[index]);
     }
 
     /// Count sinks for which `sinkFailed` is true.
     pub fn failedCount(self: *const MuxFanout) usize {
         var failed: usize = 0;
         for (self.slots) |*slot| {
-            if (slot.failed.load(.acquire)) failed += 1;
+            if (slotFailed(slot)) failed += 1;
         }
         return failed;
     }
@@ -369,14 +375,15 @@ test "MuxFanout allows several raw .h264 outputs and writes identical streams to
     try std.testing.expect(fanout.sinkStats(0).bytes_written > 0);
 }
 
-/// Send `count` 64 KiB video packets: larger than avio's buffer, so every write reaches the OS.
-fn sendLargeVideoPackets(fanout: *MuxFanout, count: usize) !void {
+/// Send `count` 64 KiB video packets numbered from `first`: larger than avio's buffer, so every
+/// write reaches the OS. Only packet 0 is a keyframe.
+fn sendLargeVideoPackets(fanout: *MuxFanout, first: usize, count: usize) !void {
     var payload: [64 * 1024 + 5]u8 = undefined;
     @memset(&payload, 0x88);
     @memcpy(payload[0..5], &[_]u8{ 0x00, 0x00, 0x00, 0x01, 0x65 });
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        const pkt = try sink.buildTestPacket(.{ .data = &payload, .pts = @as(i64, @intCast(i)) * 33, .duration = 33, .key = i == 0 });
+        const pkt = try sink.buildTestPacket(.{ .data = &payload, .pts = @as(i64, @intCast(first + i)) * 33, .duration = 33, .key = first + i == 0 });
         var holder: ?*c.AVPacket = pkt;
         defer c.av_packet_free(&holder);
         try fanout.writeVideoPacket(pkt);
@@ -417,8 +424,21 @@ test "MuxFanout isolates a sink whose target fails with a real I/O error" {
     defer fanout.deinit();
     try fanout.openStreams(vctx, null);
 
-    const sent: u64 = 20;
-    try sendLargeVideoPackets(&fanout, sent);
+    const total: usize = 20;
+    const sent: u64 = total;
+    // avio buffers the container header and the first packets, so the write error only surfaces after
+    // a few of them. Feed packets one at a time until the worker reports it: the slot must flag the
+    // failure on its own, without finish() and without a later packet being rejected.
+    var next: usize = 0;
+    while (next < total and !fanout.sinkFailed(1)) : (next += 1) {
+        try sendLargeVideoPackets(&fanout, next, 1);
+        for (fanout.slots) |*slot| slot.sink.waitIdle();
+    }
+    try std.testing.expect(fanout.sinkFailed(1));
+    try std.testing.expect(next < total);
+    try std.testing.expect(!fanout.sinkFailed(0));
+
+    try sendLargeVideoPackets(&fanout, next, total - next);
     try fanout.finish();
 
     try std.testing.expect(!fanout.sinkFailed(0));
@@ -434,6 +454,70 @@ test "MuxFanout isolates a sink whose target fails with a real I/O error" {
     try std.testing.expect(faulted.packets_dropped > 0);
     try std.testing.expect(faulted.packets_written < sent);
     try std.testing.expectEqual(sent, faulted.packets_written + faulted.packets_dropped);
+}
+
+fn sentinelPath(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const text = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
+    buf[text.len] = 0;
+    return buf[0..text.len :0];
+}
+
+test "MuxFanout does not delay sibling sinks while a file target is slow" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
+    const vctx = try sink.allocTestH264Context(true);
+    var vctx_opt: ?*c.AVCodecContext = vctx;
+    defer c.avcodec_free_context(&vctx_opt);
+
+    var dir_tpl = "/tmp/wlrec-slow-test-XXXXXX".*;
+    const dir_ptr = c.mkdtemp(&dir_tpl[0]) orelse return error.TempDirFailed;
+    const dir_slice = std.mem.span(dir_ptr);
+    defer _ = c.rmdir(dir_ptr);
+
+    var slow_buf: [128]u8 = undefined;
+    const slow_z = try sentinelPath(&slow_buf, "{s}/slow.flv", .{dir_slice});
+    defer _ = c.unlink(slow_z.ptr);
+    var ok_buf: [128]u8 = undefined;
+    const ok_z = try sentinelPath(&ok_buf, "{s}/healthy.flv", .{dir_slice});
+    defer _ = c.unlink(ok_z.ptr);
+
+    // A FIFO whose reader sleeps before draining stands in for a slow disk or a stuck network share.
+    var mkfifo_buf: [256]u8 = undefined;
+    const mkfifo_cmd = try sentinelPath(&mkfifo_buf, "mkfifo {s}", .{slow_z});
+    try std.testing.expectEqual(@as(c_int, 0), c.system(mkfifo_cmd.ptr));
+    var reader_buf: [320]u8 = undefined;
+    const reader_cmd = try sentinelPath(&reader_buf, "(exec 3<{s}; sleep 3; cat <&3) >/dev/null 2>&1 </dev/null &", .{slow_z});
+    try std.testing.expectEqual(@as(c_int, 0), c.system(reader_cmd.ptr));
+
+    // The slow target comes first: before the worker thread, it blocked everything behind it.
+    const targets = [_][]const u8{ slow_z, ok_z };
+    var fanout = try MuxFanout.init(std.testing.allocator, &targets);
+    defer fanout.deinit();
+    try fanout.openStreams(vctx, null);
+
+    const total: usize = 12;
+    var slowest_ms: u64 = 0;
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const t0 = common.clock.monotonicMs();
+        try sendLargeVideoPackets(&fanout, i, 1);
+        slowest_ms = @max(slowest_ms, common.clock.monotonicMs() - t0);
+    }
+    try std.testing.expect(slowest_ms < 1000);
+
+    // While the slow target is still stuck, the healthy sibling already wrote everything.
+    fanout.slots[1].sink.waitIdle();
+    try std.testing.expectEqual(@as(u64, total), fanout.sinkStats(1).packets_written);
+    try std.testing.expect(fanout.sinkStats(0).packets_written < total);
+    try std.testing.expect(!fanout.sinkFailed(0));
+
+    // Once the reader drains, finish() writes the whole backlog: a file must not lose its tail.
+    try fanout.finish();
+    try std.testing.expectEqual(@as(u64, total), fanout.sinkStats(0).packets_written);
+    try std.testing.expectEqual(@as(u64, 0), fanout.sinkStats(0).packets_dropped);
+    try std.testing.expectEqual(@as(usize, 0), fanout.failedCount());
 }
 
 // Reachable-RTMP fan-out scenarios (issue #7 acceptance): real FFmpeg listeners receive the

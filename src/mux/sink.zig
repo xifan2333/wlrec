@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 const rtmp = @import("rtmp.zig");
+const FileWorker = @import("file_worker.zig").FileWorker;
 
 pub const interleave_delta_us: i64 = 100_000;
 
@@ -78,7 +79,6 @@ pub const MuxSink = struct {
     target_z: [:0]u8,
     target_info: MuxTarget,
     fmt_ctx: ?*c.AVFormatContext = null,
-    scratch_pkt: ?*c.AVPacket = null,
     video_stream: ?*c.AVStream = null,
     audio_stream: ?*c.AVStream = null,
     video_src_time_base: c.AVRational = .{ .num = 1, .den = 1000 },
@@ -86,9 +86,7 @@ pub const MuxSink = struct {
     header_written: bool = false,
     finished: bool = false,
     rtmp_worker: ?*rtmp.RtmpWorker = null,
-    write_mutex: std.Io.Mutex = .init,
-    file_packets_written: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    file_bytes_written: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    file_worker: ?*FileWorker = null,
 
     /// Allocate the FFmpeg output format context without performing disk or network I/O.
     pub fn init(allocator: std.mem.Allocator, target: []const u8) MuxError!MuxSink {
@@ -97,13 +95,11 @@ pub const MuxSink = struct {
         errdefer allocator.free(target_z);
 
         var fmt_ctx: ?*c.AVFormatContext = null;
-        var scratch_pkt: ?*c.AVPacket = null;
         if (target_info.sink_type == .file) {
             if (c.avformat_alloc_output_context2(&fmt_ctx, null, target_info.format_name.ptr, target_z.ptr) < 0 or fmt_ctx == null) {
                 return MuxError.MuxContextAllocFailed;
             }
             errdefer if (fmt_ctx) |ctx| c.avformat_free_context(ctx);
-            scratch_pkt = c.av_packet_alloc() orelse return MuxError.OutOfMemory;
         }
 
         return .{
@@ -111,7 +107,6 @@ pub const MuxSink = struct {
             .target_z = target_z,
             .target_info = target_info,
             .fmt_ctx = fmt_ctx,
-            .scratch_pkt = scratch_pkt,
         };
     }
 
@@ -123,6 +118,9 @@ pub const MuxSink = struct {
     /// Signal an asynchronous RTMP worker to stop without blocking on join.
     pub fn requestStop(self: *MuxSink) void {
         if (self.rtmp_worker) |worker| {
+            worker.requestStop();
+        }
+        if (self.file_worker) |worker| {
             worker.requestStop();
         }
     }
@@ -198,58 +196,39 @@ pub const MuxSink = struct {
         if (c.avformat_write_header(ctx, null) < 0) {
             return MuxError.HeaderWriteFailed;
         }
+
+        const worker = try FileWorker.init(
+            self.allocator,
+            ctx,
+            v_stream,
+            self.audio_stream,
+            self.video_src_time_base,
+            self.audio_src_time_base,
+        );
+        errdefer worker.deinit();
+        try worker.start();
+        self.file_worker = worker;
         self.header_written = true;
     }
 
-    fn writeFilePacket(
-        self: *MuxSink,
-        stream: *c.AVStream,
-        src_tb: c.AVRational,
-        raw_pkt: *const c.AVPacket,
-    ) MuxError!void {
-        const ctx = self.fmt_ctx orelse return MuxError.PacketWriteFailed;
-        const out_pkt = self.scratch_pkt orelse return MuxError.PacketWriteFailed;
-        if (!self.header_written) return MuxError.PacketWriteFailed;
-
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.write_mutex.lockUncancelable(io);
-        defer self.write_mutex.unlock(io);
-
-        if (c.av_packet_ref(out_pkt, raw_pkt) < 0) {
-            return MuxError.PacketWriteFailed;
-        }
-        defer c.av_packet_unref(out_pkt);
-
-        c.av_packet_rescale_ts(out_pkt, src_tb, stream.*.time_base);
-        out_pkt.*.stream_index = stream.*.index;
-        out_pkt.*.pos = -1;
-
-        const pkt_bytes: u64 = if (out_pkt.*.size > 0) @intCast(out_pkt.*.size) else 0;
-        if (c.av_interleaved_write_frame(ctx, out_pkt) < 0) {
-            return MuxError.PacketWriteFailed;
-        }
-        _ = self.file_bytes_written.fetchAdd(pkt_bytes, .monotonic);
-        _ = self.file_packets_written.fetchAdd(1, .monotonic);
-    }
-
-    /// Reference, rescale, and write an encoded video packet to the container or RTMP worker.
+    /// Hand an encoded video packet to the RTMP worker or the file worker; neither blocks on I/O.
     pub fn writeVideoPacket(self: *MuxSink, raw_pkt: *const c.AVPacket) MuxError!void {
         if (self.rtmp_worker) |worker| {
             worker.enqueueVideoPacket(raw_pkt);
             return;
         }
-        const stream = self.video_stream orelse return MuxError.PacketWriteFailed;
-        return self.writeFilePacket(stream, self.video_src_time_base, raw_pkt);
+        const worker = self.file_worker orelse return MuxError.PacketWriteFailed;
+        return worker.enqueueVideo(raw_pkt);
     }
 
-    /// Reference, rescale, and write an encoded audio packet to the container or RTMP worker.
+    /// Hand an encoded audio packet to the RTMP worker or the file worker; neither blocks on I/O.
     pub fn writeAudioPacket(self: *MuxSink, raw_pkt: *const c.AVPacket) MuxError!void {
         if (self.rtmp_worker) |worker| {
             worker.enqueueAudioPacket(raw_pkt);
             return;
         }
-        const stream = self.audio_stream orelse return MuxError.PacketWriteFailed;
-        return self.writeFilePacket(stream, self.audio_src_time_base, raw_pkt);
+        const worker = self.file_worker orelse return MuxError.PacketWriteFailed;
+        return worker.enqueueAudio(raw_pkt);
     }
 
     /// Flush buffered packets, write the container trailer, and close the output handle.
@@ -262,6 +241,13 @@ pub const MuxSink = struct {
             return;
         }
 
+        // Drain the queued packets first: unlike RTMP, a file must not lose its tail.
+        var worker_failed = false;
+        if (self.file_worker) |worker| {
+            worker.stopAndJoin();
+            worker_failed = worker.hasFailed();
+        }
+
         const ctx = self.fmt_ctx orelse return;
         defer closeAvio(ctx);
 
@@ -271,16 +257,29 @@ pub const MuxSink = struct {
                 return MuxError.TrailerWriteFailed;
             }
         }
+        if (worker_failed) return MuxError.PacketWriteFailed;
+    }
+
+    /// Return true once the file writer thread hit a write error. RTMP sinks never report this.
+    pub fn hasFailed(self: *const MuxSink) bool {
+        if (self.file_worker) |worker| return worker.hasFailed();
+        return false;
+    }
+
+    /// Block until every file packet queued so far was written or dropped, so the caller can read
+    /// the file or flush the muxer without racing the writer thread. RTMP sinks are unaffected.
+    pub fn waitIdle(self: *const MuxSink) void {
+        if (self.file_worker) |worker| worker.waitIdle();
     }
 
     pub fn getStats(self: *const MuxSink) MuxStats {
         if (self.rtmp_worker) |worker| {
             return worker.getStats();
         }
-        return .{
-            .packets_written = self.file_packets_written.load(.monotonic),
-            .bytes_written = self.file_bytes_written.load(.monotonic),
-        };
+        if (self.file_worker) |worker| {
+            return worker.getStats();
+        }
+        return .{};
     }
 
     pub fn deinit(self: *MuxSink) void {
@@ -293,10 +292,9 @@ pub const MuxSink = struct {
             worker.deinit();
             self.rtmp_worker = null;
         }
-        if (self.scratch_pkt) |pkt| {
-            var owned: ?*c.AVPacket = pkt;
-            c.av_packet_free(&owned);
-            self.scratch_pkt = null;
+        if (self.file_worker) |worker| {
+            worker.deinit();
+            self.file_worker = null;
         }
         if (self.fmt_ctx) |ctx| {
             c.avformat_free_context(ctx);
@@ -513,6 +511,8 @@ test "MuxSink supportsAudio rejects raw h264 with audio and muxes concurrent A/V
             ap.*.duration = 1024;
             try flv_sink.writeAudioPacket(ap);
         }
+        // Writes are asynchronous: let the worker finish before flushing from this thread.
+        flv_sink.waitIdle();
         c.avio_flush(flv_sink.fmt_ctx.?.pb);
 
         const file = try std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), pause_path, .{});

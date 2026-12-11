@@ -76,15 +76,9 @@ pub const CopyCaptureSession = struct {
     pts_sec_lo: u32 = 0,
     pts_nsec: u32 = 0,
 
-    pub fn monotonicMs() u64 {
-        var ts: c.struct_timespec = undefined;
-        _ = c.clock_gettime(c.CLOCK_MONOTONIC, &ts);
-        return @as(u64, @intCast(ts.tv_sec)) * 1000 + @as(u64, @intCast(@divTrunc(ts.tv_nsec, 1_000_000)));
-    }
-
     fn remainingTimeoutMs(deadline_ms: ?u64) CaptureError!i32 {
         const dl = deadline_ms orelse return -1;
-        const now = monotonicMs();
+        const now = common.clock.monotonicMs();
         if (now >= dl) return CaptureError.Timeout;
         return @intCast(@min(dl - now, @as(u64, std.math.maxInt(i32))));
     }

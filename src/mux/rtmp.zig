@@ -9,23 +9,14 @@ const io_timeout_ms: u64 = 2000;
 const initial_backoff_ms: u64 = 500;
 const max_backoff_ms: u64 = 4000;
 
-pub const StreamKind = enum {
-    video,
-    audio,
-};
+const pq = @import("packet_queue.zig");
 
-const QueuedPacket = struct {
-    kind: StreamKind,
-    pkt: *c.AVPacket,
-};
+pub const StreamKind = pq.StreamKind;
+const QueuedPacket = pq.QueuedPacket;
+const freeRawPacket = pq.freeRawPacket;
+const RtmpQueue = pq.PacketQueue(video_queue_capacity, audio_queue_capacity);
 
-fn monotonicMs() u64 {
-    var ts: c.struct_timespec = undefined;
-    if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0) return 0;
-    const sec: u64 = @intCast(@max(@as(i64, 0), ts.tv_sec));
-    const nsec: u64 = @intCast(@max(@as(i64, 0), ts.tv_nsec));
-    return sec * 1000 + nsec / 1_000_000;
-}
+const monotonicMs = common.clock.monotonicMs;
 
 fn rtmpInterruptCb(opaque_ptr: ?*anyopaque) callconv(.c) c_int {
     const worker: *RtmpWorker = @ptrCast(@alignCast(opaque_ptr orelse return 0));
@@ -70,17 +61,6 @@ pub fn shouldDropForKeyframe(is_video: bool, is_keyframe: bool, wait_for_keyfram
     return true;
 }
 
-fn freeRawPacket(pkt: *c.AVPacket) void {
-    var p: ?*c.AVPacket = pkt;
-    c.av_packet_free(&p);
-}
-
-fn effectiveDts(pkt: *const c.AVPacket) i64 {
-    if (pkt.*.dts != c.AV_NOPTS_VALUE) return pkt.*.dts;
-    if (pkt.*.pts != c.AV_NOPTS_VALUE) return pkt.*.pts;
-    return 0;
-}
-
 fn copyCodecParams(codec_ctx: *const c.AVCodecContext) sink.MuxError!*c.AVCodecParameters {
     const codecpar = c.avcodec_parameters_alloc() orelse return sink.MuxError.OutOfMemory;
     errdefer {
@@ -120,10 +100,8 @@ pub const RtmpWorker = struct {
     avg_frame_rate: c.AVRational,
     saved_audio_codecpar: ?*c.AVCodecParameters = null,
     audio_src_time_base: c.AVRational = .{ .num = 1, .den = 48_000 },
-    wake_fd: std.posix.fd_t,
+    queue: RtmpQueue,
 
-    video_queue: common.SpscRingBuffer(*c.AVPacket, video_queue_capacity) = .init(),
-    audio_queue: common.SpscRingBuffer(*c.AVPacket, audio_queue_capacity) = .init(),
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     flushing_tail: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     io_deadline_ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -162,9 +140,8 @@ pub const RtmpWorker = struct {
             c.avcodec_parameters_free(&opt_ap);
         };
 
-        const wake_fd = c.eventfd(0, c.EFD_NONBLOCK | c.EFD_CLOEXEC);
-        if (wake_fd < 0) return sink.MuxError.OutputOpenFailed;
-        errdefer _ = c.close(wake_fd);
+        var queue = RtmpQueue.init() catch return sink.MuxError.OutputOpenFailed;
+        errdefer queue.deinit();
 
         const worker = allocator.create(RtmpWorker) catch return sink.MuxError.OutOfMemory;
         worker.* = .{
@@ -175,7 +152,7 @@ pub const RtmpWorker = struct {
             .avg_frame_rate = video_ctx.*.framerate,
             .saved_audio_codecpar = audio_par,
             .audio_src_time_base = audio_tb,
-            .wake_fd = wake_fd,
+            .queue = queue,
         };
         return worker;
     }
@@ -187,51 +164,14 @@ pub const RtmpWorker = struct {
         };
     }
 
-    fn signalWake(self: *const RtmpWorker) void {
-        const val: u64 = 1;
-        _ = c.write(self.wake_fd, &val, @sizeOf(u64));
-    }
-
-    fn clearWake(self: *const RtmpWorker) void {
-        var val: u64 = 0;
-        _ = c.read(self.wake_fd, &val, @sizeOf(u64));
-    }
-
-    fn cloneForQueue(raw_pkt: *const c.AVPacket) ?*c.AVPacket {
-        const cloned = c.av_packet_alloc() orelse return null;
-        if (c.av_packet_ref(cloned, raw_pkt) < 0) {
-            freeRawPacket(cloned);
-            return null;
-        }
-        return cloned;
-    }
-
     /// Non-blocking video packet enqueue. Drops the packet and arms keyframe gating if full.
     pub fn enqueueVideoPacket(self: *RtmpWorker, raw_pkt: *const c.AVPacket) void {
-        const cloned = cloneForQueue(raw_pkt) orelse {
-            self.recordPushDrop(true);
-            return;
-        };
-        if (!self.video_queue.push(cloned)) {
-            freeRawPacket(cloned);
-            self.recordPushDrop(true);
-            return;
-        }
-        self.signalWake();
+        if (!self.queue.pushVideo(raw_pkt)) self.recordPushDrop(true);
     }
 
     /// Non-blocking audio packet enqueue. Drops the packet immediately if the audio queue is full.
     pub fn enqueueAudioPacket(self: *RtmpWorker, raw_pkt: *const c.AVPacket) void {
-        const cloned = cloneForQueue(raw_pkt) orelse {
-            self.recordPushDrop(false);
-            return;
-        };
-        if (!self.audio_queue.push(cloned)) {
-            freeRawPacket(cloned);
-            self.recordPushDrop(false);
-            return;
-        }
-        self.signalWake();
+        if (!self.queue.pushAudio(raw_pkt)) self.recordPushDrop(false);
     }
 
     fn recordPushDrop(self: *RtmpWorker, trigger_keyframe_gate: bool) void {
@@ -252,7 +192,7 @@ pub const RtmpWorker = struct {
 
     pub fn requestStop(self: *RtmpWorker) void {
         self.stop_requested.store(true, .release);
-        self.signalWake();
+        self.queue.signalWake();
     }
 
     pub fn stopAndJoin(self: *RtmpWorker) void {
@@ -266,7 +206,7 @@ pub const RtmpWorker = struct {
     pub fn deinit(self: *RtmpWorker) void {
         self.stopAndJoin();
         self.drainRemainingDropped();
-        _ = c.close(self.wake_fd);
+        self.queue.deinit();
         var vp: ?*c.AVCodecParameters = self.saved_video_codecpar;
         c.avcodec_parameters_free(&vp);
         if (self.saved_audio_codecpar) |ap| {
@@ -278,23 +218,13 @@ pub const RtmpWorker = struct {
     }
 
     fn drainRemainingDropped(self: *RtmpWorker) void {
-        while (self.video_queue.pop()) |pkt| {
-            freeRawPacket(pkt);
-            _ = self.packets_dropped.fetchAdd(1, .monotonic);
-        }
-        while (self.audio_queue.pop()) |pkt| {
-            freeRawPacket(pkt);
-            _ = self.packets_dropped.fetchAdd(1, .monotonic);
-        }
+        _ = self.packets_dropped.fetchAdd(self.queue.drainDiscard(), .monotonic);
     }
 
     fn waitWake(self: *const RtmpWorker, timeout_ms: i32) void {
-        self.clearWake();
+        self.queue.clearWake();
         if (self.stop_requested.load(.acquire)) return;
-        var pfd = [_]c.struct_pollfd{
-            .{ .fd = self.wake_fd, .events = c.POLLIN, .revents = 0 },
-        };
-        _ = c.poll(&pfd[0], 1, timeout_ms);
+        self.queue.pollWake(timeout_ms);
     }
 
     fn openConnection(self: *RtmpWorker) ?RtmpConnection {
@@ -352,24 +282,7 @@ pub const RtmpWorker = struct {
     }
 
     fn popNextOrderedPacket(self: *RtmpWorker) ?QueuedPacket {
-        const v_peek = self.video_queue.peek();
-        const a_peek = self.audio_queue.peek();
-        if (v_peek == null and a_peek == null) return null;
-
-        const pick_video = if (v_peek != null and a_peek != null)
-            c.av_compare_ts(
-                effectiveDts(v_peek.?),
-                self.video_src_time_base,
-                effectiveDts(a_peek.?),
-                self.audio_src_time_base,
-            ) <= 0
-        else
-            v_peek != null;
-
-        if (pick_video) {
-            return .{ .kind = .video, .pkt = self.video_queue.pop().? };
-        }
-        return .{ .kind = .audio, .pkt = self.audio_queue.pop().? };
+        return self.queue.popOrdered(self.video_src_time_base, self.audio_src_time_base);
     }
 
     fn writeOnePacket(self: *RtmpWorker, conn: *RtmpConnection, item: QueuedPacket) bool {
@@ -573,7 +486,7 @@ test "RtmpWorker drops overflow packets non-blockingly and interleaves A/V by DT
     const stats = worker.getStats();
     try std.testing.expectEqual(@as(u64, 10), stats.packets_dropped);
     try std.testing.expectEqual(@as(u64, 10), worker.push_drop_seq.load(.acquire));
-    try std.testing.expectEqual(@as(usize, video_queue_capacity), worker.video_queue.readable());
+    try std.testing.expectEqual(@as(usize, video_queue_capacity), worker.queue.video.readable());
 }
 
 test "RtmpWorker handles unreachable endpoint without blocking and cleans up" {

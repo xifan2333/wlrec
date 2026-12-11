@@ -412,7 +412,7 @@ fn shouldStop(stats: *const RecordStats, config: *const RecordConfig, deadline_m
         if (stats.frames_captured >= mf) return true;
     }
     if (deadline_ms) |dl| {
-        if (capture.CopyCaptureSession.monotonicMs() >= dl) return true;
+        if (common.clock.monotonicMs() >= dl) return true;
     }
     return false;
 }
@@ -543,7 +543,7 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
     defer destroySurfaceSlots(&device, &slots);
 
     var clock = common.VfrClock.init(config.fps);
-    const start_ms = capture.CopyCaptureSession.monotonicMs();
+    const start_ms = common.clock.monotonicMs();
     const deadline_ms: ?u64 = if (config.duration_secs > 0) start_ms + config.duration_secs * 1000 else null;
 
     try runSessionPipeline(
