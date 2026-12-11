@@ -20,6 +20,114 @@ pub const CaptureError = error{
 
 pub const FormatModifierPair = common.FormatModifierPair;
 
+pub const WaylandOutputInfo = struct {
+    name_buf: [64]u8 = @splat(0),
+    name_len: usize = 0,
+    desc_buf: [128]u8 = @splat(0),
+    desc_len: usize = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+
+    pub fn nameSlice(self: *const WaylandOutputInfo) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    pub fn descriptionSlice(self: *const WaylandOutputInfo) []const u8 {
+        return self.desc_buf[0..self.desc_len];
+    }
+};
+
+const max_outputs: usize = 16;
+
+const OutputProbeSlot = struct {
+    proxy: ?*c.wl_output = null,
+    info: WaylandOutputInfo = .{},
+};
+
+const OutputEnumState = struct {
+    slots: [max_outputs]OutputProbeSlot = @splat(.{}),
+    count: usize = 0,
+};
+
+fn copyBounded(dst: []u8, raw: [*c]const u8) usize {
+    if (raw == null) return 0;
+    const span = std.mem.span(raw);
+    const n = @min(dst.len, span.len);
+    @memcpy(dst[0..n], span[0..n]);
+    return n;
+}
+
+fn outputGeometry(_: ?*anyopaque, _: ?*c.wl_output, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*c]const u8, _: [*c]const u8, _: i32) callconv(.c) void {}
+fn outputDone(_: ?*anyopaque, _: ?*c.wl_output) callconv(.c) void {}
+fn outputScale(_: ?*anyopaque, _: ?*c.wl_output, _: i32) callconv(.c) void {}
+
+fn outputMode(data: ?*anyopaque, _: ?*c.wl_output, flags: u32, w: i32, h: i32, _: i32) callconv(.c) void {
+    const slot: *OutputProbeSlot = @ptrCast(@alignCast(data orelse return));
+    if ((flags & c.WL_OUTPUT_MODE_CURRENT) != 0 and w > 0 and h > 0) {
+        slot.info.width = @intCast(w);
+        slot.info.height = @intCast(h);
+    }
+}
+
+fn outputName(data: ?*anyopaque, _: ?*c.wl_output, name: [*c]const u8) callconv(.c) void {
+    const slot: *OutputProbeSlot = @ptrCast(@alignCast(data orelse return));
+    slot.info.name_len = copyBounded(&slot.info.name_buf, name);
+}
+
+fn outputDescription(data: ?*anyopaque, _: ?*c.wl_output, desc: [*c]const u8) callconv(.c) void {
+    const slot: *OutputProbeSlot = @ptrCast(@alignCast(data orelse return));
+    slot.info.desc_len = copyBounded(&slot.info.desc_buf, desc);
+}
+
+const output_probe_listener = c.wl_output_listener{
+    .geometry = outputGeometry,
+    .mode = outputMode,
+    .done = outputDone,
+    .scale = outputScale,
+    .name = outputName,
+    .description = outputDescription,
+};
+
+fn listOutputsRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface: [*c]const u8, ver: u32) callconv(.c) void {
+    const st: *OutputEnumState = @ptrCast(@alignCast(data orelse return));
+    if (!std.mem.eql(u8, std.mem.span(iface), "wl_output")) return;
+    if (st.count >= max_outputs) return;
+    const proxy: *c.wl_output = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_output_interface, @min(ver, 4)) orelse return);
+    const slot = &st.slots[st.count];
+    slot.proxy = proxy;
+    st.count += 1;
+    _ = c.wl_output_add_listener(proxy, &output_probe_listener, slot);
+}
+
+const list_outputs_registry_listener = c.wl_registry_listener{
+    .global = listOutputsRegistryGlobal,
+    .global_remove = registryGlobalRemove,
+};
+
+/// Enumerate Wayland `wl_output` instances with their names, descriptions, and current modes.
+pub fn listWaylandOutputs(allocator: std.mem.Allocator, wayland_display: ?[*:0]const u8) CaptureError![]WaylandOutputInfo {
+    const dpy = c.wl_display_connect(wayland_display) orelse return CaptureError.DisplayConnectFailed;
+    defer c.wl_display_disconnect(dpy);
+
+    const reg = c.wl_display_get_registry(dpy) orelse return CaptureError.RegistryFailed;
+    defer c.wl_registry_destroy(reg);
+
+    var st = OutputEnumState{};
+    defer for (st.slots[0..st.count]) |slot| {
+        if (slot.proxy) |p| c.wl_output_destroy(p);
+    };
+
+    _ = c.wl_registry_add_listener(reg, &list_outputs_registry_listener, &st);
+    if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
+    if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
+
+    const out = allocator.alloc(WaylandOutputInfo, st.count) catch return CaptureError.OutOfMemory;
+    for (st.slots[0..st.count], 0..) |slot, i| {
+        out[i] = slot.info;
+    }
+    return out;
+}
+
 pub const WaylandCapabilities = struct {
     wayland_ok: bool = false,
     copy_capture_ok: bool = false,
@@ -83,24 +191,33 @@ pub const CopyCaptureSession = struct {
         return @intCast(@min(dl - now, @as(u64, std.math.maxInt(i32))));
     }
 
-    /// Initialize the capture session in caller-owned storage so Wayland listener pointers remain stable.
+    /// Initialize the capture session on the default Wayland output.
     pub fn init(self: *CopyCaptureSession, allocator: std.mem.Allocator, wayland_display: ?[*:0]const u8) CaptureError!void {
-        self.* = .{ .allocator = allocator };
-        errdefer self.deinit();
+        return self.initWithOutput(allocator, wayland_display, null);
+    }
 
-        const dpy = c.wl_display_connect(wayland_display) orelse return CaptureError.DisplayConnectFailed;
-        self.display = dpy;
-
+    fn selectNamedOutput(dpy: *c.wl_display, target_name: []const u8) CaptureError!*c.wl_output {
         const reg = c.wl_display_get_registry(dpy) orelse return CaptureError.RegistryFailed;
-        self.registry = reg;
+        defer c.wl_registry_destroy(reg);
 
-        _ = c.wl_registry_add_listener(reg, &registry_listener, self);
+        var st = OutputEnumState{};
+        _ = c.wl_registry_add_listener(reg, &list_outputs_registry_listener, &st);
+        if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
         if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
 
-        if (self.output == null or self.capture_mgr == null or self.source_mgr == null or self.dmabuf == null) {
-            return CaptureError.MissingGlobals;
+        var matched: ?*c.wl_output = null;
+        for (st.slots[0..st.count]) |slot| {
+            const proxy = slot.proxy orelse continue;
+            if (matched == null and std.mem.eql(u8, slot.info.nameSlice(), target_name)) {
+                matched = proxy;
+            } else {
+                c.wl_output_destroy(proxy);
+            }
         }
+        return matched orelse CaptureError.SourceCreationFailed;
+    }
 
+    fn startCaptureSession(self: *CopyCaptureSession, dpy: *c.wl_display) CaptureError!void {
         const src = c.ext_output_image_capture_source_manager_v1_create_source(self.source_mgr.?, self.output.?) orelse {
             return CaptureError.SourceCreationFailed;
         };
@@ -119,6 +236,40 @@ pub const CopyCaptureSession = struct {
 
         if (self.session_stopped) return CaptureError.SessionStopped;
         if (self.constraint_alloc_failed) return CaptureError.OutOfMemory;
+    }
+
+    /// Initialize the capture session in caller-owned storage, optionally selecting a named output.
+    pub fn initWithOutput(
+        self: *CopyCaptureSession,
+        allocator: std.mem.Allocator,
+        wayland_display: ?[*:0]const u8,
+        target_output_name: ?[]const u8,
+    ) CaptureError!void {
+        self.* = .{ .allocator = allocator };
+        errdefer self.deinit();
+
+        const dpy = c.wl_display_connect(wayland_display) orelse return CaptureError.DisplayConnectFailed;
+        self.display = dpy;
+
+        const reg = c.wl_display_get_registry(dpy) orelse return CaptureError.RegistryFailed;
+        self.registry = reg;
+
+        _ = c.wl_registry_add_listener(reg, &registry_listener, self);
+        if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
+
+        if (target_output_name) |name| {
+            if (self.output) |old| {
+                c.wl_output_destroy(old);
+                self.output = null;
+            }
+            self.output = try selectNamedOutput(dpy, name);
+        }
+
+        if (self.output == null or self.capture_mgr == null or self.source_mgr == null or self.dmabuf == null) {
+            return CaptureError.MissingGlobals;
+        }
+
+        try self.startCaptureSession(dpy);
     }
 
     pub fn deinit(self: *CopyCaptureSession) void {
