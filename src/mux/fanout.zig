@@ -325,6 +325,50 @@ test "MuxFanout writes multi-container A/V while isolating unreachable RTMP endp
     try std.testing.expectEqualSlices(u8, "ftyp", head[4..8]);
 }
 
+test "MuxFanout allows several raw .h264 outputs and writes identical streams to each" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
+    const vctx = try sink.allocTestH264Context(false);
+    var vctx_opt: ?*c.AVCodecContext = vctx;
+    defer c.avcodec_free_context(&vctx_opt);
+
+    var dir_tpl = "/tmp/wlrec-raw-test-XXXXXX".*;
+    const dir_ptr = c.mkdtemp(&dir_tpl[0]) orelse return error.TempDirFailed;
+    const dir_slice = std.mem.span(dir_ptr);
+    defer _ = c.rmdir(dir_ptr);
+
+    var a_buf: [128]u8 = undefined;
+    const a_slice = try std.fmt.bufPrint(a_buf[0 .. a_buf.len - 1], "{s}/a.h264", .{dir_slice});
+    a_buf[a_slice.len] = 0;
+    const a_z = a_buf[0..a_slice.len :0];
+    defer _ = c.unlink(a_z.ptr);
+
+    var b_buf: [128]u8 = undefined;
+    const b_slice = try std.fmt.bufPrint(b_buf[0 .. b_buf.len - 1], "{s}/b.264", .{dir_slice});
+    b_buf[b_slice.len] = 0;
+    const b_z = b_buf[0..b_slice.len :0];
+    defer _ = c.unlink(b_z.ptr);
+
+    // Same path twice is still rejected; two distinct raw outputs are allowed by design.
+    const same_path = [_][]const u8{ a_slice, a_slice };
+    try std.testing.expectError(sink.MuxError.UnsupportedTarget, MuxFanout.init(std.testing.allocator, &same_path));
+
+    const targets = [_][]const u8{ a_slice, b_slice };
+    var fanout = try MuxFanout.init(std.testing.allocator, &targets);
+    defer fanout.deinit();
+    try fanout.openStreams(vctx, null);
+    try sendFanoutVideoBatch(&fanout);
+    try fanout.finish();
+
+    try std.testing.expectEqual(@as(usize, 0), fanout.failedCount());
+    try std.testing.expectEqual(@as(u64, 3), fanout.sinkStats(0).packets_written);
+    try std.testing.expectEqual(@as(u64, 3), fanout.sinkStats(1).packets_written);
+    try std.testing.expectEqual(fanout.sinkStats(0).bytes_written, fanout.sinkStats(1).bytes_written);
+    try std.testing.expect(fanout.sinkStats(0).bytes_written > 0);
+}
+
 /// Send `count` 64 KiB video packets: larger than avio's buffer, so every write reaches the OS.
 fn sendLargeVideoPackets(fanout: *MuxFanout, count: usize) !void {
     var payload: [64 * 1024 + 5]u8 = undefined;
