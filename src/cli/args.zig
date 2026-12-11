@@ -9,7 +9,8 @@ pub const Subcommand = enum {
     version,
 };
 
-pub const max_output_targets: usize = 16;
+/// Upper bound on --output targets. Set at build time with `zig build -Dmax-outputs=N` (default 16).
+pub const max_output_targets: usize = @import("build_options").max_outputs;
 const default_outputs = [_][]const u8{"output.h264"};
 
 pub const RecordOptions = struct {

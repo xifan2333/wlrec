@@ -19,6 +19,9 @@ pub const MuxError = error{
 };
 
 pub const MuxStats = struct {
+    /// Packets the muxer or RTMP connection accepted without error. This is not a durable-write
+    /// count: mkv buffers a whole cluster, so a failing target can report its write error only at
+    /// trailer time, after the packets were already counted here.
     packets_written: u64 = 0,
     packets_dropped: u64 = 0,
     bytes_written: u64 = 0,
