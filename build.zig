@@ -76,12 +76,23 @@ pub fn build(b: *std.Build) void {
 
     const c_mod = translate_c.createModule();
 
+    const max_outputs = b.option(
+        u32,
+        "max-outputs",
+        "Maximum number of --output targets per recording (default: 16)",
+    ) orelse 16;
+    if (max_outputs == 0) std.debug.panic("-Dmax-outputs must be at least 1", .{});
+    const build_options = b.addOptions();
+    build_options.addOption(u32, "max_outputs", max_outputs);
+    const build_options_mod = build_options.createModule();
+
     const root_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
     root_mod.addImport("c", c_mod);
+    root_mod.addImport("build_options", build_options_mod);
     for (gen_c_files) |c_file| {
         root_mod.addCSourceFile(.{ .file = c_file, .flags = &.{} });
     }
@@ -117,6 +128,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     unit_tests.root_module.addImport("c", c_mod);
+    unit_tests.root_module.addImport("build_options", build_options_mod);
     unit_tests.root_module.link_libc = true;
     for (gen_c_files) |c_file| {
         unit_tests.root_module.addCSourceFile(.{ .file = c_file, .flags = &.{} });
