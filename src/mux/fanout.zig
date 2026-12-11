@@ -325,7 +325,25 @@ test "MuxFanout writes multi-container A/V while isolating unreachable RTMP endp
     try std.testing.expectEqualSlices(u8, "ftyp", head[4..8]);
 }
 
-test "MuxFanout isolates single local sink failure while preserving healthy sibling" {
+/// Send `count` 64 KiB video packets: larger than avio's buffer, so every write reaches the OS.
+fn sendLargeVideoPackets(fanout: *MuxFanout, count: usize) !void {
+    var payload: [64 * 1024 + 5]u8 = undefined;
+    @memset(&payload, 0x88);
+    @memcpy(payload[0..5], &[_]u8{ 0x00, 0x00, 0x00, 0x01, 0x65 });
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const pkt = try sink.buildTestPacket(.{ .data = &payload, .pts = @as(i64, @intCast(i)) * 33, .duration = 33, .key = i == 0 });
+        var holder: ?*c.AVPacket = pkt;
+        defer c.av_packet_free(&holder);
+        try fanout.writeVideoPacket(pkt);
+    }
+}
+
+test "MuxFanout isolates a sink whose target fails with a real I/O error" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
     const vctx = try sink.allocTestH264Context(true);
     var vctx_opt: ?*c.AVCodecContext = vctx;
     defer c.avcodec_free_context(&vctx_opt);
@@ -336,15 +354,18 @@ test "MuxFanout isolates single local sink failure while preserving healthy sibl
     defer _ = c.rmdir(dir_ptr);
 
     var ok_buf: [128]u8 = undefined;
-    const ok_slice = try std.fmt.bufPrint(ok_buf[0 .. ok_buf.len - 1], "{s}/healthy.mp4", .{dir_slice});
+    const ok_slice = try std.fmt.bufPrint(ok_buf[0 .. ok_buf.len - 1], "{s}/healthy.flv", .{dir_slice});
     ok_buf[ok_slice.len] = 0;
     const ok_z = ok_buf[0..ok_slice.len :0];
     defer _ = c.unlink(ok_z.ptr);
 
     var bad_buf: [128]u8 = undefined;
-    const bad_slice = try std.fmt.bufPrint(bad_buf[0 .. bad_buf.len - 1], "{s}/faulted.mp4", .{dir_slice});
+    const bad_slice = try std.fmt.bufPrint(bad_buf[0 .. bad_buf.len - 1], "{s}/faulted.flv", .{dir_slice});
     bad_buf[bad_slice.len] = 0;
     const bad_z = bad_buf[0..bad_slice.len :0];
+    // /dev/full opens fine but fails every write with ENOSPC. FLV hands each tag straight to avio, so
+    // the error surfaces mid-session; mkv defers it to the trailer and mp4 fails at the header.
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink("/dev/full", bad_z.ptr));
     defer _ = c.unlink(bad_z.ptr);
 
     const targets = [_][]const u8{ ok_slice, bad_slice };
@@ -352,20 +373,23 @@ test "MuxFanout isolates single local sink failure while preserving healthy sibl
     defer fanout.deinit();
     try fanout.openStreams(vctx, null);
 
-    // Simulate mid-session write failure on sink 1 while sink 0 remains healthy.
-    fanout.slots[1].sink.header_written = false;
-    try sendFanoutVideoBatch(&fanout);
+    const sent: u64 = 20;
+    try sendLargeVideoPackets(&fanout, sent);
     try fanout.finish();
 
     try std.testing.expect(!fanout.sinkFailed(0));
     try std.testing.expect(fanout.sinkFailed(1));
     try std.testing.expectEqual(@as(usize, 1), fanout.failedCount());
-    try std.testing.expectEqual(@as(u64, 3), fanout.sinkStats(0).packets_written);
-    try std.testing.expectEqual(@as(u64, 0), fanout.sinkStats(1).packets_written);
-    // The failed write and the two packets skipped afterwards all count as dropped.
-    try std.testing.expectEqual(@as(u64, 0), fanout.sinkStats(0).packets_dropped);
-    try std.testing.expectEqual(@as(u64, 3), fanout.sinkStats(1).packets_dropped);
-    try std.testing.expectEqual(@as(u64, 3), fanout.getStats().packets_dropped);
+
+    const healthy = fanout.sinkStats(0);
+    try std.testing.expectEqual(sent, healthy.packets_written);
+    try std.testing.expectEqual(@as(u64, 0), healthy.packets_dropped);
+
+    // Every packet is either written or dropped; the failed write and all later skips count as drops.
+    const faulted = fanout.sinkStats(1);
+    try std.testing.expect(faulted.packets_dropped > 0);
+    try std.testing.expect(faulted.packets_written < sent);
+    try std.testing.expectEqual(sent, faulted.packets_written + faulted.packets_dropped);
 }
 
 // Reachable-RTMP fan-out scenarios (issue #7 acceptance): real FFmpeg listeners receive the
