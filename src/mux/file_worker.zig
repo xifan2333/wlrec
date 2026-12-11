@@ -7,6 +7,60 @@ const video_queue_capacity = 512;
 const audio_queue_capacity = 1024;
 const FileQueue = pq.PacketQueue(video_queue_capacity, audio_queue_capacity);
 
+const max_queued_bytes: u64 = 64 * 1024 * 1024;
+const max_stall_ms: u64 = 5000;
+
+/// Decides whether a packet may enter the queue. A full or stalled queue drops instead of blocking
+/// the encode thread; after a video drop the gate stays closed until the next video keyframe so the
+/// file never holds inter frames whose reference was dropped. Stalls are measured on the wall clock:
+/// packet timestamps may jump by seconds during a static VFR pause and say nothing about backlog.
+const Admission = struct {
+    max_bytes: u64 = max_queued_bytes,
+    max_stall_ms: u64 = max_stall_ms,
+    queued_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    progress_ms: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    wait_for_keyframe: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    /// `pending` is the number of packets queued but not yet written or dropped by the worker.
+    fn admit(self: *Admission, is_video: bool, is_key: bool, size: u64, now_ms: u64, pending: u64) bool {
+        if (self.overBudget(size, now_ms, pending)) {
+            if (is_video) self.armGate();
+            return false;
+        }
+        // An idle writer has made "progress" as of now; stalls are only counted while work is pending.
+        if (pending == 0) self.progress_ms.store(now_ms, .release);
+        if (!self.wait_for_keyframe.load(.acquire)) return true;
+        if (!(is_video and is_key)) return false;
+        self.wait_for_keyframe.store(false, .release);
+        return true;
+    }
+
+    fn overBudget(self: *const Admission, size: u64, now_ms: u64, pending: u64) bool {
+        if (self.queued_bytes.load(.monotonic) + size > self.max_bytes) return true;
+        if (pending == 0) return false;
+        return now_ms -| self.progress_ms.load(.acquire) > self.max_stall_ms;
+    }
+
+    fn armGate(self: *Admission) void {
+        self.wait_for_keyframe.store(true, .release);
+    }
+
+    /// Producer side: account for a packet before it is pushed, so the consumer cannot release first.
+    fn reserve(self: *Admission, size: u64) void {
+        _ = self.queued_bytes.fetchAdd(size, .monotonic);
+    }
+
+    /// Consumer side (or a failed push): give the bytes back and note that the writer made progress.
+    fn release(self: *Admission, size: u64, now_ms: u64) void {
+        _ = self.queued_bytes.fetchSub(size, .monotonic);
+        self.progress_ms.store(now_ms, .release);
+    }
+};
+
+fn packetSize(pkt: *const c.AVPacket) u64 {
+    return if (pkt.*.size > 0) @intCast(pkt.*.size) else 0;
+}
+
 /// Writes the packets of one container file on a dedicated thread, so a slow disk or network
 /// share never delays the encode thread or the sinks next to it.
 pub const FileWorker = struct {
@@ -17,6 +71,7 @@ pub const FileWorker = struct {
     video_src_time_base: c.AVRational,
     audio_src_time_base: c.AVRational,
     queue: FileQueue,
+    admission: Admission = .{},
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     packets_written: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -70,13 +125,26 @@ pub const FileWorker = struct {
         if (self.stop_requested.load(.acquire) or self.failed.load(.acquire)) {
             return sink.MuxError.PacketWriteFailed;
         }
-        const queued = switch (kind) {
+        const is_video = kind == .video;
+        const is_key = (raw_pkt.*.flags & c.AV_PKT_FLAG_KEY) != 0;
+        const size = packetSize(raw_pkt);
+        const now_ms = pq.monotonicMs();
+        const pending = self.queued.load(.acquire) -% self.completed.load(.acquire);
+        if (!self.admission.admit(is_video, is_key, size, now_ms, pending)) {
+            _ = self.packets_dropped.fetchAdd(1, .monotonic);
+            return;
+        }
+        // Count the packet before it becomes visible to the writer, so completed never exceeds queued.
+        self.admission.reserve(size);
+        _ = self.queued.fetchAdd(1, .release);
+        const pushed = switch (kind) {
             .video => self.queue.pushVideo(raw_pkt),
             .audio => self.queue.pushAudio(raw_pkt),
         };
-        if (queued) {
-            _ = self.queued.fetchAdd(1, .release);
-        } else {
+        if (!pushed) {
+            _ = self.queued.fetchSub(1, .release);
+            self.admission.release(size, now_ms);
+            if (is_video) self.admission.armGate();
             _ = self.packets_dropped.fetchAdd(1, .monotonic);
         }
     }
@@ -147,6 +215,8 @@ pub const FileWorker = struct {
     fn process(self: *FileWorker, item: pq.QueuedPacket) void {
         defer pq.freeRawPacket(item.pkt);
         defer _ = self.completed.fetchAdd(1, .release);
+        const size = packetSize(item.pkt);
+        defer self.admission.release(size, pq.monotonicMs());
         if (self.failed.load(.acquire) or !self.writeOne(item)) {
             self.failed.store(true, .release);
             _ = self.packets_dropped.fetchAdd(1, .monotonic);
@@ -172,3 +242,78 @@ pub const FileWorker = struct {
         return true;
     }
 };
+
+test "Admission drops on byte overflow and resumes only at the next video keyframe" {
+    var a = Admission{ .max_bytes = 100, .max_stall_ms = 1000 };
+    try std.testing.expect(a.admit(true, true, 40, 0, 0));
+    a.reserve(40);
+    try std.testing.expect(a.admit(false, false, 40, 0, 1));
+    a.reserve(40);
+
+    // 80 + 40 exceeds 100: the video packet is dropped and the gate closes.
+    try std.testing.expect(!a.admit(true, false, 40, 10, 2));
+
+    a.release(40, 20);
+    a.release(40, 20);
+
+    // Space is free again, but inter frames and audio stay dropped until a keyframe arrives.
+    try std.testing.expect(!a.admit(true, false, 10, 30, 0));
+    try std.testing.expect(!a.admit(false, false, 10, 30, 0));
+    try std.testing.expect(a.admit(true, true, 10, 40, 0));
+    try std.testing.expect(a.admit(false, false, 10, 40, 1));
+}
+
+test "Admission drops only when the writer makes no progress while work is pending" {
+    var a = Admission{ .max_bytes = 1 << 20, .max_stall_ms = 1000 };
+    // Idle for a long time: an empty queue is never a stall, however old the last progress is.
+    try std.testing.expect(a.admit(true, true, 10, 60_000, 0));
+    // Pending work, writer progressed recently: fine.
+    try std.testing.expect(a.admit(true, false, 10, 60_500, 1));
+    // Pending work and no progress for 1500 ms: drop and close the gate.
+    try std.testing.expect(!a.admit(true, false, 10, 61_500, 2));
+    // The writer catches up; only a video keyframe reopens the gate.
+    a.reserve(10);
+    a.release(10, 61_600);
+    try std.testing.expect(!a.admit(true, false, 10, 61_700, 1));
+    try std.testing.expect(a.admit(true, true, 10, 61_700, 1));
+}
+
+test "finish drains every queued packet before the trailer" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
+    const vctx = try sink.allocTestH264Context(true);
+    var vctx_opt: ?*c.AVCodecContext = vctx;
+    defer c.avcodec_free_context(&vctx_opt);
+
+    var dir_tpl = "/tmp/wlrec-drain-test-XXXXXX".*;
+    const dir_ptr = c.mkdtemp(&dir_tpl[0]) orelse return error.TempDirFailed;
+    const dir_slice = std.mem.span(dir_ptr);
+    defer _ = c.rmdir(dir_ptr);
+
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], "{s}/drain.flv", .{dir_slice});
+    path_buf[path.len] = 0;
+    const path_z = path_buf[0..path.len :0];
+    defer _ = c.unlink(path_z.ptr);
+
+    var file_sink = try sink.MuxSink.init(std.testing.allocator, path);
+    defer file_sink.deinit();
+    try file_sink.openStreams(vctx, null);
+
+    const payload = [_]u8{ 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0 };
+    const total: usize = 300;
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const pkt = try sink.buildTestPacket(.{ .data = &payload, .pts = @as(i64, @intCast(i)) * 33, .duration = 33, .key = i % 30 == 0 });
+        var holder: ?*c.AVPacket = pkt;
+        defer c.av_packet_free(&holder);
+        try file_sink.writeVideoPacket(pkt);
+    }
+    try file_sink.finish();
+
+    const st = file_sink.getStats();
+    try std.testing.expectEqual(@as(u64, total), st.packets_written);
+    try std.testing.expectEqual(@as(u64, 0), st.packets_dropped);
+}
