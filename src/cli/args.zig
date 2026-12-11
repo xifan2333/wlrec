@@ -3,7 +3,7 @@ const common = @import("../common/lib.zig");
 const audio = @import("../audio/lib.zig");
 
 pub const Subcommand = enum {
-    probe,
+    doctor,
     record,
     help,
     version,
@@ -187,8 +187,8 @@ pub fn parseFromSlice(args: []const []const u8) !CliOptions {
     if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "version")) {
         return CliOptions{ .subcommand = .version };
     }
-    if (std.mem.eql(u8, first, "probe")) {
-        var opts = CliOptions{ .subcommand = .probe };
+    if (std.mem.eql(u8, first, "doctor")) {
+        var opts = CliOptions{ .subcommand = .doctor };
         if (args.len > 2 and try parseDoctorArgs(&opts.doctor, args[2..])) {
             return CliOptions{ .subcommand = .help };
         }
@@ -213,10 +213,14 @@ pub fn printUsage(writer: anytype) !void {
         \\  wlrec <subcommand> [options]
         \\
         \\Subcommands:
-        \\  probe               Probe Wayland & VAAPI hardware acceleration environment
+        \\  doctor              Inspect Wayland, VAAPI, and audio environment
         \\  record              Record screen using Wayland copy capture & VAAPI
         \\  help, -h, --help    Show this help message
         \\  version, -v         Show version information
+        \\
+        \\Doctor Options:
+        \\  -d, --device <path>    DRM render node path (default: /dev/dri/renderD128)
+        \\  --json                 Emit machine-readable JSON report
         \\
         \\Record Options:
         \\  -o, --output <path>    Output file (.mp4/.mkv/.flv/.h264) or rtmp:// URL; repeatable (default: output.h264)
@@ -245,10 +249,13 @@ test "parseFromSlice help and version" {
     try std.testing.expectEqual(Subcommand.help, default_opts.subcommand);
 }
 
-test "parseFromSlice probe" {
-    const probe_args = [_][]const u8{ "wlrec", "probe" };
-    const opts = try parseFromSlice(&probe_args);
-    try std.testing.expectEqual(Subcommand.probe, opts.subcommand);
+test "parseFromSlice doctor" {
+    const doctor_args = [_][]const u8{ "wlrec", "doctor" };
+    const opts = try parseFromSlice(&doctor_args);
+    try std.testing.expectEqual(Subcommand.doctor, opts.subcommand);
+
+    const legacy_probe = [_][]const u8{ "wlrec", "probe" };
+    try std.testing.expectError(error.UnknownSubcommand, parseFromSlice(&legacy_probe));
 }
 
 test "parseFromSlice record defaults and options" {
@@ -363,9 +370,9 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
     const rh_opts = try parseFromSlice(&rec_help);
     try std.testing.expectEqual(Subcommand.help, rh_opts.subcommand);
 
-    const doc_args = [_][]const u8{ "wlrec", "probe", "--json", "--device=/dev/dri/renderD129" };
+    const doc_args = [_][]const u8{ "wlrec", "doctor", "--json", "--device=/dev/dri/renderD129" };
     const doc_opts = try parseFromSlice(&doc_args);
-    try std.testing.expectEqual(Subcommand.probe, doc_opts.subcommand);
+    try std.testing.expectEqual(Subcommand.doctor, doc_opts.subcommand);
     try std.testing.expectEqual(true, doc_opts.doctor.json);
     try std.testing.expectEqualStrings("/dev/dri/renderD129", doc_opts.doctor.device_path);
 }

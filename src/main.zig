@@ -110,7 +110,7 @@ fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, s
     switch (opts.subcommand) {
         .help => try cli.args.printUsage(stdout),
         .version => try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n"),
-        .probe => _ = try cli.probe.runProbe(stdout),
+        .doctor => _ = try cli.doctor.runProbe(stdout),
         .record => try handleRecordSubcommand(allocator, opts.record, stdout),
     }
 }

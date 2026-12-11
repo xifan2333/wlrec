@@ -1,4 +1,4 @@
-pub const probe = @import("probe.zig");
+pub const doctor = @import("doctor.zig");
 pub const args = @import("args.zig");
 
 test {

@@ -13,7 +13,7 @@ Routing index. Execution detail lives behind the pointers below.
 - `src/audio/` — real-time PCM capture, lock-free SPSC pump, and AAC encoding
 - `src/mux/` — local file (`.mp4`/`.mkv`/`.flv`) & `rtmp://` streaming muxer
 - `src/telemetry/` — normalized pointer/click/key JSONL sidecar logger
-- `src/cli/` — CLI entrypoint, argument parsing, and environment `probe`
+- `src/cli/` — CLI entrypoint, argument parsing, and environment `doctor`
 
 ## Hard Invariants
 
