@@ -31,9 +31,15 @@ pub const RecordOptions = struct {
     }
 };
 
+pub const DoctorOptions = struct {
+    device_path: []const u8 = "/dev/dri/renderD128",
+    json: bool = false,
+};
+
 pub const CliOptions = struct {
     subcommand: Subcommand = .help,
     record: RecordOptions = .{},
+    doctor: DoctorOptions = .{},
 };
 
 pub const CliError = error{
@@ -105,20 +111,68 @@ const flag_map = std.StaticStringMap(FlagHandler).initComptime(.{
     .{ "--audio-bitrate", setAudioBitrate },
 });
 
+const SplitArg = struct {
+    flag: []const u8,
+    inline_val: ?[]const u8,
+};
+
+fn splitFlagValue(arg: []const u8) SplitArg {
+    if (std.mem.startsWith(u8, arg, "--")) {
+        if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+            return .{ .flag = arg[0..eq], .inline_val = arg[eq + 1 ..] };
+        }
+    }
+    return .{ .flag = arg, .inline_val = null };
+}
+
+fn isHelpFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help");
+}
+
+fn consumeFlagValue(part: SplitArg, args: []const []const u8, index: *usize) CliError![]const u8 {
+    if (part.inline_val) |val| {
+        if (val.len == 0) return error.MissingOptionValue;
+        index.* += 1;
+        return val;
+    }
+    if (index.* + 1 >= args.len) return error.MissingOptionValue;
+    const val = args[index.* + 1];
+    index.* += 2;
+    return val;
+}
+
 fn parseRecordFlag(opts: *RecordOptions, flag: []const u8, val: []const u8) !void {
     const handler = flag_map.get(flag) orelse return error.UnknownOption;
     try handler(opts, val);
 }
 
-fn parseRecordArgs(opts: *RecordOptions, args: []const []const u8) !void {
+fn parseRecordArgs(opts: *RecordOptions, args: []const []const u8) !bool {
     var i: usize = 0;
     while (i < args.len) {
-        const flag = args[i];
-        if (i + 1 >= args.len) return error.MissingOptionValue;
-        const val = args[i + 1];
-        try parseRecordFlag(opts, flag, val);
-        i += 2;
+        if (isHelpFlag(args[i])) return true;
+        const part = splitFlagValue(args[i]);
+        const val = try consumeFlagValue(part, args, &i);
+        try parseRecordFlag(opts, part.flag, val);
     }
+    return false;
+}
+
+fn parseDoctorArgs(opts: *DoctorOptions, args: []const []const u8) !bool {
+    var i: usize = 0;
+    while (i < args.len) {
+        if (isHelpFlag(args[i])) return true;
+        const part = splitFlagValue(args[i]);
+        if (std.mem.eql(u8, part.flag, "--json")) {
+            if (part.inline_val != null) return error.UnknownOption;
+            opts.json = true;
+            i += 1;
+        } else if (std.mem.eql(u8, part.flag, "-d") or std.mem.eql(u8, part.flag, "--device")) {
+            opts.device_path = try consumeFlagValue(part, args, &i);
+        } else {
+            return error.UnknownOption;
+        }
+    }
+    return false;
 }
 
 pub fn parseFromSlice(args: []const []const u8) !CliOptions {
@@ -127,19 +181,23 @@ pub fn parseFromSlice(args: []const []const u8) !CliOptions {
     }
 
     const first = args[1];
-    if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "help")) {
+    if (isHelpFlag(first) or std.mem.eql(u8, first, "help")) {
         return CliOptions{ .subcommand = .help };
     }
     if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "version")) {
         return CliOptions{ .subcommand = .version };
     }
     if (std.mem.eql(u8, first, "probe")) {
-        return CliOptions{ .subcommand = .probe };
+        var opts = CliOptions{ .subcommand = .probe };
+        if (args.len > 2 and try parseDoctorArgs(&opts.doctor, args[2..])) {
+            return CliOptions{ .subcommand = .help };
+        }
+        return opts;
     }
     if (std.mem.eql(u8, first, "record")) {
         var opts = CliOptions{ .subcommand = .record };
-        if (args.len > 2) {
-            try parseRecordArgs(&opts.record, args[2..]);
+        if (args.len > 2 and try parseRecordArgs(&opts.record, args[2..])) {
+            return CliOptions{ .subcommand = .help };
         }
         return opts;
     }
@@ -288,4 +346,26 @@ test "parseFromSlice audio options" {
     const rec_custom_src = [_][]const u8{ "wlrec", "record", "--audio", "alsa_input.usb-mic" };
     const c_opts = try parseFromSlice(&rec_custom_src);
     try std.testing.expectEqualStrings("alsa_input.usb-mic", c_opts.record.audio_mode.device);
+}
+
+test "parseFromSlice supports --flag=value, bare booleans, and universal --help" {
+    const eq_args = [_][]const u8{
+        "wlrec",                        "record",
+        "--output=a.mp4",               "--fps=30",
+        "--device=/dev/dri/renderD129",
+    };
+    const eq_opts = try parseFromSlice(&eq_args);
+    try std.testing.expectEqualStrings("a.mp4", eq_opts.record.outputs()[0]);
+    try std.testing.expectEqual(@as(u32, 30), eq_opts.record.fps);
+    try std.testing.expectEqualStrings("/dev/dri/renderD129", eq_opts.record.device_path);
+
+    const rec_help = [_][]const u8{ "wlrec", "record", "-o", "a.mp4", "--help" };
+    const rh_opts = try parseFromSlice(&rec_help);
+    try std.testing.expectEqual(Subcommand.help, rh_opts.subcommand);
+
+    const doc_args = [_][]const u8{ "wlrec", "probe", "--json", "--device=/dev/dri/renderD129" };
+    const doc_opts = try parseFromSlice(&doc_args);
+    try std.testing.expectEqual(Subcommand.probe, doc_opts.subcommand);
+    try std.testing.expectEqual(true, doc_opts.doctor.json);
+    try std.testing.expectEqualStrings("/dev/dri/renderD129", doc_opts.doctor.device_path);
 }
