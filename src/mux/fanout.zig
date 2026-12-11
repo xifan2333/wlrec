@@ -5,7 +5,16 @@ const sink = @import("sink.zig");
 const FanoutSlot = struct {
     sink: sink.MuxSink,
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Packets handed to this slot that never reached its sink: the write that failed plus every
+    /// packet skipped afterwards. RTMP workers count their own drops inside the sink.
+    dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 };
+
+fn slotStats(slot: *const FanoutSlot) sink.MuxStats {
+    var st = slot.sink.getStats();
+    st.packets_dropped += slot.dropped.load(.monotonic);
+    return st;
+}
 
 fn hasDuplicateTarget(targets: []const []const u8) bool {
     for (targets, 0..) |target, i| {
@@ -100,7 +109,10 @@ pub const MuxFanout = struct {
     }
 
     fn writeToSlot(slot: *FanoutSlot, comptime is_video: bool, raw_pkt: *const c.AVPacket) bool {
-        if (slot.failed.load(.acquire)) return false;
+        if (slot.failed.load(.acquire)) {
+            _ = slot.dropped.fetchAdd(1, .monotonic);
+            return false;
+        }
         const result = if (is_video)
             slot.sink.writeVideoPacket(raw_pkt)
         else
@@ -108,6 +120,7 @@ pub const MuxFanout = struct {
 
         result catch |err| {
             slot.failed.store(true, .release);
+            _ = slot.dropped.fetchAdd(1, .monotonic);
             std.log.warn("mux fanout sink isolated ({s}): {s}", .{ slot.sink.target_z, @errorName(err) });
             return false;
         };
@@ -158,7 +171,7 @@ pub const MuxFanout = struct {
     pub fn getStats(self: *const MuxFanout) sink.MuxStats {
         var total = sink.MuxStats{};
         for (self.slots) |*slot| {
-            const st = slot.sink.getStats();
+            const st = slotStats(slot);
             total.packets_written += st.packets_written;
             total.packets_dropped += st.packets_dropped;
             total.bytes_written += st.bytes_written;
@@ -168,7 +181,7 @@ pub const MuxFanout = struct {
     }
 
     pub fn sinkStats(self: *const MuxFanout, index: usize) sink.MuxStats {
-        return self.slots[index].sink.getStats();
+        return slotStats(&self.slots[index]);
     }
 
     pub fn sinkFailed(self: *const MuxFanout, index: usize) bool {
@@ -345,6 +358,10 @@ test "MuxFanout isolates single local sink failure while preserving healthy sibl
     try std.testing.expectEqual(@as(usize, 1), fanout.failedCount());
     try std.testing.expectEqual(@as(u64, 3), fanout.sinkStats(0).packets_written);
     try std.testing.expectEqual(@as(u64, 0), fanout.sinkStats(1).packets_written);
+    // The failed write and the two packets skipped afterwards all count as dropped.
+    try std.testing.expectEqual(@as(u64, 0), fanout.sinkStats(0).packets_dropped);
+    try std.testing.expectEqual(@as(u64, 3), fanout.sinkStats(1).packets_dropped);
+    try std.testing.expectEqual(@as(u64, 3), fanout.getStats().packets_dropped);
 }
 
 // Reachable-RTMP fan-out scenarios (issue #7 acceptance): real FFmpeg listeners receive the
