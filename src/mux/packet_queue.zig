@@ -27,6 +27,12 @@ pub fn cloneForQueue(raw_pkt: *const c.AVPacket) ?*c.AVPacket {
     return cloned;
 }
 
+fn effectiveDts(pkt: *const c.AVPacket) i64 {
+    if (pkt.*.dts != c.AV_NOPTS_VALUE) return pkt.*.dts;
+    if (pkt.*.pts != c.AV_NOPTS_VALUE) return pkt.*.pts;
+    return 0;
+}
+
 /// Video and audio packet queues plus an eventfd that wakes the consumer thread.
 /// Each queue has exactly one producer thread and one consumer thread.
 pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usize) type {
@@ -65,6 +71,21 @@ pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usiz
             }
             self.signalWake();
             return true;
+        }
+
+        /// Pop the queued packet with the lowest DTS across both queues. Consumer side only.
+        pub fn popOrdered(self: *Self, video_tb: c.AVRational, audio_tb: c.AVRational) ?QueuedPacket {
+            const v_peek = self.video.peek();
+            const a_peek = self.audio.peek();
+            if (v_peek == null and a_peek == null) return null;
+
+            const pick_video = if (v_peek != null and a_peek != null)
+                c.av_compare_ts(effectiveDts(v_peek.?), video_tb, effectiveDts(a_peek.?), audio_tb) <= 0
+            else
+                v_peek != null;
+
+            if (pick_video) return .{ .kind = .video, .pkt = self.video.pop().? };
+            return .{ .kind = .audio, .pkt = self.audio.pop().? };
         }
 
         /// Free every queued packet and return how many were discarded. Consumer side only.

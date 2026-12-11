@@ -66,12 +66,6 @@ pub fn shouldDropForKeyframe(is_video: bool, is_keyframe: bool, wait_for_keyfram
     return true;
 }
 
-fn effectiveDts(pkt: *const c.AVPacket) i64 {
-    if (pkt.*.dts != c.AV_NOPTS_VALUE) return pkt.*.dts;
-    if (pkt.*.pts != c.AV_NOPTS_VALUE) return pkt.*.pts;
-    return 0;
-}
-
 fn copyCodecParams(codec_ctx: *const c.AVCodecContext) sink.MuxError!*c.AVCodecParameters {
     const codecpar = c.avcodec_parameters_alloc() orelse return sink.MuxError.OutOfMemory;
     errdefer {
@@ -293,24 +287,7 @@ pub const RtmpWorker = struct {
     }
 
     fn popNextOrderedPacket(self: *RtmpWorker) ?QueuedPacket {
-        const v_peek = self.queue.video.peek();
-        const a_peek = self.queue.audio.peek();
-        if (v_peek == null and a_peek == null) return null;
-
-        const pick_video = if (v_peek != null and a_peek != null)
-            c.av_compare_ts(
-                effectiveDts(v_peek.?),
-                self.video_src_time_base,
-                effectiveDts(a_peek.?),
-                self.audio_src_time_base,
-            ) <= 0
-        else
-            v_peek != null;
-
-        if (pick_video) {
-            return .{ .kind = .video, .pkt = self.queue.video.pop().? };
-        }
-        return .{ .kind = .audio, .pkt = self.queue.audio.pop().? };
+        return self.queue.popOrdered(self.video_src_time_base, self.audio_src_time_base);
     }
 
     fn writeOnePacket(self: *RtmpWorker, conn: *RtmpConnection, item: QueuedPacket) bool {
