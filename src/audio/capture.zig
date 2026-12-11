@@ -401,6 +401,110 @@ pub fn probePulseAudio() AudioProbeReport {
     return st.report;
 }
 
+pub const AudioSourceInfo = struct {
+    name: BoundedEndpointName = .{},
+    description: BoundedEndpointName = .{},
+    is_monitor: bool = false,
+    is_default_monitor: bool = false,
+    is_default_source: bool = false,
+
+    pub fn nameSlice(self: *const AudioSourceInfo) []const u8 {
+        return self.name.slice();
+    }
+
+    pub fn descriptionSlice(self: *const AudioSourceInfo) []const u8 {
+        return self.description.slice();
+    }
+};
+
+const ListSourcesState = struct {
+    allocator: std.mem.Allocator,
+    ml: *c.pa_threaded_mainloop,
+    default_sink: []const u8,
+    default_source: []const u8,
+    items: std.ArrayList(AudioSourceInfo) = .empty,
+    done: bool = false,
+    oom: bool = false,
+};
+
+fn isDefaultMonitorName(source_name: []const u8, default_sink: []const u8) bool {
+    if (default_sink.len == 0) return false;
+    const suffix = ".monitor";
+    if (source_name.len != default_sink.len + suffix.len) return false;
+    return std.mem.startsWith(u8, source_name, default_sink) and std.mem.endsWith(u8, source_name, suffix);
+}
+
+fn sourceListTrampoline(
+    _: ?*c.pa_context,
+    info_ptr: [*c]const c.pa_source_info,
+    eol: c_int,
+    userdata: ?*anyopaque,
+) callconv(.c) void {
+    const st: *ListSourcesState = @ptrCast(@alignCast(userdata orelse return));
+    if (eol != 0) {
+        st.done = true;
+        c.pa_threaded_mainloop_signal(st.ml, 0);
+        return;
+    }
+    if (info_ptr == null or st.oom) return;
+
+    const info = info_ptr.*;
+    var entry = AudioSourceInfo{
+        .is_monitor = info.monitor_of_sink != c.PA_INVALID_INDEX,
+    };
+    entry.name.setFromCStr(info.name);
+    entry.description.setFromCStr(info.description);
+    entry.is_default_source = st.default_source.len > 0 and std.mem.eql(u8, entry.nameSlice(), st.default_source);
+    entry.is_default_monitor = entry.is_monitor and isDefaultMonitorName(entry.nameSlice(), st.default_sink);
+    st.items.append(st.allocator, entry) catch {
+        st.oom = true;
+    };
+}
+
+/// Enumerate available PulseAudio / PipeWire-Pulse audio sources. Caller owns returned slice.
+pub fn listPulseAudioSources(allocator: std.mem.Allocator) AudioCaptureError![]AudioSourceInfo {
+    var conn = try PulseConnection.connect("wlrec-list", true);
+    defer conn.deinit();
+
+    c.pa_threaded_mainloop_lock(conn.mainloop);
+    defer c.pa_threaded_mainloop_unlock(conn.mainloop);
+
+    var probe_st = ProbeState{ .ml = conn.mainloop };
+    const info_op = c.pa_context_get_server_info(conn.context, serverInfoTrampoline, &probe_st) orelse {
+        return AudioCaptureError.ContextConnectFailed;
+    };
+    defer c.pa_operation_unref(info_op);
+    while (!probe_st.step_done and c.pa_operation_get_state(info_op) == c.PA_OPERATION_RUNNING) {
+        c.pa_threaded_mainloop_wait(conn.mainloop);
+    }
+
+    var list_st = ListSourcesState{
+        .allocator = allocator,
+        .ml = conn.mainloop,
+        .default_sink = probe_st.report.defaultSink(),
+        .default_source = probe_st.report.defaultSource(),
+    };
+    errdefer list_st.items.deinit(allocator);
+
+    const list_op = c.pa_context_get_source_info_list(conn.context, sourceListTrampoline, &list_st) orelse {
+        return AudioCaptureError.ContextConnectFailed;
+    };
+    defer c.pa_operation_unref(list_op);
+    while (!list_st.done and c.pa_operation_get_state(list_op) == c.PA_OPERATION_RUNNING) {
+        c.pa_threaded_mainloop_wait(conn.mainloop);
+    }
+
+    if (list_st.oom) return AudioCaptureError.OutOfMemory;
+    return list_st.items.toOwnedSlice(allocator) catch return AudioCaptureError.OutOfMemory;
+}
+
+test "isDefaultMonitorName matches sink.monitor suffix" {
+    try std.testing.expect(isDefaultMonitorName("alsa_output.pci.monitor", "alsa_output.pci"));
+    try std.testing.expect(!isDefaultMonitorName("alsa_output.pci", "alsa_output.pci"));
+    try std.testing.expect(!isDefaultMonitorName("other.monitor", "alsa_output.pci"));
+    try std.testing.expect(!isDefaultMonitorName("any.monitor", ""));
+}
+
 test "resolveSourceTarget validates explicit names and EventFd signals borrowed handle" {
     const desk = try resolveSourceTarget(std.testing.allocator, default_monitor_source);
     defer if (desk.owned) |o| std.testing.allocator.free(o);
