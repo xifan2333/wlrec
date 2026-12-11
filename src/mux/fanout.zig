@@ -184,10 +184,13 @@ pub const MuxFanout = struct {
         return slotStats(&self.slots[index]);
     }
 
+    /// Return true when the sink hit a terminal failure (write or finish error) and was isolated.
+    /// RTMP sinks reconnect on their own, so an outage never sets this; read their drops and reconnects.
     pub fn sinkFailed(self: *const MuxFanout, index: usize) bool {
         return self.slots[index].failed.load(.acquire);
     }
 
+    /// Count sinks for which `sinkFailed` is true.
     pub fn failedCount(self: *const MuxFanout) usize {
         var failed: usize = 0;
         for (self.slots) |*slot| {
@@ -311,6 +314,7 @@ test "MuxFanout writes multi-container A/V while isolating unreachable RTMP endp
     const agg = fanout.getStats();
     try std.testing.expectEqual(@as(u64, 18), agg.packets_written);
     try std.testing.expectEqual(@as(u64, 18), agg.packets_dropped);
+    // Unreachable RTMP endpoints drop packets but are not terminally failed: they keep retrying.
     try std.testing.expectEqual(@as(usize, 0), fanout.failedCount());
 
     const mp4_fd = c.open(mp4_z.ptr, c.O_RDONLY);
