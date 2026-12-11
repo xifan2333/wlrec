@@ -1,5 +1,6 @@
 pub const sink = @import("sink.zig");
 pub const rtmp = @import("rtmp.zig");
+pub const packet_queue = @import("packet_queue.zig");
 pub const fanout = @import("fanout.zig");
 
 pub const MuxError = sink.MuxError;
