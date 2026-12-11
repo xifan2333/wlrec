@@ -104,7 +104,8 @@ fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, s
             const res = try cli.doctor.runDoctor(allocator, opts.doctor, stdout);
             if (!res.isReady()) return 1;
         },
-        .audio_list => try cli.audio_list.runAudioList(allocator, opts.audio_list.json, stdout),
+        .audio_list => try cli.audio_list.runAudioList(allocator, opts.list.json, stdout),
+        .source_list => try cli.source_list.runSourceList(allocator, opts.list.json, stdout),
         .record => try handleRecordSubcommand(allocator, opts.record, stdout),
     }
     return 0;
