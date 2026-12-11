@@ -218,7 +218,9 @@ pub const FileWorker = struct {
         const size = packetSize(item.pkt);
         defer self.admission.release(size, pq.monotonicMs());
         if (self.failed.load(.acquire) or !self.writeOne(item)) {
-            self.failed.store(true, .release);
+            if (!self.failed.swap(true, .acq_rel)) {
+                std.log.warn("mux file worker: write failed, dropping the remaining packets", .{});
+            }
             _ = self.packets_dropped.fetchAdd(1, .monotonic);
         }
     }

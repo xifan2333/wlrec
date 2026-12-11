@@ -16,6 +16,11 @@ fn slotStats(slot: *const FanoutSlot) sink.MuxStats {
     return st;
 }
 
+/// A slot is failed once the fan-out isolated it or its file writer thread reported a write error.
+fn slotFailed(slot: *const FanoutSlot) bool {
+    return slot.failed.load(.acquire) or slot.sink.hasFailed();
+}
+
 fn hasDuplicateTarget(targets: []const []const u8) bool {
     for (targets, 0..) |target, i| {
         for (targets[i + 1 ..]) |other| {
@@ -109,7 +114,7 @@ pub const MuxFanout = struct {
     }
 
     fn writeToSlot(slot: *FanoutSlot, comptime is_video: bool, raw_pkt: *const c.AVPacket) bool {
-        if (slot.failed.load(.acquire)) {
+        if (slotFailed(slot)) {
             _ = slot.dropped.fetchAdd(1, .monotonic);
             return false;
         }
@@ -152,7 +157,7 @@ pub const MuxFanout = struct {
         var healthy_finished: usize = 0;
         var first_err: ?sink.MuxError = null;
         for (self.slots) |*slot| {
-            const was_failed = slot.failed.load(.acquire);
+            const was_failed = slotFailed(slot);
             slot.sink.finish() catch |err| {
                 slot.failed.store(true, .release);
                 std.log.warn("mux fanout finish failed ({s}): {s}", .{ slot.sink.target_z, @errorName(err) });
@@ -187,14 +192,14 @@ pub const MuxFanout = struct {
     /// Return true when the sink hit a terminal failure (write or finish error) and was isolated.
     /// RTMP sinks reconnect on their own, so an outage never sets this; read their drops and reconnects.
     pub fn sinkFailed(self: *const MuxFanout, index: usize) bool {
-        return self.slots[index].failed.load(.acquire);
+        return slotFailed(&self.slots[index]);
     }
 
     /// Count sinks for which `sinkFailed` is true.
     pub fn failedCount(self: *const MuxFanout) usize {
         var failed: usize = 0;
         for (self.slots) |*slot| {
-            if (slot.failed.load(.acquire)) failed += 1;
+            if (slotFailed(slot)) failed += 1;
         }
         return failed;
     }
@@ -369,14 +374,15 @@ test "MuxFanout allows several raw .h264 outputs and writes identical streams to
     try std.testing.expect(fanout.sinkStats(0).bytes_written > 0);
 }
 
-/// Send `count` 64 KiB video packets: larger than avio's buffer, so every write reaches the OS.
-fn sendLargeVideoPackets(fanout: *MuxFanout, count: usize) !void {
+/// Send `count` 64 KiB video packets numbered from `first`: larger than avio's buffer, so every
+/// write reaches the OS. Only packet 0 is a keyframe.
+fn sendLargeVideoPackets(fanout: *MuxFanout, first: usize, count: usize) !void {
     var payload: [64 * 1024 + 5]u8 = undefined;
     @memset(&payload, 0x88);
     @memcpy(payload[0..5], &[_]u8{ 0x00, 0x00, 0x00, 0x01, 0x65 });
     var i: usize = 0;
     while (i < count) : (i += 1) {
-        const pkt = try sink.buildTestPacket(.{ .data = &payload, .pts = @as(i64, @intCast(i)) * 33, .duration = 33, .key = i == 0 });
+        const pkt = try sink.buildTestPacket(.{ .data = &payload, .pts = @as(i64, @intCast(first + i)) * 33, .duration = 33, .key = first + i == 0 });
         var holder: ?*c.AVPacket = pkt;
         defer c.av_packet_free(&holder);
         try fanout.writeVideoPacket(pkt);
@@ -417,8 +423,21 @@ test "MuxFanout isolates a sink whose target fails with a real I/O error" {
     defer fanout.deinit();
     try fanout.openStreams(vctx, null);
 
-    const sent: u64 = 20;
-    try sendLargeVideoPackets(&fanout, sent);
+    const total: usize = 20;
+    const sent: u64 = total;
+    // avio buffers the container header and the first packets, so the write error only surfaces after
+    // a few of them. Feed packets one at a time until the worker reports it: the slot must flag the
+    // failure on its own, without finish() and without a later packet being rejected.
+    var next: usize = 0;
+    while (next < total and !fanout.sinkFailed(1)) : (next += 1) {
+        try sendLargeVideoPackets(&fanout, next, 1);
+        for (fanout.slots) |*slot| slot.sink.waitIdle();
+    }
+    try std.testing.expect(fanout.sinkFailed(1));
+    try std.testing.expect(next < total);
+    try std.testing.expect(!fanout.sinkFailed(0));
+
+    try sendLargeVideoPackets(&fanout, next, total - next);
     try fanout.finish();
 
     try std.testing.expect(!fanout.sinkFailed(0));

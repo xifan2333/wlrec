@@ -260,6 +260,12 @@ pub const MuxSink = struct {
         if (worker_failed) return MuxError.PacketWriteFailed;
     }
 
+    /// Return true once the file writer thread hit a write error. RTMP sinks never report this.
+    pub fn hasFailed(self: *const MuxSink) bool {
+        if (self.file_worker) |worker| return worker.hasFailed();
+        return false;
+    }
+
     /// Block until every file packet queued so far was written or dropped, so the caller can read
     /// the file or flush the muxer without racing the writer thread. RTMP sinks are unaffected.
     pub fn waitIdle(self: *const MuxSink) void {
