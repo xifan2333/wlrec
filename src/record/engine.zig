@@ -28,7 +28,7 @@ pub const RecordConfig = struct {
     qp: u8 = 23,
     qp_explicit: bool = false,
     bitrate: ?u32 = null,
-    audio_mode: common.AudioSourceMode = .none,
+    audio_sources: []const []const u8 = &.{},
     audio_bitrate: u32 = audio.default_bitrate_bps,
     max_frames: ?u64 = null,
     duration_secs: u64 = 0,
@@ -234,10 +234,10 @@ fn initAudioPipelineIfEnabled(
     config: RecordConfig,
     global_header: bool,
 ) !?*audio.AudioPipeline {
-    if (!config.audio_mode.isEnabled()) return null;
+    if (config.audio_sources.len == 0) return null;
     const ap = audio.AudioPipeline.init(
         allocator,
-        config.audio_mode,
+        config.audio_sources,
         config.audio_bitrate,
         global_header,
     ) catch |err| return mapAudioError(err);
@@ -520,7 +520,7 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
 
     var sink = mux.MuxFanout.init(allocator, config.output_paths) catch |err| return mapMuxError(err);
     defer sink.deinit();
-    if (config.audio_mode.isEnabled() and !sink.supportsAudio()) {
+    if (config.audio_sources.len > 0 and !sink.supportsAudio()) {
         return error.UnsupportedTarget;
     }
 
@@ -620,7 +620,7 @@ test "RecordStats default values and rate control selection" {
         RecordError.UnsupportedTarget,
         runRecording(std.testing.allocator, .{
             .output_paths = &.{"/tmp/wlrec-raw-reject.h264"},
-            .audio_mode = .desktop,
+            .audio_sources = &.{"@DEFAULT_MONITOR@"},
         }),
     );
 

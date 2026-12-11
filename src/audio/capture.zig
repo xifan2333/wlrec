@@ -88,18 +88,11 @@ const ResolvedTarget = struct {
 
 fn resolveSourceTarget(
     allocator: std.mem.Allocator,
-    mode: common.AudioSourceMode,
+    source_name: []const u8,
 ) AudioCaptureError!ResolvedTarget {
-    return switch (mode) {
-        .desktop => .{ .ptr = default_monitor_source.ptr },
-        .mic => .{ .ptr = default_mic_source.ptr },
-        .device => |name| {
-            if (name.len == 0) return AudioCaptureError.InvalidSource;
-            const duped = allocator.dupeSentinel(u8, name, 0) catch return AudioCaptureError.OutOfMemory;
-            return .{ .ptr = duped.ptr, .owned = duped };
-        },
-        .none, .both => AudioCaptureError.InvalidSource,
-    };
+    _ = common.validateAudioSource(source_name) catch return AudioCaptureError.InvalidSource;
+    const duped = allocator.dupeSentinel(u8, source_name, 0) catch return AudioCaptureError.OutOfMemory;
+    return .{ .ptr = duped.ptr, .owned = duped };
 }
 
 fn mainloopSignalCb(ml_ptr: ?*c.pa_threaded_mainloop) void {
@@ -216,10 +209,10 @@ pub const AudioCapture = struct {
 
     pub fn init(
         allocator: std.mem.Allocator,
-        mode: common.AudioSourceMode,
+        source_name: []const u8,
         wake_signal: EventSignal,
     ) AudioCaptureError!*AudioCapture {
-        const target = try resolveSourceTarget(allocator, mode);
+        const target = try resolveSourceTarget(allocator, source_name);
         errdefer if (target.owned) |owned| allocator.free(owned);
 
         const self = allocator.create(AudioCapture) catch return AudioCaptureError.OutOfMemory;
@@ -408,20 +401,16 @@ pub fn probePulseAudio() AudioProbeReport {
     return st.report;
 }
 
-test "resolveSourceTarget maps built-in modes and EventFd signals borrowed handle" {
-    const desk = try resolveSourceTarget(std.testing.allocator, .desktop);
+test "resolveSourceTarget validates explicit names and EventFd signals borrowed handle" {
+    const desk = try resolveSourceTarget(std.testing.allocator, default_monitor_source);
+    defer if (desk.owned) |o| std.testing.allocator.free(o);
     try std.testing.expectEqualStrings("@DEFAULT_MONITOR@", std.mem.span(desk.ptr));
-    try std.testing.expect(desk.owned == null);
 
-    const mic = try resolveSourceTarget(std.testing.allocator, .mic);
-    try std.testing.expectEqualStrings("@DEFAULT_SOURCE@", std.mem.span(mic.ptr));
-
-    const custom = try resolveSourceTarget(std.testing.allocator, .{ .device = "custom.src" });
+    const custom = try resolveSourceTarget(std.testing.allocator, "custom.src");
     defer if (custom.owned) |o| std.testing.allocator.free(o);
     try std.testing.expectEqualStrings("custom.src", std.mem.span(custom.ptr));
 
-    try std.testing.expectError(AudioCaptureError.InvalidSource, resolveSourceTarget(std.testing.allocator, .none));
-    try std.testing.expectError(AudioCaptureError.InvalidSource, resolveSourceTarget(std.testing.allocator, .both));
+    try std.testing.expectError(AudioCaptureError.InvalidSource, resolveSourceTarget(std.testing.allocator, ""));
 
     var wake = try EventFd.init();
     defer wake.deinit();

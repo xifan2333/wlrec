@@ -43,40 +43,19 @@ pub const MuxSinkType = enum {
     rtmp,
 };
 
+pub const max_audio_sources: usize = 2;
+
 pub const AudioSourceParseError = error{
     InvalidAudioSource,
 };
 
-/// Selected real-time audio capture source mode.
-pub const AudioSourceMode = union(enum) {
-    none,
-    desktop,
-    mic,
-    both,
-    device: []const u8,
-
-    pub fn isEnabled(self: AudioSourceMode) bool {
-        return self != .none;
+/// Validate a PulseAudio/PipeWire audio source name (non-empty, no embedded NUL).
+pub fn validateAudioSource(spec: []const u8) AudioSourceParseError![]const u8 {
+    if (spec.len == 0 or std.mem.indexOfScalar(u8, spec, 0) != null) {
+        return AudioSourceParseError.InvalidAudioSource;
     }
-
-    pub fn parse(spec: []const u8) AudioSourceParseError!AudioSourceMode {
-        if (spec.len == 0) return AudioSourceParseError.InvalidAudioSource;
-        const NamedMode = struct { name: []const u8, mode: AudioSourceMode };
-        const builtins = [_]NamedMode{
-            .{ .name = "none", .mode = .none },
-            .{ .name = "desktop", .mode = .desktop },
-            .{ .name = "mic", .mode = .mic },
-            .{ .name = "both", .mode = .both },
-        };
-        for (builtins) |entry| {
-            if (std.ascii.eqlIgnoreCase(spec, entry.name)) return entry.mode;
-        }
-        if (std.mem.indexOfScalar(u8, spec, 0) != null) {
-            return AudioSourceParseError.InvalidAudioSource;
-        }
-        return .{ .device = spec };
-    }
-};
+    return spec;
+}
 
 /// Aggregate recording session metrics returned upon completion.
 pub const SessionStats = struct {
@@ -102,25 +81,14 @@ test "SessionStats averageFps calculation" {
     try std.testing.expectEqual(@as(f64, 30.0), stats.averageFps());
 }
 
-test "AudioSourceMode parses built-in modes and custom source names" {
-    const none_mode = try AudioSourceMode.parse("none");
-    try std.testing.expect(!none_mode.isEnabled());
+test "validateAudioSource accepts explicit source names and rejects empty or NUL" {
+    const mon = try validateAudioSource("@DEFAULT_MONITOR@");
+    try std.testing.expectEqualStrings("@DEFAULT_MONITOR@", mon);
 
-    const desktop_mode = try AudioSourceMode.parse("DESKTOP");
-    try std.testing.expect(desktop_mode.isEnabled());
-    try std.testing.expectEqual(AudioSourceMode.desktop, desktop_mode);
+    const custom = try validateAudioSource("alsa_input.usb-mic.mono-fallback");
+    try std.testing.expectEqualStrings("alsa_input.usb-mic.mono-fallback", custom);
 
-    const mic_mode = try AudioSourceMode.parse("mic");
-    try std.testing.expectEqual(AudioSourceMode.mic, mic_mode);
-
-    const both_mode = try AudioSourceMode.parse("Both");
-    try std.testing.expectEqual(AudioSourceMode.both, both_mode);
-
-    const custom_mode = try AudioSourceMode.parse("alsa_input.usb-mic.mono-fallback");
-    try std.testing.expect(custom_mode.isEnabled());
-    try std.testing.expectEqualStrings("alsa_input.usb-mic.mono-fallback", custom_mode.device);
-
-    try std.testing.expectError(AudioSourceParseError.InvalidAudioSource, AudioSourceMode.parse(""));
+    try std.testing.expectError(AudioSourceParseError.InvalidAudioSource, validateAudioSource(""));
     const nul_spec = [_]u8{ 'b', 'a', 'd', 0, 's', 'r', 'c' };
-    try std.testing.expectError(AudioSourceParseError.InvalidAudioSource, AudioSourceMode.parse(&nul_spec));
+    try std.testing.expectError(AudioSourceParseError.InvalidAudioSource, validateAudioSource(&nul_spec));
 }

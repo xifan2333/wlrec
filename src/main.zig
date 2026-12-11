@@ -8,26 +8,16 @@ pub const mux = @import("mux/lib.zig");
 pub const record = @import("record/lib.zig");
 pub const cli = @import("cli/lib.zig");
 
-fn audioModeLabel(mode: common.AudioSourceMode) []const u8 {
-    return switch (mode) {
-        .none => "none",
-        .desktop => "desktop",
-        .mic => "mic",
-        .both => "both",
-        .device => |name| name,
-    };
-}
-
-fn printOutputTargets(outputs: []const []const u8, stdout: anytype) !void {
-    for (outputs, 0..) |target, idx| {
+fn printStringList(items: []const []const u8, stdout: anytype) !void {
+    for (items, 0..) |item, idx| {
         if (idx > 0) try stdout.writeAll(", ");
-        try stdout.writeAll(target);
+        try stdout.writeAll(item);
     }
 }
 
 fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, stdout: anytype) !void {
     try stdout.writeAll("Recording screen to ");
-    try printOutputTargets(rec_opts.outputs(), stdout);
+    try printStringList(rec_opts.outputs(), stdout);
     if (rec_opts.bitrate) |br| {
         try stdout.print(" (device: {s}, fps: {}, bitrate: {} bps", .{
             rec_opts.device_path,
@@ -41,11 +31,11 @@ fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, stdout: anytype) !vo
             rec_opts.qp,
         });
     }
-    if (rec_opts.audio_mode.isEnabled()) {
-        try stdout.print(", audio: {s} @ {} bps", .{
-            audioModeLabel(rec_opts.audio_mode),
-            rec_opts.audio_bitrate,
-        });
+    const audio_srcs = rec_opts.audioSources();
+    if (audio_srcs.len > 0) {
+        try stdout.writeAll(", audio: ");
+        try printStringList(audio_srcs, stdout);
+        try stdout.print(" @ {} bps", .{rec_opts.audio_bitrate});
     }
     try stdout.writeAll(")...\n");
     try stdout.flush();
@@ -64,7 +54,7 @@ fn printRecordSummary(
     if (stats.outputs_count > 1) {
         try stdout.print(" across {} outputs", .{stats.outputs_count});
     }
-    if (rec_opts.audio_mode.isEnabled()) {
+    if (rec_opts.audioSources().len > 0) {
         try stdout.print(", audio: {} frames captured, {} encoded", .{
             stats.audio_frames_captured,
             stats.audio_frames_encoded,
@@ -97,7 +87,7 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
         .qp = rec_opts.qp,
         .qp_explicit = rec_opts.qp_explicit,
         .bitrate = rec_opts.bitrate,
-        .audio_mode = rec_opts.audio_mode,
+        .audio_sources = rec_opts.audioSources(),
         .audio_bitrate = rec_opts.audio_bitrate,
         .duration_secs = rec_opts.duration_secs,
     };
