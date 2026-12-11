@@ -42,6 +42,8 @@ pub const RecordStats = struct {
     packets_dropped: u64 = 0,
     reconnects: u64 = 0,
     outputs_count: usize = 0,
+    /// Outputs that hit a terminal failure (file I/O error or finish failure) and were isolated.
+    /// RTMP outages are not counted here: they show up in `packets_dropped` and `reconnects`.
     outputs_failed: usize = 0,
     first_keyframe_seen: bool = false,
     audio_frames_captured: u64 = 0,
