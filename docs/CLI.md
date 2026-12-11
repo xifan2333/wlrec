@@ -1,0 +1,94 @@
+# wlrec CLI Specification
+
+This document defines the command-line interface contract for `wlrec`. It follows the GitHub CLI (`gh`) convention: a small set of top-level verbs paired with `<resource> <action>` subcommand groups, consistent flags, and script-friendly output.
+
+---
+
+## 1. Design Principles
+
+1. **Minimal Core, Extensible Surface**: Add new capabilities under resource groups (`<resource> <action>`) rather than multiplying top-level flags.
+2. **No Legacy Aliases**: When a command or option is renamed or removed (e.g., `probe` -> `doctor`, `--audio desktop|mic|both`), do not keep compatibility aliases.
+3. **Explicit Over Magic**: Pass real system identifiers (PulseAudio/PipeWire source names, Wayland output names) rather than inventing wrapper enums. Always pair explicit inputs with a `list` subcommand for discovery.
+4. **Script-First Output**: `stdout` carries structured or primary output; `stderr` carries logs, progress, and warnings.
+
+---
+
+## 2. Command Tree
+
+```text
+wlrec <command> [subcommand] [flags]
+```
+
+### Core Verbs
+- `wlrec record [flags]` — Capture and encode video/audio to one or more files or RTMP endpoints.
+- `wlrec doctor [flags]` — Inspect Wayland protocols, VAAPI/DRM hardware, and audio availability. Replaces `probe`.
+- `wlrec version` — Print version and build metadata.
+- `wlrec help [command]` — Print help for the root command or a specific subcommand.
+
+### Resource Groups (`<resource> <action>`)
+- `wlrec source list [flags]` — List available capture sources (Wayland outputs, toplevels when supported).
+- `wlrec audio list [flags]` — List available PulseAudio/PipeWire audio sources (marking default monitor and default input).
+- `wlrec device list [flags]` — List available DRM/VAAPI render nodes.
+
+Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the same `<resource> <action>` pattern.
+
+---
+
+## 3. Flag Conventions
+
+- **Long flags**: `--kebab-case`. Both `--flag value` and `--flag=value` are accepted.
+- **Boolean flags**: Bare switches (`--json`, `--no-cursor`), never `yes|no` values.
+- **Short flags**: Reserved for high-frequency options only:
+  - `-o`, `--output <target>` (repeatable)
+  - `-d`, `--device <path>`
+  - `-f`, `--fps <num>`
+  - `-q`, `--qp <num>`
+  - `-b`, `--bitrate <bps>`
+  - `-h`, `--help`
+  - `-v`, `--version`
+- **Universal help**: `-h` / `--help` works at any level (`wlrec --help`, `wlrec record --help`, `wlrec audio list --help`).
+- **Repeatable flags**: Only `-o`/`--output`, `--audio`, and FFmpeg option passthrough flags may be repeated. Repeating any other flag is a usage error.
+
+---
+
+## 4. Key Domain Rules
+
+### Audio Selection (`--audio`)
+- Omitting `--audio` disables audio capture.
+- `--audio <source>` is repeatable; each occurrence adds one PulseAudio/PipeWire source name (including native system names such as `@DEFAULT_MONITOR@` and `@DEFAULT_SOURCE@`).
+- No `wlrec`-specific magic words (`none`, `desktop`, `mic`, `both`).
+- Multiple `--audio` sources are mixed into a single audio track.
+- Discovery is provided by `wlrec audio list` (human-readable table by default, structured with `--json`).
+
+### Capture Source Selection (`--source`)
+- `--source <spec>` selects what to capture using explicit identifiers (e.g., `output:<name>`, `window:<id>`), discovered via `wlrec source list`.
+- Omitting `--source` captures the default output.
+
+### Video Codecs (`--codec`)
+- Use short, backend-agnostic names: `h264` (default), `hevc`, `av1`.
+- Do not expose FFmpeg-internal encoder names such as `h264_vaapi` as primary CLI values.
+- Advanced FFmpeg parameters use dedicated passthrough flags (e.g., `--video-opt key=value`, `--audio-opt key=value`, `--mux-opt key=value`).
+
+### Runtime Control (Signals)
+- `SIGINT` / `SIGTERM` — Graceful stop, flush queues, write trailers.
+- `SIGUSR1` — Save replay buffer (when replay mode is implemented).
+- `SIGUSR2` — Pause / resume recording (when implemented).
+
+---
+
+## 5. Output Streams & Exit Codes
+
+- **`stdout`**: Primary output only (tables, `--json` payloads, saved file paths).
+- **`stderr`**: Diagnostics, warnings, progress, and error messages.
+- **`--json`**: Supported by `doctor` and every `list` subcommand.
+- **Exit codes**:
+  - `0` — Success (`doctor` passes with only `OK` / `WARN`).
+  - `1` — Runtime failure or `doctor` reports at least one `FAIL`.
+  - `2` — CLI usage / argument parsing error.
+
+---
+
+## 6. Non-Goals
+
+- X11 capture, NVIDIA-specific capture/encode paths, GUI, screenshots, or plugin systems.
+- Single-dash multi-letter flags (e.g., `-bm`, `-keyint`).
