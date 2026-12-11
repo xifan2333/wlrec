@@ -184,11 +184,11 @@ pub const AudioPipeline = struct {
 
     pub fn init(
         allocator: std.mem.Allocator,
-        mode: common.AudioSourceMode,
+        sources: []const []const u8,
         bitrate_bps: u32,
         global_header: bool,
     ) AudioPipelineError!*AudioPipeline {
-        if (!mode.isEnabled()) return AudioPipelineError.InvalidConfig;
+        if (sources.len == 0 or sources.len > common.max_audio_sources) return AudioPipelineError.InvalidConfig;
 
         var in_wake = try capture.EventFd.init();
         errdefer in_wake.deinit();
@@ -206,14 +206,9 @@ pub const AudioPipeline = struct {
             if (maybe_cap) |cap| cap.deinit();
         };
 
-        if (mode == .both) {
-            created[0] = try capture.AudioCapture.init(allocator, .desktop, sig);
-            count = 1;
-            created[1] = try capture.AudioCapture.init(allocator, .mic, sig);
-            count = 2;
-        } else {
-            created[0] = try capture.AudioCapture.init(allocator, mode, sig);
-            count = 1;
+        for (sources) |src_name| {
+            created[count] = try capture.AudioCapture.init(allocator, src_name, sig);
+            count += 1;
         }
 
         const self = allocator.create(AudioPipeline) catch return AudioPipelineError.OutOfMemory;
@@ -361,7 +356,7 @@ pub const AudioPipeline = struct {
 test "AudioSessionMixer + AudioEncoder dual-source silent endpoint resilience and multi-block flush" {
     try std.testing.expectError(
         AudioPipelineError.InvalidConfig,
-        AudioPipeline.init(std.testing.allocator, .none, encoder.default_bitrate_bps, true),
+        AudioPipeline.init(std.testing.allocator, &.{}, encoder.default_bitrate_bps, true),
     );
 
     var enc = try encoder.AudioEncoder.init(encoder.default_bitrate_bps, true);

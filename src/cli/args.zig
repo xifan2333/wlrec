@@ -5,6 +5,7 @@ const audio = @import("../audio/lib.zig");
 pub const Subcommand = enum {
     doctor,
     record,
+    audio_list,
     help,
     version,
 };
@@ -21,13 +22,18 @@ pub const RecordOptions = struct {
     qp: u8 = 23,
     qp_explicit: bool = false,
     bitrate: ?u32 = null,
-    audio_mode: common.AudioSourceMode = .none,
+    audio_sources: [common.max_audio_sources][]const u8 = @splat(""),
+    audio_source_count: usize = 0,
     audio_bitrate: u32 = audio.default_bitrate_bps,
     duration_secs: u64 = 0,
 
     pub fn outputs(self: *const RecordOptions) []const []const u8 {
         if (self.output_count == 0) return &default_outputs;
         return self.output_paths[0..self.output_count];
+    }
+
+    pub fn audioSources(self: *const RecordOptions) []const []const u8 {
+        return self.audio_sources[0..self.audio_source_count];
     }
 };
 
@@ -36,10 +42,15 @@ pub const DoctorOptions = struct {
     json: bool = false,
 };
 
+pub const AudioListOptions = struct {
+    json: bool = false,
+};
+
 pub const CliOptions = struct {
     subcommand: Subcommand = .help,
     record: RecordOptions = .{},
     doctor: DoctorOptions = .{},
+    audio_list: AudioListOptions = .{},
 };
 
 pub const CliError = error{
@@ -48,6 +59,7 @@ pub const CliError = error{
     MissingOptionValue,
     InvalidNumber,
     InvalidAudioSource,
+    TooManyAudioSources,
     TooManyOutputs,
 };
 
@@ -84,7 +96,10 @@ fn setDuration(opts: *RecordOptions, val: []const u8) CliError!void {
 }
 
 fn setAudio(opts: *RecordOptions, val: []const u8) CliError!void {
-    opts.audio_mode = common.AudioSourceMode.parse(val) catch return error.InvalidAudioSource;
+    const valid = common.validateAudioSource(val) catch return error.InvalidAudioSource;
+    if (opts.audio_source_count >= common.max_audio_sources) return error.TooManyAudioSources;
+    opts.audio_sources[opts.audio_source_count] = valid;
+    opts.audio_source_count += 1;
 }
 
 fn setAudioBitrate(opts: *RecordOptions, val: []const u8) CliError!void {
@@ -175,33 +190,55 @@ fn parseDoctorArgs(opts: *DoctorOptions, args: []const []const u8) !bool {
     return false;
 }
 
-pub fn parseFromSlice(args: []const []const u8) !CliOptions {
-    if (args.len <= 1) {
+fn parseAudioListArgs(opts: *AudioListOptions, args: []const []const u8) !bool {
+    for (args) |arg| {
+        if (isHelpFlag(arg)) return true;
+        if (std.mem.eql(u8, arg, "--json")) {
+            opts.json = true;
+        } else {
+            return error.UnknownOption;
+        }
+    }
+    return false;
+}
+
+fn parseAudioCommand(rest: []const []const u8) !CliOptions {
+    if (rest.len == 0 or isHelpFlag(rest[0])) return CliOptions{ .subcommand = .help };
+    if (!std.mem.eql(u8, rest[0], "list")) return error.UnknownSubcommand;
+    var opts = CliOptions{ .subcommand = .audio_list };
+    if (rest.len > 1 and try parseAudioListArgs(&opts.audio_list, rest[1..])) {
         return CliOptions{ .subcommand = .help };
     }
+    return opts;
+}
+
+fn parseDoctorCommand(rest: []const []const u8) !CliOptions {
+    var opts = CliOptions{ .subcommand = .doctor };
+    if (rest.len > 0 and try parseDoctorArgs(&opts.doctor, rest)) {
+        return CliOptions{ .subcommand = .help };
+    }
+    return opts;
+}
+
+fn parseRecordCommand(rest: []const []const u8) !CliOptions {
+    var opts = CliOptions{ .subcommand = .record };
+    if (rest.len > 0 and try parseRecordArgs(&opts.record, rest)) {
+        return CliOptions{ .subcommand = .help };
+    }
+    return opts;
+}
+
+pub fn parseFromSlice(args: []const []const u8) !CliOptions {
+    if (args.len <= 1) return CliOptions{ .subcommand = .help };
 
     const first = args[1];
-    if (isHelpFlag(first) or std.mem.eql(u8, first, "help")) {
-        return CliOptions{ .subcommand = .help };
-    }
+    if (isHelpFlag(first) or std.mem.eql(u8, first, "help")) return CliOptions{ .subcommand = .help };
     if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "version")) {
         return CliOptions{ .subcommand = .version };
     }
-    if (std.mem.eql(u8, first, "doctor")) {
-        var opts = CliOptions{ .subcommand = .doctor };
-        if (args.len > 2 and try parseDoctorArgs(&opts.doctor, args[2..])) {
-            return CliOptions{ .subcommand = .help };
-        }
-        return opts;
-    }
-    if (std.mem.eql(u8, first, "record")) {
-        var opts = CliOptions{ .subcommand = .record };
-        if (args.len > 2 and try parseRecordArgs(&opts.record, args[2..])) {
-            return CliOptions{ .subcommand = .help };
-        }
-        return opts;
-    }
-
+    if (std.mem.eql(u8, first, "doctor")) return parseDoctorCommand(args[2..]);
+    if (std.mem.eql(u8, first, "audio")) return parseAudioCommand(args[2..]);
+    if (std.mem.eql(u8, first, "record")) return parseRecordCommand(args[2..]);
     return error.UnknownSubcommand;
 }
 
@@ -215,6 +252,7 @@ pub fn printUsage(writer: anytype) !void {
         \\Subcommands:
         \\  doctor              Inspect Wayland, VAAPI, and audio environment
         \\  record              Record screen using Wayland copy capture & VAAPI
+        \\  audio list          List available PulseAudio/PipeWire audio sources
         \\  help, -h, --help    Show this help message
         \\  version, -v         Show version information
         \\
@@ -228,7 +266,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  -f, --fps <num>        Capture framerate (default: 60)
         \\  -q, --qp <num>          H.264 CQP quantization parameter (default: 23; forces CQP even with rtmp targets)
         \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
-        \\  --audio <source>        Audio capture: none|desktop|mic|both|<source> (default: none)
+        \\  --audio <source>        PulseAudio/PipeWire audio source name; repeatable up to 2 (omit for no audio)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
         \\  --duration <seconds>    Recording duration limit in seconds (0 = unlimited)
         \\
@@ -343,16 +381,23 @@ test "parseFromSlice audio options" {
     const rec_audio = [_][]const u8{
         "wlrec",           "record",
         "-o",              "out.mp4",
-        "--audio",         "both",
+        "--audio",         "@DEFAULT_MONITOR@",
+        "--audio",         "@DEFAULT_SOURCE@",
         "--audio-bitrate", "192000",
     };
     const opts = try parseFromSlice(&rec_audio);
-    try std.testing.expectEqual(common.AudioSourceMode.both, opts.record.audio_mode);
+    try std.testing.expectEqual(@as(usize, 2), opts.record.audioSources().len);
+    try std.testing.expectEqualStrings("@DEFAULT_MONITOR@", opts.record.audioSources()[0]);
+    try std.testing.expectEqualStrings("@DEFAULT_SOURCE@", opts.record.audioSources()[1]);
     try std.testing.expectEqual(@as(u32, 192_000), opts.record.audio_bitrate);
 
-    const rec_custom_src = [_][]const u8{ "wlrec", "record", "--audio", "alsa_input.usb-mic" };
-    const c_opts = try parseFromSlice(&rec_custom_src);
-    try std.testing.expectEqualStrings("alsa_input.usb-mic", c_opts.record.audio_mode.device);
+    const too_many = [_][]const u8{
+        "wlrec",   "record",
+        "--audio", "src1",
+        "--audio", "src2",
+        "--audio", "src3",
+    };
+    try std.testing.expectError(error.TooManyAudioSources, parseFromSlice(&too_many));
 }
 
 test "parseFromSlice supports --flag=value, bare booleans, and universal --help" {
@@ -375,4 +420,13 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
     try std.testing.expectEqual(Subcommand.doctor, doc_opts.subcommand);
     try std.testing.expectEqual(true, doc_opts.doctor.json);
     try std.testing.expectEqualStrings("/dev/dri/renderD129", doc_opts.doctor.device_path);
+
+    const al_args = [_][]const u8{ "wlrec", "audio", "list", "--json" };
+    const al_opts = try parseFromSlice(&al_args);
+    try std.testing.expectEqual(Subcommand.audio_list, al_opts.subcommand);
+    try std.testing.expectEqual(true, al_opts.audio_list.json);
+
+    const al_help = [_][]const u8{ "wlrec", "audio", "list", "--help" };
+    const alh_opts = try parseFromSlice(&al_help);
+    try std.testing.expectEqual(Subcommand.help, alh_opts.subcommand);
 }

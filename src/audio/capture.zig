@@ -88,18 +88,11 @@ const ResolvedTarget = struct {
 
 fn resolveSourceTarget(
     allocator: std.mem.Allocator,
-    mode: common.AudioSourceMode,
+    source_name: []const u8,
 ) AudioCaptureError!ResolvedTarget {
-    return switch (mode) {
-        .desktop => .{ .ptr = default_monitor_source.ptr },
-        .mic => .{ .ptr = default_mic_source.ptr },
-        .device => |name| {
-            if (name.len == 0) return AudioCaptureError.InvalidSource;
-            const duped = allocator.dupeSentinel(u8, name, 0) catch return AudioCaptureError.OutOfMemory;
-            return .{ .ptr = duped.ptr, .owned = duped };
-        },
-        .none, .both => AudioCaptureError.InvalidSource,
-    };
+    _ = common.validateAudioSource(source_name) catch return AudioCaptureError.InvalidSource;
+    const duped = allocator.dupeSentinel(u8, source_name, 0) catch return AudioCaptureError.OutOfMemory;
+    return .{ .ptr = duped.ptr, .owned = duped };
 }
 
 fn mainloopSignalCb(ml_ptr: ?*c.pa_threaded_mainloop) void {
@@ -216,10 +209,10 @@ pub const AudioCapture = struct {
 
     pub fn init(
         allocator: std.mem.Allocator,
-        mode: common.AudioSourceMode,
+        source_name: []const u8,
         wake_signal: EventSignal,
     ) AudioCaptureError!*AudioCapture {
-        const target = try resolveSourceTarget(allocator, mode);
+        const target = try resolveSourceTarget(allocator, source_name);
         errdefer if (target.owned) |owned| allocator.free(owned);
 
         const self = allocator.create(AudioCapture) catch return AudioCaptureError.OutOfMemory;
@@ -408,20 +401,120 @@ pub fn probePulseAudio() AudioProbeReport {
     return st.report;
 }
 
-test "resolveSourceTarget maps built-in modes and EventFd signals borrowed handle" {
-    const desk = try resolveSourceTarget(std.testing.allocator, .desktop);
+pub const AudioSourceInfo = struct {
+    name: BoundedEndpointName = .{},
+    description: BoundedEndpointName = .{},
+    is_monitor: bool = false,
+    is_default_monitor: bool = false,
+    is_default_source: bool = false,
+
+    pub fn nameSlice(self: *const AudioSourceInfo) []const u8 {
+        return self.name.slice();
+    }
+
+    pub fn descriptionSlice(self: *const AudioSourceInfo) []const u8 {
+        return self.description.slice();
+    }
+};
+
+const ListSourcesState = struct {
+    allocator: std.mem.Allocator,
+    ml: *c.pa_threaded_mainloop,
+    default_sink: []const u8,
+    default_source: []const u8,
+    items: std.ArrayList(AudioSourceInfo) = .empty,
+    done: bool = false,
+    oom: bool = false,
+};
+
+fn isDefaultMonitorName(source_name: []const u8, default_sink: []const u8) bool {
+    if (default_sink.len == 0) return false;
+    const suffix = ".monitor";
+    if (source_name.len != default_sink.len + suffix.len) return false;
+    return std.mem.startsWith(u8, source_name, default_sink) and std.mem.endsWith(u8, source_name, suffix);
+}
+
+fn sourceListTrampoline(
+    _: ?*c.pa_context,
+    info_ptr: [*c]const c.pa_source_info,
+    eol: c_int,
+    userdata: ?*anyopaque,
+) callconv(.c) void {
+    const st: *ListSourcesState = @ptrCast(@alignCast(userdata orelse return));
+    if (eol != 0) {
+        st.done = true;
+        c.pa_threaded_mainloop_signal(st.ml, 0);
+        return;
+    }
+    if (info_ptr == null or st.oom) return;
+
+    const info = info_ptr.*;
+    var entry = AudioSourceInfo{
+        .is_monitor = info.monitor_of_sink != c.PA_INVALID_INDEX,
+    };
+    entry.name.setFromCStr(info.name);
+    entry.description.setFromCStr(info.description);
+    entry.is_default_source = st.default_source.len > 0 and std.mem.eql(u8, entry.nameSlice(), st.default_source);
+    entry.is_default_monitor = entry.is_monitor and isDefaultMonitorName(entry.nameSlice(), st.default_sink);
+    st.items.append(st.allocator, entry) catch {
+        st.oom = true;
+    };
+}
+
+/// Enumerate available PulseAudio / PipeWire-Pulse audio sources. Caller owns returned slice.
+pub fn listPulseAudioSources(allocator: std.mem.Allocator) AudioCaptureError![]AudioSourceInfo {
+    var conn = try PulseConnection.connect("wlrec-list", true);
+    defer conn.deinit();
+
+    c.pa_threaded_mainloop_lock(conn.mainloop);
+    defer c.pa_threaded_mainloop_unlock(conn.mainloop);
+
+    var probe_st = ProbeState{ .ml = conn.mainloop };
+    const info_op = c.pa_context_get_server_info(conn.context, serverInfoTrampoline, &probe_st) orelse {
+        return AudioCaptureError.ContextConnectFailed;
+    };
+    defer c.pa_operation_unref(info_op);
+    while (!probe_st.step_done and c.pa_operation_get_state(info_op) == c.PA_OPERATION_RUNNING) {
+        c.pa_threaded_mainloop_wait(conn.mainloop);
+    }
+
+    var list_st = ListSourcesState{
+        .allocator = allocator,
+        .ml = conn.mainloop,
+        .default_sink = probe_st.report.defaultSink(),
+        .default_source = probe_st.report.defaultSource(),
+    };
+    errdefer list_st.items.deinit(allocator);
+
+    const list_op = c.pa_context_get_source_info_list(conn.context, sourceListTrampoline, &list_st) orelse {
+        return AudioCaptureError.ContextConnectFailed;
+    };
+    defer c.pa_operation_unref(list_op);
+    while (!list_st.done and c.pa_operation_get_state(list_op) == c.PA_OPERATION_RUNNING) {
+        c.pa_threaded_mainloop_wait(conn.mainloop);
+    }
+
+    if (list_st.oom) return AudioCaptureError.OutOfMemory;
+    return list_st.items.toOwnedSlice(allocator) catch return AudioCaptureError.OutOfMemory;
+}
+
+test "isDefaultMonitorName matches sink.monitor suffix" {
+    try std.testing.expect(isDefaultMonitorName("alsa_output.pci.monitor", "alsa_output.pci"));
+    try std.testing.expect(!isDefaultMonitorName("alsa_output.pci", "alsa_output.pci"));
+    try std.testing.expect(!isDefaultMonitorName("other.monitor", "alsa_output.pci"));
+    try std.testing.expect(!isDefaultMonitorName("any.monitor", ""));
+}
+
+test "resolveSourceTarget validates explicit names and EventFd signals borrowed handle" {
+    const desk = try resolveSourceTarget(std.testing.allocator, default_monitor_source);
+    defer if (desk.owned) |o| std.testing.allocator.free(o);
     try std.testing.expectEqualStrings("@DEFAULT_MONITOR@", std.mem.span(desk.ptr));
-    try std.testing.expect(desk.owned == null);
 
-    const mic = try resolveSourceTarget(std.testing.allocator, .mic);
-    try std.testing.expectEqualStrings("@DEFAULT_SOURCE@", std.mem.span(mic.ptr));
-
-    const custom = try resolveSourceTarget(std.testing.allocator, .{ .device = "custom.src" });
+    const custom = try resolveSourceTarget(std.testing.allocator, "custom.src");
     defer if (custom.owned) |o| std.testing.allocator.free(o);
     try std.testing.expectEqualStrings("custom.src", std.mem.span(custom.ptr));
 
-    try std.testing.expectError(AudioCaptureError.InvalidSource, resolveSourceTarget(std.testing.allocator, .none));
-    try std.testing.expectError(AudioCaptureError.InvalidSource, resolveSourceTarget(std.testing.allocator, .both));
+    try std.testing.expectError(AudioCaptureError.InvalidSource, resolveSourceTarget(std.testing.allocator, ""));
 
     var wake = try EventFd.init();
     defer wake.deinit();

@@ -13,7 +13,9 @@ pub const EventSignal = capture.EventSignal;
 pub const AudioCapture = capture.AudioCapture;
 pub const AudioCaptureError = capture.AudioCaptureError;
 pub const AudioProbeReport = capture.AudioProbeReport;
+pub const AudioSourceInfo = capture.AudioSourceInfo;
 pub const probePulseAudio = capture.probePulseAudio;
+pub const listPulseAudioSources = capture.listPulseAudioSources;
 
 pub const AudioEncoder = encoder.AudioEncoder;
 pub const EncodedAudioPacket = encoder.EncodedAudioPacket;
