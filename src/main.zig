@@ -15,18 +15,18 @@ fn printStringList(items: []const []const u8, stdout: anytype) !void {
     }
 }
 
-fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, stdout: anytype) !void {
+fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, device_path: []const u8, stdout: anytype) !void {
     try stdout.writeAll("Recording screen to ");
     try printStringList(rec_opts.outputs(), stdout);
     if (rec_opts.bitrate) |br| {
         try stdout.print(" (device: {s}, fps: {}, bitrate: {} bps", .{
-            rec_opts.device_path,
+            device_path,
             rec_opts.fps,
             br,
         });
     } else {
         try stdout.print(" (device: {s}, fps: {}, qp: {}", .{
-            rec_opts.device_path,
+            device_path,
             rec_opts.fps,
             rec_opts.qp,
         });
@@ -75,9 +75,10 @@ fn printRecordSummary(
 }
 
 fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.RecordOptions, stdout: anytype) !void {
-    try printRecordStartBanner(rec_opts, stdout);
+    const device_path = cli.doctor.resolveDrmDevice();
+    try printRecordStartBanner(rec_opts, device_path, stdout);
 
-    const dev_z = try allocator.dupeSentinel(u8, rec_opts.device_path, 0);
+    const dev_z = try allocator.dupeSentinel(u8, device_path, 0);
     defer allocator.free(dev_z);
 
     const config = record.engine.RecordConfig{
@@ -102,7 +103,7 @@ fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, s
         .help => try cli.args.printUsage(stdout),
         .version => try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n"),
         .doctor => {
-            const res = try cli.doctor.runDoctor(allocator, opts.doctor, stdout);
+            const res = try cli.doctor.runDoctor(allocator, opts.list.json, stdout);
             if (!res.isReady()) return 1;
         },
         .audio_list => try cli.audio_list.runAudioList(allocator, opts.list.json, stdout),

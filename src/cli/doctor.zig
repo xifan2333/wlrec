@@ -2,7 +2,17 @@ const std = @import("std");
 const c = @import("c");
 const capture = @import("../capture/lib.zig");
 const audio = @import("../audio/lib.zig");
-const args = @import("args.zig");
+
+pub const default_drm_device: []const u8 = "/dev/dri/renderD128";
+
+/// Resolve the DRM render node from `WLREC_DRM_DEVICE`, falling back to `/dev/dri/renderD128`.
+pub fn resolveDrmDevice() []const u8 {
+    if (c.getenv("WLREC_DRM_DEVICE")) |raw| {
+        const val = std.mem.span(raw);
+        if (val.len > 0) return val;
+    }
+    return default_drm_device;
+}
 
 pub const DoctorResult = struct {
     wayland_ok: bool = false,
@@ -217,20 +227,21 @@ pub fn writeJson(result: *const DoctorResult, device_path: []const u8, writer: a
 }
 
 /// Run system environment and hardware acceleration diagnostics.
-pub fn runDoctor(allocator: std.mem.Allocator, opts: args.DoctorOptions, writer: anytype) !DoctorResult {
+pub fn runDoctor(allocator: std.mem.Allocator, json: bool, writer: anytype) !DoctorResult {
+    const device_path = resolveDrmDevice();
     var result = DoctorResult{};
     collectWayland(&result);
-    collectVaapi(allocator, opts.device_path, &result);
+    collectVaapi(allocator, device_path, &result);
     collectAudio(&result);
 
-    if (opts.json) {
-        try writeJson(&result, opts.device_path, writer);
+    if (json) {
+        try writeJson(&result, device_path, writer);
         return result;
     }
 
     try writer.writeAll("=== wlrec Doctor ===\n\n");
     try writeWaylandText(&result, writer);
-    try writeVaapiText(&result, opts.device_path, writer);
+    try writeVaapiText(&result, device_path, writer);
     try writeAudioText(&result, writer);
 
     try writer.writeAll("\n[Verdict]\n");

@@ -28,7 +28,6 @@ wlrec <command> [subcommand] [flags]
 ### Resource Groups (`<resource> <action>`)
 - `wlrec source list [flags]` — List available capture sources (Wayland outputs, toplevels when supported).
 - `wlrec audio list [flags]` — List available PulseAudio/PipeWire audio sources (marking default monitor and default input).
-- `wlrec device list [flags]` — List available DRM/VAAPI render nodes.
 
 Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the same `<resource> <action>` pattern.
 
@@ -40,12 +39,12 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - **Boolean flags**: Bare switches (`--json`, `--no-cursor`), never `yes|no` values.
 - **Short flags**: Reserved for high-frequency options only:
   - `-o`, `--output <target>` (repeatable)
-  - `-d`, `--device <path>`
   - `-f`, `--fps <num>`
   - `-q`, `--qp <num>`
   - `-b`, `--bitrate <bps>`
   - `-h`, `--help`
   - `-v`, `--version`
+- **Environment overrides**: Development/hardware overrides stay out of CLI flags (e.g., `WLREC_DRM_DEVICE` overrides the default `/dev/dri/renderD128` render node).
 - **Universal help**: `-h` / `--help` works at any level (`wlrec --help`, `wlrec record --help`, `wlrec audio list --help`).
 - **Repeatable flags**: Only `-o`/`--output`, `--audio`, and FFmpeg option passthrough flags may be repeated. Repeating any other flag is a usage error.
 
