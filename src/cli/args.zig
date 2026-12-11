@@ -19,7 +19,6 @@ pub const RecordOptions = struct {
     output_paths: [max_output_targets][]const u8 = @splat(""),
     output_count: usize = 0,
     source_output: ?[]const u8 = null,
-    device_path: []const u8 = "/dev/dri/renderD128",
     fps: u32 = 60,
     qp: u8 = 23,
     qp_explicit: bool = false,
@@ -39,11 +38,6 @@ pub const RecordOptions = struct {
     }
 };
 
-pub const DoctorOptions = struct {
-    device_path: []const u8 = "/dev/dri/renderD128",
-    json: bool = false,
-};
-
 pub const ListOptions = struct {
     json: bool = false,
 };
@@ -51,7 +45,6 @@ pub const ListOptions = struct {
 pub const CliOptions = struct {
     subcommand: Subcommand = .help,
     record: RecordOptions = .{},
-    doctor: DoctorOptions = .{},
     list: ListOptions = .{},
 };
 
@@ -72,10 +65,6 @@ fn setOutput(opts: *RecordOptions, val: []const u8) CliError!void {
     if (opts.output_count >= max_output_targets) return error.TooManyOutputs;
     opts.output_paths[opts.output_count] = val;
     opts.output_count += 1;
-}
-
-fn setDevice(opts: *RecordOptions, val: []const u8) CliError!void {
-    opts.device_path = val;
 }
 
 fn setSource(opts: *RecordOptions, val: []const u8) CliError!void {
@@ -125,8 +114,6 @@ const flag_map = std.StaticStringMap(FlagHandler).initComptime(.{
     .{ "-o", setOutput },
     .{ "--output", setOutput },
     .{ "--source", setSource },
-    .{ "-d", setDevice },
-    .{ "--device", setDevice },
     .{ "-q", setQp },
     .{ "--qp", setQp },
     .{ "-b", setBitrate },
@@ -184,24 +171,6 @@ fn parseRecordArgs(opts: *RecordOptions, args: []const []const u8) !bool {
     return false;
 }
 
-fn parseDoctorArgs(opts: *DoctorOptions, args: []const []const u8) !bool {
-    var i: usize = 0;
-    while (i < args.len) {
-        if (isHelpFlag(args[i])) return true;
-        const part = splitFlagValue(args[i]);
-        if (std.mem.eql(u8, part.flag, "--json")) {
-            if (part.inline_val != null) return error.UnknownOption;
-            opts.json = true;
-            i += 1;
-        } else if (std.mem.eql(u8, part.flag, "-d") or std.mem.eql(u8, part.flag, "--device")) {
-            opts.device_path = try consumeFlagValue(part, args, &i);
-        } else {
-            return error.UnknownOption;
-        }
-    }
-    return false;
-}
-
 fn parseListArgs(opts: *ListOptions, args: []const []const u8) !bool {
     for (args) |arg| {
         if (isHelpFlag(arg)) return true;
@@ -226,7 +195,7 @@ fn parseListResourceCommand(subcmd: Subcommand, rest: []const []const u8) !CliOp
 
 fn parseDoctorCommand(rest: []const []const u8) !CliOptions {
     var opts = CliOptions{ .subcommand = .doctor };
-    if (rest.len > 0 and try parseDoctorArgs(&opts.doctor, rest)) {
+    if (rest.len > 0 and try parseListArgs(&opts.list, rest)) {
         return CliOptions{ .subcommand = .help };
     }
     return opts;
@@ -270,14 +239,12 @@ pub fn printUsage(writer: anytype) !void {
         \\  help, -h, --help    Show this help message
         \\  version, -v         Show version information
         \\
-        \\Doctor Options:
-        \\  -d, --device <path>    DRM render node path (default: /dev/dri/renderD128)
-        \\  --json                 Emit machine-readable JSON report
+        \\Doctor / List Options:
+        \\  --json                 Emit machine-readable JSON output
         \\
         \\Record Options:
         \\  -o, --output <path>    Output file (.mp4/.mkv/.flv/.h264) or rtmp:// URL; repeatable (default: output.h264)
         \\  --source <spec>        Capture source: output:<name> (see `wlrec source list`; default: first output)
-        \\  -d, --device <path>    DRM render node path (default: /dev/dri/renderD128)
         \\  -f, --fps <num>        Capture framerate (default: 60)
         \\  -q, --qp <num>          H.264 CQP quantization parameter (default: 23; forces CQP even with rtmp targets)
         \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
@@ -329,7 +296,6 @@ test "parseFromSlice record defaults and options" {
         "-q",         "18",
         "-b",         "8000000",
         "--duration", "10",
-        "-d",         "/dev/dri/renderD129",
     };
     const c_opts = try parseFromSlice(&rec_custom);
     try std.testing.expectEqual(Subcommand.record, c_opts.subcommand);
@@ -339,7 +305,6 @@ test "parseFromSlice record defaults and options" {
     try std.testing.expectEqual(@as(u8, 18), c_opts.record.qp);
     try std.testing.expectEqual(@as(?u32, 8_000_000), c_opts.record.bitrate);
     try std.testing.expectEqual(@as(u64, 10), c_opts.record.duration_secs);
-    try std.testing.expectEqualStrings("/dev/dri/renderD129", c_opts.record.device_path);
 
     const rec_multi = [_][]const u8{
         "wlrec",    "record",
@@ -417,24 +382,24 @@ test "parseFromSlice audio options" {
 
 test "parseFromSlice supports --flag=value, bare booleans, and universal --help" {
     const eq_args = [_][]const u8{
-        "wlrec",                        "record",
-        "--output=a.mp4",               "--fps=30",
-        "--device=/dev/dri/renderD129",
+        "wlrec",          "record",
+        "--output=a.mp4", "--fps=30",
     };
     const eq_opts = try parseFromSlice(&eq_args);
     try std.testing.expectEqualStrings("a.mp4", eq_opts.record.outputs()[0]);
     try std.testing.expectEqual(@as(u32, 30), eq_opts.record.fps);
-    try std.testing.expectEqualStrings("/dev/dri/renderD129", eq_opts.record.device_path);
 
     const rec_help = [_][]const u8{ "wlrec", "record", "-o", "a.mp4", "--help" };
     const rh_opts = try parseFromSlice(&rec_help);
     try std.testing.expectEqual(Subcommand.help, rh_opts.subcommand);
 
-    const doc_args = [_][]const u8{ "wlrec", "doctor", "--json", "--device=/dev/dri/renderD129" };
+    const doc_args = [_][]const u8{ "wlrec", "doctor", "--json" };
     const doc_opts = try parseFromSlice(&doc_args);
     try std.testing.expectEqual(Subcommand.doctor, doc_opts.subcommand);
-    try std.testing.expectEqual(true, doc_opts.doctor.json);
-    try std.testing.expectEqualStrings("/dev/dri/renderD129", doc_opts.doctor.device_path);
+    try std.testing.expectEqual(true, doc_opts.list.json);
+
+    const legacy_dev = [_][]const u8{ "wlrec", "doctor", "-d", "/dev/dri/renderD129" };
+    try std.testing.expectError(error.UnknownOption, parseFromSlice(&legacy_dev));
 
     const al_args = [_][]const u8{ "wlrec", "audio", "list", "--json" };
     const al_opts = try parseFromSlice(&al_args);
