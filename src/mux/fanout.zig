@@ -350,13 +350,39 @@ test "MuxFanout isolates single local sink failure while preserving healthy sibl
 // Reachable-RTMP fan-out scenarios (issue #7 acceptance): real FFmpeg listeners receive the
 // streams, so delivery is verified by the receiver's own frame count, not by sink counters.
 
-const ffmpeg_bin = "/usr/bin/ffmpeg";
-const ffprobe_bin = "/usr/bin/ffprobe";
-const first_rtmp_port: u16 = 19431;
+// Bare command names: the shell that spawns them resolves them through PATH.
+const ffmpeg_bin = "ffmpeg";
+const ffprobe_bin = "ffprobe";
 const warmup_packets: usize = 10;
 
+/// Return true when an executable called `name` exists in one of the PATH directories.
+fn onPath(name: []const u8) bool {
+    const path_env = std.mem.span(c.getenv("PATH") orelse return false);
+    var dirs = std.mem.splitScalar(u8, path_env, ':');
+    var buf: [4096]u8 = undefined;
+    while (dirs.next()) |dir| {
+        const candidate = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/{s}", .{ if (dir.len == 0) "." else dir, name }) catch continue;
+        buf[candidate.len] = 0;
+        if (c.access(@ptrCast(&buf[0]), c.X_OK) == 0) return true;
+    }
+    return false;
+}
+
 fn ffmpegAvailable() bool {
-    return c.access(ffmpeg_bin, c.X_OK) == 0 and c.access(ffprobe_bin, c.X_OK) == 0;
+    return onPath(ffmpeg_bin) and onPath(ffprobe_bin);
+}
+
+const RtmpPorts = struct { a: u16, b: u16 };
+
+/// Ask the kernel for two distinct free loopback ports by listening on port 0, then release them.
+/// A port can be taken again before the receiver binds it; for a test helper that window is accepted.
+fn freeRtmpPorts(io: std.Io) !RtmpPorts {
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var first = try addr.listen(io, .{});
+    defer first.deinit(io);
+    var second = try addr.listen(io, .{});
+    defer second.deinit(io);
+    return .{ .a = first.socket.address.getPort(), .b = second.socket.address.getPort() };
 }
 
 fn sleepMs(ms: i64) void {
@@ -529,7 +555,8 @@ const RtmpPaths = struct {
     url_a: []u8,
     url_b: []u8,
 
-    fn init(port_base: u16) !RtmpPaths {
+    fn init(io: std.Io) !RtmpPaths {
+        const ports = try freeRtmpPorts(io);
         const alloc = std.testing.allocator;
         var tpl = "/tmp/wlrec-rtmp-fanout-XXXXXX".*;
         const dir_ptr = c.mkdtemp(&tpl[0]) orelse return error.TempDirFailed;
@@ -547,9 +574,9 @@ const RtmpPaths = struct {
         errdefer alloc.free(rec_a);
         const rec_b = try tmpPath(dir, "b.flv");
         errdefer alloc.free(rec_b);
-        const url_a = try rtmpUrl(port_base, "a");
+        const url_a = try rtmpUrl(ports.a, "a");
         errdefer alloc.free(url_a);
-        const url_b = try rtmpUrl(port_base + 1, "b");
+        const url_b = try rtmpUrl(ports.b, "b");
         return .{ .dir = dir, .mp4 = mp4, .log_a = log_a, .log_b = log_b, .log_v = log_v, .rec_a = rec_a, .rec_b = rec_b, .url_a = url_a, .url_b = url_b };
     }
 
@@ -614,7 +641,7 @@ fn collectResult(io: std.Io, fanout: *const MuxFanout, paths: *const RtmpPaths, 
 }
 
 /// One fan-out session over [archive.mp4, rtmp A, rtmp B]; receiver B is optionally disturbed mid-stream.
-fn runRtmpScenario(scenario: Scenario, port_base: u16) !ScenarioResult {
+fn runRtmpScenario(scenario: Scenario) !ScenarioResult {
     if (!ffmpegAvailable()) return error.SkipZigTest;
 
     const prev_log = c.av_log_get_level();
@@ -627,7 +654,7 @@ fn runRtmpScenario(scenario: Scenario, port_base: u16) !ScenarioResult {
 
     var codecs = try TestCodecs.init();
     defer codecs.deinit();
-    var paths = try RtmpPaths.init(port_base);
+    var paths = try RtmpPaths.init(io);
     defer paths.deinit();
     var receivers = try Receivers.start(io, &paths);
     defer receivers.deinit();
@@ -660,8 +687,8 @@ fn expectFullDelivery(st: sink.MuxStats, video_sent: u64) !void {
 }
 
 /// Receiver B misbehaves; the archive and receiver A must still get every packet.
-fn expectSiblingsUnaffected(scenario: Scenario, port_base: u16) !void {
-    const r = try runRtmpScenario(scenario, port_base);
+fn expectSiblingsUnaffected(scenario: Scenario) !void {
+    const r = try runRtmpScenario(scenario);
     try expectFullDelivery(r.stats[0], r.video_sent);
     try expectFullDelivery(r.stats[1], r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
@@ -671,7 +698,7 @@ fn expectSiblingsUnaffected(scenario: Scenario, port_base: u16) !void {
 }
 
 test "MuxFanout delivers to a container and multiple reachable RTMP endpoints" {
-    const r = try runRtmpScenario(.delivery, first_rtmp_port);
+    const r = try runRtmpScenario(.delivery);
     for (r.stats) |st| try expectFullDelivery(st, r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_b);
@@ -680,15 +707,15 @@ test "MuxFanout delivers to a container and multiple reachable RTMP endpoints" {
 }
 
 test "MuxFanout isolates an RTMP endpoint that disconnects mid-stream" {
-    try expectSiblingsUnaffected(.disconnect, first_rtmp_port + 2);
+    try expectSiblingsUnaffected(.disconnect);
 }
 
 test "MuxFanout isolates an RTMP endpoint that stalls mid-stream" {
-    try expectSiblingsUnaffected(.stall, first_rtmp_port + 4);
+    try expectSiblingsUnaffected(.stall);
 }
 
 test "MuxFanout reconnects an RTMP endpoint without disturbing its siblings" {
-    const r = try runRtmpScenario(.reconnect, first_rtmp_port + 6);
+    const r = try runRtmpScenario(.reconnect);
     try expectFullDelivery(r.stats[0], r.video_sent);
     try expectFullDelivery(r.stats[1], r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
