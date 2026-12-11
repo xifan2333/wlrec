@@ -1,6 +1,7 @@
 const std = @import("std");
 const c = @import("c");
 const sink = @import("sink.zig");
+const pq = @import("packet_queue.zig");
 
 const FanoutSlot = struct {
     sink: sink.MuxSink,
@@ -453,6 +454,70 @@ test "MuxFanout isolates a sink whose target fails with a real I/O error" {
     try std.testing.expect(faulted.packets_dropped > 0);
     try std.testing.expect(faulted.packets_written < sent);
     try std.testing.expectEqual(sent, faulted.packets_written + faulted.packets_dropped);
+}
+
+fn sentinelPath(buf: []u8, comptime fmt: []const u8, args: anytype) ![:0]u8 {
+    const text = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args);
+    buf[text.len] = 0;
+    return buf[0..text.len :0];
+}
+
+test "MuxFanout does not delay sibling sinks while a file target is slow" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
+    const vctx = try sink.allocTestH264Context(true);
+    var vctx_opt: ?*c.AVCodecContext = vctx;
+    defer c.avcodec_free_context(&vctx_opt);
+
+    var dir_tpl = "/tmp/wlrec-slow-test-XXXXXX".*;
+    const dir_ptr = c.mkdtemp(&dir_tpl[0]) orelse return error.TempDirFailed;
+    const dir_slice = std.mem.span(dir_ptr);
+    defer _ = c.rmdir(dir_ptr);
+
+    var slow_buf: [128]u8 = undefined;
+    const slow_z = try sentinelPath(&slow_buf, "{s}/slow.flv", .{dir_slice});
+    defer _ = c.unlink(slow_z.ptr);
+    var ok_buf: [128]u8 = undefined;
+    const ok_z = try sentinelPath(&ok_buf, "{s}/healthy.flv", .{dir_slice});
+    defer _ = c.unlink(ok_z.ptr);
+
+    // A FIFO whose reader sleeps before draining stands in for a slow disk or a stuck network share.
+    var mkfifo_buf: [256]u8 = undefined;
+    const mkfifo_cmd = try sentinelPath(&mkfifo_buf, "mkfifo {s}", .{slow_z});
+    try std.testing.expectEqual(@as(c_int, 0), c.system(mkfifo_cmd.ptr));
+    var reader_buf: [320]u8 = undefined;
+    const reader_cmd = try sentinelPath(&reader_buf, "(exec 3<{s}; sleep 3; cat <&3) >/dev/null 2>&1 </dev/null &", .{slow_z});
+    try std.testing.expectEqual(@as(c_int, 0), c.system(reader_cmd.ptr));
+
+    // The slow target comes first: before the worker thread, it blocked everything behind it.
+    const targets = [_][]const u8{ slow_z, ok_z };
+    var fanout = try MuxFanout.init(std.testing.allocator, &targets);
+    defer fanout.deinit();
+    try fanout.openStreams(vctx, null);
+
+    const total: usize = 12;
+    var slowest_ms: u64 = 0;
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const t0 = pq.monotonicMs();
+        try sendLargeVideoPackets(&fanout, i, 1);
+        slowest_ms = @max(slowest_ms, pq.monotonicMs() - t0);
+    }
+    try std.testing.expect(slowest_ms < 1000);
+
+    // While the slow target is still stuck, the healthy sibling already wrote everything.
+    fanout.slots[1].sink.waitIdle();
+    try std.testing.expectEqual(@as(u64, total), fanout.sinkStats(1).packets_written);
+    try std.testing.expect(fanout.sinkStats(0).packets_written < total);
+    try std.testing.expect(!fanout.sinkFailed(0));
+
+    // Once the reader drains, finish() writes the whole backlog: a file must not lose its tail.
+    try fanout.finish();
+    try std.testing.expectEqual(@as(u64, total), fanout.sinkStats(0).packets_written);
+    try std.testing.expectEqual(@as(u64, 0), fanout.sinkStats(0).packets_dropped);
+    try std.testing.expectEqual(@as(usize, 0), fanout.failedCount());
 }
 
 // Reachable-RTMP fan-out scenarios (issue #7 acceptance): real FFmpeg listeners receive the
