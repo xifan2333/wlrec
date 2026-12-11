@@ -23,6 +23,7 @@ pub const RecordError = error{
 
 pub const RecordConfig = struct {
     output_paths: []const []const u8,
+    source_output: ?[]const u8 = null,
     device_path: ?[*:0]const u8 = null,
     fps: u32 = 60,
     qp: u8 = 23,
@@ -528,7 +529,7 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
     defer if (maybe_audio) |ap| ap.deinit();
 
     var session: capture.CopyCaptureSession = .{};
-    session.init(allocator, null) catch |err| {
+    session.initWithOutput(allocator, null, config.source_output) catch |err| {
         if (err == capture.CaptureError.OutOfMemory) return error.OutOfMemory;
         return error.WaylandConnectFailed;
     };

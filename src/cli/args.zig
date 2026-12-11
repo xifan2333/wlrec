@@ -18,6 +18,7 @@ const default_outputs = [_][]const u8{"output.h264"};
 pub const RecordOptions = struct {
     output_paths: [max_output_targets][]const u8 = @splat(""),
     output_count: usize = 0,
+    source_output: ?[]const u8 = null,
     device_path: []const u8 = "/dev/dri/renderD128",
     fps: u32 = 60,
     qp: u8 = 23,
@@ -60,6 +61,7 @@ pub const CliError = error{
     MissingOptionValue,
     InvalidNumber,
     InvalidAudioSource,
+    InvalidCaptureSource,
     TooManyAudioSources,
     TooManyOutputs,
 };
@@ -74,6 +76,14 @@ fn setOutput(opts: *RecordOptions, val: []const u8) CliError!void {
 
 fn setDevice(opts: *RecordOptions, val: []const u8) CliError!void {
     opts.device_path = val;
+}
+
+fn setSource(opts: *RecordOptions, val: []const u8) CliError!void {
+    const prefix = "output:";
+    if (!std.mem.startsWith(u8, val, prefix)) return error.InvalidCaptureSource;
+    const name = val[prefix.len..];
+    if (name.len == 0) return error.InvalidCaptureSource;
+    opts.source_output = name;
 }
 
 fn setQp(opts: *RecordOptions, val: []const u8) CliError!void {
@@ -114,6 +124,7 @@ fn setAudioBitrate(opts: *RecordOptions, val: []const u8) CliError!void {
 const flag_map = std.StaticStringMap(FlagHandler).initComptime(.{
     .{ "-o", setOutput },
     .{ "--output", setOutput },
+    .{ "--source", setSource },
     .{ "-d", setDevice },
     .{ "--device", setDevice },
     .{ "-q", setQp },
@@ -265,6 +276,7 @@ pub fn printUsage(writer: anytype) !void {
         \\
         \\Record Options:
         \\  -o, --output <path>    Output file (.mp4/.mkv/.flv/.h264) or rtmp:// URL; repeatable (default: output.h264)
+        \\  --source <spec>        Capture source: output:<name> (see `wlrec source list`; default: first output)
         \\  -d, --device <path>    DRM render node path (default: /dev/dri/renderD128)
         \\  -f, --fps <num>        Capture framerate (default: 60)
         \\  -q, --qp <num>          H.264 CQP quantization parameter (default: 23; forces CQP even with rtmp targets)
@@ -437,4 +449,14 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
     const al_help = [_][]const u8{ "wlrec", "audio", "list", "--help" };
     const alh_opts = try parseFromSlice(&al_help);
     try std.testing.expectEqual(Subcommand.help, alh_opts.subcommand);
+
+    const src_args = [_][]const u8{ "wlrec", "record", "--source=output:DP-1" };
+    const src_opts = try parseFromSlice(&src_args);
+    try std.testing.expectEqualStrings("DP-1", src_opts.record.source_output.?);
+
+    const bad_src = [_][]const u8{ "wlrec", "record", "--source", "DP-1" };
+    try std.testing.expectError(error.InvalidCaptureSource, parseFromSlice(&bad_src));
+
+    const empty_src = [_][]const u8{ "wlrec", "record", "--source", "output:" };
+    try std.testing.expectError(error.InvalidCaptureSource, parseFromSlice(&empty_src));
 }
