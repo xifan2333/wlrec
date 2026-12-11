@@ -1,4 +1,5 @@
 pub const doctor = @import("doctor.zig");
+pub const audio_list = @import("audio_list.zig");
 pub const args = @import("args.zig");
 
 test {

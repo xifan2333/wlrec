@@ -5,6 +5,7 @@ const audio = @import("../audio/lib.zig");
 pub const Subcommand = enum {
     doctor,
     record,
+    audio_list,
     help,
     version,
 };
@@ -41,10 +42,15 @@ pub const DoctorOptions = struct {
     json: bool = false,
 };
 
+pub const AudioListOptions = struct {
+    json: bool = false,
+};
+
 pub const CliOptions = struct {
     subcommand: Subcommand = .help,
     record: RecordOptions = .{},
     doctor: DoctorOptions = .{},
+    audio_list: AudioListOptions = .{},
 };
 
 pub const CliError = error{
@@ -184,33 +190,55 @@ fn parseDoctorArgs(opts: *DoctorOptions, args: []const []const u8) !bool {
     return false;
 }
 
-pub fn parseFromSlice(args: []const []const u8) !CliOptions {
-    if (args.len <= 1) {
+fn parseAudioListArgs(opts: *AudioListOptions, args: []const []const u8) !bool {
+    for (args) |arg| {
+        if (isHelpFlag(arg)) return true;
+        if (std.mem.eql(u8, arg, "--json")) {
+            opts.json = true;
+        } else {
+            return error.UnknownOption;
+        }
+    }
+    return false;
+}
+
+fn parseAudioCommand(rest: []const []const u8) !CliOptions {
+    if (rest.len == 0 or isHelpFlag(rest[0])) return CliOptions{ .subcommand = .help };
+    if (!std.mem.eql(u8, rest[0], "list")) return error.UnknownSubcommand;
+    var opts = CliOptions{ .subcommand = .audio_list };
+    if (rest.len > 1 and try parseAudioListArgs(&opts.audio_list, rest[1..])) {
         return CliOptions{ .subcommand = .help };
     }
+    return opts;
+}
+
+fn parseDoctorCommand(rest: []const []const u8) !CliOptions {
+    var opts = CliOptions{ .subcommand = .doctor };
+    if (rest.len > 0 and try parseDoctorArgs(&opts.doctor, rest)) {
+        return CliOptions{ .subcommand = .help };
+    }
+    return opts;
+}
+
+fn parseRecordCommand(rest: []const []const u8) !CliOptions {
+    var opts = CliOptions{ .subcommand = .record };
+    if (rest.len > 0 and try parseRecordArgs(&opts.record, rest)) {
+        return CliOptions{ .subcommand = .help };
+    }
+    return opts;
+}
+
+pub fn parseFromSlice(args: []const []const u8) !CliOptions {
+    if (args.len <= 1) return CliOptions{ .subcommand = .help };
 
     const first = args[1];
-    if (isHelpFlag(first) or std.mem.eql(u8, first, "help")) {
-        return CliOptions{ .subcommand = .help };
-    }
+    if (isHelpFlag(first) or std.mem.eql(u8, first, "help")) return CliOptions{ .subcommand = .help };
     if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "version")) {
         return CliOptions{ .subcommand = .version };
     }
-    if (std.mem.eql(u8, first, "doctor")) {
-        var opts = CliOptions{ .subcommand = .doctor };
-        if (args.len > 2 and try parseDoctorArgs(&opts.doctor, args[2..])) {
-            return CliOptions{ .subcommand = .help };
-        }
-        return opts;
-    }
-    if (std.mem.eql(u8, first, "record")) {
-        var opts = CliOptions{ .subcommand = .record };
-        if (args.len > 2 and try parseRecordArgs(&opts.record, args[2..])) {
-            return CliOptions{ .subcommand = .help };
-        }
-        return opts;
-    }
-
+    if (std.mem.eql(u8, first, "doctor")) return parseDoctorCommand(args[2..]);
+    if (std.mem.eql(u8, first, "audio")) return parseAudioCommand(args[2..]);
+    if (std.mem.eql(u8, first, "record")) return parseRecordCommand(args[2..]);
     return error.UnknownSubcommand;
 }
 
@@ -224,6 +252,7 @@ pub fn printUsage(writer: anytype) !void {
         \\Subcommands:
         \\  doctor              Inspect Wayland, VAAPI, and audio environment
         \\  record              Record screen using Wayland copy capture & VAAPI
+        \\  audio list          List available PulseAudio/PipeWire audio sources
         \\  help, -h, --help    Show this help message
         \\  version, -v         Show version information
         \\
@@ -391,4 +420,13 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
     try std.testing.expectEqual(Subcommand.doctor, doc_opts.subcommand);
     try std.testing.expectEqual(true, doc_opts.doctor.json);
     try std.testing.expectEqualStrings("/dev/dri/renderD129", doc_opts.doctor.device_path);
+
+    const al_args = [_][]const u8{ "wlrec", "audio", "list", "--json" };
+    const al_opts = try parseFromSlice(&al_args);
+    try std.testing.expectEqual(Subcommand.audio_list, al_opts.subcommand);
+    try std.testing.expectEqual(true, al_opts.audio_list.json);
+
+    const al_help = [_][]const u8{ "wlrec", "audio", "list", "--help" };
+    const alh_opts = try parseFromSlice(&al_help);
+    try std.testing.expectEqual(Subcommand.help, alh_opts.subcommand);
 }

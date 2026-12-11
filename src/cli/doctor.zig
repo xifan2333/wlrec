@@ -177,7 +177,7 @@ fn escapeJsonChar(ch: u8) ?[]const u8 {
     };
 }
 
-fn writeJsonString(writer: anytype, s: []const u8) !void {
+pub fn writeJsonString(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
     for (s) |ch| {
         if (escapeJsonChar(ch)) |esc| {
