@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("c");
+const common = @import("../common/lib.zig");
 const sink = @import("sink.zig");
 const pq = @import("packet_queue.zig");
 
@@ -128,7 +129,7 @@ pub const FileWorker = struct {
         const is_video = kind == .video;
         const is_key = (raw_pkt.*.flags & c.AV_PKT_FLAG_KEY) != 0;
         const size = packetSize(raw_pkt);
-        const now_ms = pq.monotonicMs();
+        const now_ms = common.clock.monotonicMs();
         const pending = self.queued.load(.acquire) -% self.completed.load(.acquire);
         if (!self.admission.admit(is_video, is_key, size, now_ms, pending)) {
             _ = self.packets_dropped.fetchAdd(1, .monotonic);
@@ -216,7 +217,7 @@ pub const FileWorker = struct {
         defer pq.freeRawPacket(item.pkt);
         defer _ = self.completed.fetchAdd(1, .release);
         const size = packetSize(item.pkt);
-        defer self.admission.release(size, pq.monotonicMs());
+        defer self.admission.release(size, common.clock.monotonicMs());
         if (self.failed.load(.acquire) or !self.writeOne(item)) {
             if (!self.failed.swap(true, .acq_rel)) {
                 std.log.warn("mux file worker: write failed, dropping the remaining packets", .{});

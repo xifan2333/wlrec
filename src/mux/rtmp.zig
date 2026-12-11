@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("c");
+const common = @import("../common/lib.zig");
 const sink = @import("sink.zig");
 
 const video_queue_capacity = 128;
@@ -15,13 +16,7 @@ const QueuedPacket = pq.QueuedPacket;
 const freeRawPacket = pq.freeRawPacket;
 const RtmpQueue = pq.PacketQueue(video_queue_capacity, audio_queue_capacity);
 
-fn monotonicMs() u64 {
-    var ts: c.struct_timespec = undefined;
-    if (c.clock_gettime(c.CLOCK_MONOTONIC, &ts) != 0) return 0;
-    const sec: u64 = @intCast(@max(@as(i64, 0), ts.tv_sec));
-    const nsec: u64 = @intCast(@max(@as(i64, 0), ts.tv_nsec));
-    return sec * 1000 + nsec / 1_000_000;
-}
+const monotonicMs = common.clock.monotonicMs;
 
 fn rtmpInterruptCb(opaque_ptr: ?*anyopaque) callconv(.c) c_int {
     const worker: *RtmpWorker = @ptrCast(@alignCast(opaque_ptr orelse return 0));

@@ -1,7 +1,7 @@
 const std = @import("std");
 const c = @import("c");
+const common = @import("../common/lib.zig");
 const sink = @import("sink.zig");
-const pq = @import("packet_queue.zig");
 
 const FanoutSlot = struct {
     sink: sink.MuxSink,
@@ -501,9 +501,9 @@ test "MuxFanout does not delay sibling sinks while a file target is slow" {
     var slowest_ms: u64 = 0;
     var i: usize = 0;
     while (i < total) : (i += 1) {
-        const t0 = pq.monotonicMs();
+        const t0 = common.clock.monotonicMs();
         try sendLargeVideoPackets(&fanout, i, 1);
-        slowest_ms = @max(slowest_ms, pq.monotonicMs() - t0);
+        slowest_ms = @max(slowest_ms, common.clock.monotonicMs() - t0);
     }
     try std.testing.expect(slowest_ms < 1000);
 

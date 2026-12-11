@@ -2,6 +2,7 @@ pub const vfr_clock = @import("vfr_clock.zig");
 pub const ring_buffer = @import("ring_buffer.zig");
 pub const rate_control = @import("rate_control.zig");
 pub const types = @import("types.zig");
+pub const clock = @import("clock.zig");
 
 pub const VfrClock = vfr_clock.VfrClock;
 pub const SpscRingBuffer = ring_buffer.SpscRingBuffer;
