@@ -57,18 +57,23 @@ pub const SurfaceSlot = struct {
     buffer: capture.DmabufBuffer,
 };
 
+/// Target bitrate for RTMP outputs when --bitrate is not given.
+pub const default_rtmp_bitrate_kbps: u32 = 4500;
+
+/// VBR profile for a target bitrate: the peak is 1.5x the target and the buffer a quarter of it.
+fn vbrProfile(kbps: u32) common.RateControlProfile {
+    const maxrate = kbps + @max(@as(u32, 1), kbps / 2);
+    const bufsize_kb = @max(@as(u32, 1), kbps / 4);
+    return common.RateControlProfile.vbr(kbps, maxrate, bufsize_kb);
+}
+
 pub fn selectRateControl(config: RecordConfig) common.RateControlProfile {
-    if (config.bitrate) |bps| {
-        const kbps = @max(@as(u32, 1), bps / 1000);
-        const maxrate = kbps + @max(@as(u32, 1), kbps / 2);
-        const bufsize_kb = @max(@as(u32, 1), kbps / 4);
-        return common.RateControlProfile.vbr(kbps, maxrate, bufsize_kb);
-    }
+    if (config.bitrate) |bps| return vbrProfile(@max(@as(u32, 1), bps / 1000));
     if (config.qp_explicit) return common.RateControlProfile.cqp(config.qp);
     for (config.output_paths) |path| {
         if (mux.parseTarget(path)) |target| {
             if (target.sink_type == .rtmp) {
-                return common.RateControlProfile.vbr(4500, 6750, 1125);
+                return vbrProfile(default_rtmp_bitrate_kbps);
             }
         } else |err| {
             std.log.debug("target rate-control fallback for {s}: {s}", .{ path, @errorName(err) });
@@ -576,6 +581,7 @@ test "RecordStats default values and rate control selection" {
     const rtmp_rc = selectRateControl(.{ .output_paths = &.{"rtmp://127.0.0.1/live/key"} });
     try std.testing.expectEqual(common.RateControlProfile.Mode.vbr, rtmp_rc.mode);
     try std.testing.expectEqual(@as(u32, 4500), rtmp_rc.bitrate_kbps);
+    try std.testing.expectEqual(@as(u32, 6750), rtmp_rc.maxrate_kbps);
 
     const mixed_rc = selectRateControl(.{
         .output_paths = &.{ "archive.mp4", "rtmps://127.0.0.1/live/key" },
