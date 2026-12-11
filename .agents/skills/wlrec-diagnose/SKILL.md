@@ -11,7 +11,7 @@ Diagnostic workflow for capture, encoding, A/V sync, RTMP, and CI defects.
 
 | Symptom | Primary Layer | First Probe |
 | --- | --- | --- |
-| Protocol missing / `capture` fails immediately | Wayland (`src/capture/`) | `wlrec probe`, `WAYLAND_DISPLAY`, `river -version` |
+| Protocol missing / `capture` fails immediately | Wayland (`src/capture/`) | `wlrec doctor`, `WAYLAND_DISPLAY`, `river -version` |
 | Black/corrupted frames or high CPU usage | DMA-BUF / VAAPI (`src/encode/`) | `vainfo`, DRM fourcc + modifier negotiation, `DRM_PRIME` -> `VAAPI` mapping |
 | A/V drift, audio crackling, or dropped audio | Audio / Clock (`src/audio/`, `src/common/`) | `AudioRingBuffer` overruns, `VfrClock` PTS vs audio PTS delta |
 | RTMP stutter, lag, or disconnect | Mux / Rate Control (`src/mux/`, `src/common/`) | `maxrate`/`bufsize` vs uplink, packet drop counters, `avio` reconnect logs |

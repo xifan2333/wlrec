@@ -106,13 +106,17 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
     try printRecordSummary(rec_opts, stats, stdout);
 }
 
-fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, stdout: anytype) !void {
+fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, stdout: anytype) !u8 {
     switch (opts.subcommand) {
         .help => try cli.args.printUsage(stdout),
         .version => try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n"),
-        .probe => _ = try cli.probe.runProbe(stdout),
+        .doctor => {
+            const res = try cli.doctor.runDoctor(allocator, opts.doctor, stdout);
+            if (!res.isReady()) return 1;
+        },
         .record => try handleRecordSubcommand(allocator, opts.record, stdout),
     }
+    return 0;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -131,11 +135,12 @@ pub fn main(init: std.process.Init) !void {
         try stderr.print("Error: {s}\n\n", .{@errorName(err)});
         try cli.args.printUsage(stderr);
         try stderr.flush();
-        std.process.exit(1);
+        std.process.exit(2);
     };
 
-    try dispatchSubcommand(arena, opts, stdout);
+    const exit_code = try dispatchSubcommand(arena, opts, stdout);
     try stdout.flush();
+    if (exit_code != 0) std.process.exit(exit_code);
 }
 
 test {

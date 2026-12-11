@@ -28,7 +28,7 @@ Authoritative architectural specification governing module layering and objectiv
        └──────────────────────────────────┬──────────────────────────────────────┘
                                    ┌──────────────┐
                                    │   src/cli/   │
-                                   │ Args & Probe │
+                                   │ Args & Doctor│
                                    └──────────────┘
 ```
 

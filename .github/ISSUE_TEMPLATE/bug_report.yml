@@ -13,8 +13,8 @@ body:
   - type: textarea
     id: env
     attributes:
-      label: Environment (`wlrec probe`)
-      description: Paste output from `wlrec probe`, compositor version, and `vainfo`.
+      label: Environment (`wlrec doctor`)
+      description: Paste output from `wlrec doctor`, compositor version, and `vainfo`.
     validations:
       required: true
   - type: textarea
