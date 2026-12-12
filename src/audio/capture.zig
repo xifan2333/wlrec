@@ -15,53 +15,6 @@ pub const AudioCaptureError = error{
 pub const default_monitor_source: [:0]const u8 = "@DEFAULT_MONITOR@";
 pub const default_mic_source: [:0]const u8 = "@DEFAULT_SOURCE@";
 
-/// Borrowed non-owning notification handle passed to producer threads.
-pub const EventSignal = struct {
-    fd: std.posix.fd_t = -1,
-
-    pub fn notify(self: EventSignal) void {
-        if (self.fd < 0) return;
-        const val: u64 = 1;
-        _ = c.write(self.fd, &val, @sizeOf(u64));
-    }
-};
-
-/// Exclusive OwningHandle around a non-blocking Linux eventfd descriptor.
-pub const EventFd = struct {
-    fd: std.posix.fd_t = -1,
-
-    pub fn init() AudioCaptureError!EventFd {
-        const raw_fd = c.eventfd(0, c.EFD_NONBLOCK | c.EFD_CLOEXEC);
-        if (raw_fd < 0) return AudioCaptureError.WakeFdCreateFailed;
-        return .{ .fd = raw_fd };
-    }
-
-    pub fn signaler(self: *const EventFd) EventSignal {
-        return .{ .fd = self.fd };
-    }
-
-    pub fn deinit(self: *EventFd) void {
-        if (self.fd >= 0) {
-            _ = c.close(self.fd);
-            self.fd = -1;
-        }
-    }
-
-    pub fn clear(self: *const EventFd) void {
-        if (self.fd < 0) return;
-        var val: u64 = 0;
-        _ = c.read(self.fd, &val, @sizeOf(u64));
-    }
-
-    pub fn wait(self: *const EventFd, timeout_ms: c_int) void {
-        if (self.fd < 0) return;
-        var pfd = c.struct_pollfd{ .fd = self.fd, .events = c.POLLIN, .revents = 0 };
-        if (c.poll(&pfd, 1, timeout_ms) > 0) {
-            self.clear();
-        }
-    }
-};
-
 pub const BoundedEndpointName = struct {
     buf: [128]u8 = @splat(0),
     len: usize = 0,
@@ -202,7 +155,7 @@ fn computeStreamStartNs(stream: *c.pa_stream) u64 {
 pub const AudioCapture = struct {
     allocator: std.mem.Allocator,
     owned_device_z: ?[:0]u8 = null,
-    wake_signal: EventSignal = .{},
+    wake_signal: common.EventSignal = .{},
     conn: ?PulseConnection = null,
     stream: ?*c.pa_stream = null,
     track: pcm.AudioTrackBuffer = .{},
@@ -210,7 +163,7 @@ pub const AudioCapture = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         source_name: []const u8,
-        wake_signal: EventSignal,
+        wake_signal: common.EventSignal,
     ) AudioCaptureError!*AudioCapture {
         const target = try resolveSourceTarget(allocator, source_name);
         errdefer if (target.owned) |owned| allocator.free(owned);
@@ -516,7 +469,7 @@ test "resolveSourceTarget validates explicit names and EventFd signals borrowed 
 
     try std.testing.expectError(AudioCaptureError.InvalidSource, resolveSourceTarget(std.testing.allocator, ""));
 
-    var wake = try EventFd.init();
+    var wake = try common.EventFd.init();
     defer wake.deinit();
     const sig = wake.signaler();
     sig.notify();

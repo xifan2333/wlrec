@@ -353,17 +353,8 @@ fn processFrame(ctx: *RecordingContext, slot: *const SurfaceSlot) !void {
     try drainEncoderPackets(ctx.encoder, ctx.sink, ctx.stats);
 }
 
-fn isStopFdSignaled(stop_fd: ?std.posix.fd_t) bool {
-    const fd = stop_fd orelse return false;
-    var pfd = [_]std.posix.pollfd{
-        .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
-    };
-    const ready = std.posix.poll(&pfd, 0) catch return false;
-    return ready > 0 and (pfd[0].revents & std.posix.POLL.IN) != 0;
-}
-
 fn shouldStop(stats: *const RecordStats, config: *const RecordConfig, deadline_ms: ?u64) bool {
-    if (isStopFdSignaled(config.stop_fd)) return true;
+    if (common.isFdSignaled(config.stop_fd)) return true;
     if (config.max_frames) |mf| {
         if (stats.frames_captured >= mf) return true;
     }
@@ -579,7 +570,7 @@ test "RecordStats default values and rate control selection" {
         }),
     );
 
-    var wake = try audio.EventFd.init();
+    var wake = try common.EventFd.init();
     defer wake.deinit();
     const stop_cfg = RecordConfig{ .output_paths = &.{"out.mp4"}, .stop_fd = wake.fd };
     try std.testing.expect(!shouldStop(&stats, &stop_cfg, null));

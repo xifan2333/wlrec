@@ -178,7 +178,7 @@ pub const AudioSessionMixer = struct {
 /// and pushing encoded AAC packets directly into a non-blocking AudioPacketSink.
 pub const AudioPipeline = struct {
     allocator: std.mem.Allocator,
-    in_wake: capture.EventFd,
+    in_wake: common.EventFd,
     sources: [2]?*capture.AudioCapture = .{ null, null },
     source_count: usize = 0,
     mixer: AudioSessionMixer,
@@ -203,7 +203,7 @@ pub const AudioPipeline = struct {
     ) AudioPipelineError!*AudioPipeline {
         if (sources.len == 0 or sources.len > common.max_audio_sources) return AudioPipelineError.InvalidConfig;
 
-        var in_wake = try capture.EventFd.init();
+        var in_wake = common.EventFd.init() catch return AudioPipelineError.WakeFdCreateFailed;
         errdefer in_wake.deinit();
 
         var enc = try encoder.AudioEncoder.init(bitrate_bps, global_header);

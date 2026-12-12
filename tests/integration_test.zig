@@ -264,9 +264,9 @@ fn runLiveCaptureCase(filename: []const u8, magic_offset: usize, expected_magic:
         _ = c.rmdir(dir_ptr);
     }
 
-    const stop_fd = c.eventfd(0, c.EFD_NONBLOCK | c.EFD_CLOEXEC);
-    try std.testing.expect(stop_fd >= 0);
-    defer _ = c.close(stop_fd);
+    var stop_ev = try wlrec.common.EventFd.init();
+    defer stop_ev.deinit();
+    const stop_fd = stop_ev.fd;
 
     var tctx = ThreadCtx{ .stop_fd = stop_fd };
     const dmg_thread = try std.Thread.spawn(.{}, runDamageGenerator, .{&tctx});
@@ -322,9 +322,9 @@ fn runMultiOutputFanoutCase() !void {
         _ = c.rmdir(dir_ptr);
     }
 
-    const stop_fd = c.eventfd(0, c.EFD_NONBLOCK | c.EFD_CLOEXEC);
-    try std.testing.expect(stop_fd >= 0);
-    defer _ = c.close(stop_fd);
+    var stop_ev = try wlrec.common.EventFd.init();
+    defer stop_ev.deinit();
+    const stop_fd = stop_ev.fd;
 
     var tctx = ThreadCtx{ .stop_fd = stop_fd };
     const dmg_thread = try std.Thread.spawn(.{}, runDamageGenerator, .{&tctx});

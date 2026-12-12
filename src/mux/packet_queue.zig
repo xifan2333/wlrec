@@ -76,16 +76,15 @@ pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usiz
 
         video: common.SpscRingBuffer(*c.AVPacket, video_capacity) = .init(),
         audio: common.SpscRingBuffer(*c.AVPacket, audio_capacity) = .init(),
-        wake_fd: std.posix.fd_t,
+        wake: common.EventFd,
 
         pub fn init() error{WakeFdFailed}!Self {
-            const fd = c.eventfd(0, c.EFD_NONBLOCK | c.EFD_CLOEXEC);
-            if (fd < 0) return error.WakeFdFailed;
-            return .{ .wake_fd = fd };
+            const wake = common.EventFd.init() catch return error.WakeFdFailed;
+            return .{ .wake = wake };
         }
 
         pub fn deinit(self: *Self) void {
-            _ = c.close(self.wake_fd);
+            self.wake.deinit();
         }
 
         /// Clone and enqueue a video packet. Returns false, without blocking, when it was not queued.
@@ -138,21 +137,16 @@ pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usiz
         }
 
         pub fn signalWake(self: *const Self) void {
-            const val: u64 = 1;
-            _ = c.write(self.wake_fd, &val, @sizeOf(u64));
+            self.wake.notify();
         }
 
         pub fn clearWake(self: *const Self) void {
-            var val: u64 = 0;
-            _ = c.read(self.wake_fd, &val, @sizeOf(u64));
+            self.wake.clear();
         }
 
         /// Block until the wake fd is signalled or `timeout_ms` elapses.
         pub fn pollWake(self: *const Self, timeout_ms: i32) void {
-            var pfd = [_]c.struct_pollfd{
-                .{ .fd = self.wake_fd, .events = c.POLLIN, .revents = 0 },
-            };
-            _ = c.poll(&pfd[0], 1, timeout_ms);
+            self.wake.poll(timeout_ms);
         }
     };
 }
