@@ -79,12 +79,7 @@ fn addStreamFromParams(
     time_base: c.AVRational,
     avg_frame_rate: ?c.AVRational,
 ) sink.MuxError!*c.AVStream {
-    const stream = c.avformat_new_stream(ctx, null) orelse return sink.MuxError.StreamAllocFailed;
-    stream.*.id = @intCast(ctx.*.nb_streams - 1);
-    stream.*.time_base = time_base;
-    if (avg_frame_rate) |fps| {
-        if (fps.num > 0 and fps.den > 0) stream.*.avg_frame_rate = fps;
-    }
+    const stream = pq.initStream(ctx, time_base, avg_frame_rate) orelse return sink.MuxError.StreamAllocFailed;
     if (c.avcodec_parameters_copy(stream.*.codecpar, params) < 0) {
         return sink.MuxError.CodecParamsCopyFailed;
     }
@@ -295,10 +290,7 @@ pub const RtmpWorker = struct {
             .audio => self.audio_src_time_base,
         };
 
-        c.av_packet_rescale_ts(item.pkt, src_tb, target_stream.*.time_base);
-        item.pkt.*.stream_index = target_stream.*.index;
-        item.pkt.*.pos = -1;
-        const pkt_bytes: u64 = if (item.pkt.*.size > 0) @intCast(item.pkt.*.size) else 0;
+        const pkt_bytes = pq.preparePacketForStream(item.pkt, src_tb, target_stream);
 
         self.io_deadline_ms.store(monotonicMs() + io_timeout_ms, .release);
         const rc = c.av_interleaved_write_frame(conn.fmt_ctx, item.pkt);
