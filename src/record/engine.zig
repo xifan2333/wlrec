@@ -84,7 +84,6 @@ pub fn selectRateControl(config: RecordConfig) common.RateControlProfile {
 }
 
 fn createSurfaceSlots(device: *encode.VaapiDevice, session: *capture.CopyCaptureSession, slots: *[2]SurfaceSlot) !void {
-    const dmabuf = session.dmabuf orelse return error.BufferImportFailed;
     var initialized: usize = 0;
     errdefer {
         while (initialized > 0) {
@@ -99,13 +98,7 @@ fn createSurfaceSlots(device: *encode.VaapiDevice, session: *capture.CopyCapture
             return if (err == encode.VaapiError.UnsupportedFormat) error.UnsupportedFormat else error.SurfaceAllocFailed;
         };
         errdefer device.destroySurface(&surf);
-        const buf = capture.DmabufBuffer.import(
-            dmabuf,
-            session.width,
-            session.height,
-            surf.drm_format,
-            surf.planeSlice(),
-        ) catch return error.BufferImportFailed;
+        const buf = session.importDmabuf(surf.drm_format, surf.planeSlice()) catch return error.BufferImportFailed;
 
         slots[initialized] = .{
             .surface = surf,

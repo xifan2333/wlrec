@@ -78,15 +78,19 @@ const output_probe_listener = c.wl_output_listener{
     .description = outputDescription,
 };
 
-fn listOutputsRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface: [*c]const u8, ver: u32) callconv(.c) void {
-    const st: *OutputEnumState = @ptrCast(@alignCast(data orelse return));
-    if (!std.mem.eql(u8, std.mem.span(iface), "wl_output")) return;
+fn bindOutputSlot(st: *OutputEnumState, reg: ?*c.wl_registry, name: u32, ver: u32) void {
     if (st.count >= max_outputs) return;
     const proxy: *c.wl_output = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_output_interface, @min(ver, 4)) orelse return);
     const slot = &st.slots[st.count];
     slot.proxy = proxy;
     st.count += 1;
     _ = c.wl_output_add_listener(proxy, &output_probe_listener, slot);
+}
+
+fn listOutputsRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface: [*c]const u8, ver: u32) callconv(.c) void {
+    const st: *OutputEnumState = @ptrCast(@alignCast(data orelse return));
+    if (!std.mem.eql(u8, std.mem.span(iface), "wl_output")) return;
+    bindOutputSlot(st, reg, name, ver);
 }
 
 const list_outputs_registry_listener = c.wl_registry_listener{
@@ -147,7 +151,6 @@ pub fn isSupportedDmabufVersion(ver: u32) bool {
 pub const CopyCaptureSession = struct {
     allocator: ?std.mem.Allocator = null,
     display: ?*c.wl_display = null,
-    registry: ?*c.wl_registry = null,
     output: ?*c.wl_output = null,
     capture_mgr: ?*c.ext_image_copy_capture_manager_v1 = null,
     source_mgr: ?*c.ext_output_image_capture_source_manager_v1 = null,
@@ -186,25 +189,24 @@ pub const CopyCaptureSession = struct {
         return self.initWithOutput(allocator, wayland_display, null);
     }
 
-    fn selectNamedOutput(dpy: *c.wl_display, target_name: []const u8) CaptureError!*c.wl_output {
-        const reg = c.wl_display_get_registry(dpy) orelse return CaptureError.RegistryFailed;
-        defer c.wl_registry_destroy(reg);
-
-        var st = OutputEnumState{};
-        _ = c.wl_registry_add_listener(reg, &list_outputs_registry_listener, &st);
-        if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
-        if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
-
+    fn pickOutput(outputs: *OutputEnumState, target_name: ?[]const u8) CaptureError!*c.wl_output {
         var matched: ?*c.wl_output = null;
-        for (st.slots[0..st.count]) |slot| {
+        for (outputs.slots[0..outputs.count]) |*slot| {
             const proxy = slot.proxy orelse continue;
-            if (matched == null and std.mem.eql(u8, slot.info.nameSlice(), target_name)) {
+            slot.proxy = null;
+            const is_match = if (target_name) |wanted|
+                std.mem.eql(u8, slot.info.nameSlice(), wanted)
+            else
+                true;
+            if (matched == null and is_match) {
+                // Detach listener userdata before stack-local OutputEnumState leaves scope.
+                c.wl_proxy_set_user_data(@ptrCast(proxy), null);
                 matched = proxy;
             } else {
                 c.wl_output_destroy(proxy);
             }
         }
-        return matched orelse CaptureError.SourceCreationFailed;
+        return matched orelse if (target_name != null) CaptureError.SourceCreationFailed else CaptureError.MissingGlobals;
     }
 
     fn startCaptureSession(self: *CopyCaptureSession, dpy: *c.wl_display) CaptureError!void {
@@ -228,7 +230,8 @@ pub const CopyCaptureSession = struct {
         if (self.constraint_alloc_failed) return CaptureError.OutOfMemory;
     }
 
-    /// Initialize the capture session in caller-owned storage, optionally selecting a named output.
+    /// Initialize the capture session in caller-owned storage, optionally selecting a named output
+    /// in a single `wl_registry` discovery pass.
     pub fn initWithOutput(
         self: *CopyCaptureSession,
         allocator: std.mem.Allocator,
@@ -242,24 +245,36 @@ pub const CopyCaptureSession = struct {
         self.display = dpy;
 
         const reg = c.wl_display_get_registry(dpy) orelse return CaptureError.RegistryFailed;
-        self.registry = reg;
+        defer c.wl_registry_destroy(reg);
 
-        _ = c.wl_registry_add_listener(reg, &registry_listener, self);
+        var bind_ctx = RegistryBindCtx{ .session = self };
+        defer for (bind_ctx.outputs.slots[0..bind_ctx.outputs.count]) |slot| {
+            if (slot.proxy) |p| c.wl_output_destroy(p);
+        };
+
+        _ = c.wl_registry_add_listener(reg, &registry_listener, &bind_ctx);
         if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
-
-        if (target_output_name) |name| {
-            if (self.output) |old| {
-                c.wl_output_destroy(old);
-                self.output = null;
-            }
-            self.output = try selectNamedOutput(dpy, name);
+        if (target_output_name != null and c.wl_display_roundtrip(dpy) < 0) {
+            return CaptureError.DispatchFailed;
         }
 
-        if (self.output == null or self.capture_mgr == null or self.source_mgr == null or self.dmabuf == null) {
+        self.output = try pickOutput(&bind_ctx.outputs, target_output_name);
+
+        if (self.capture_mgr == null or self.source_mgr == null or self.dmabuf == null) {
             return CaptureError.MissingGlobals;
         }
 
         try self.startCaptureSession(dpy);
+    }
+
+    /// Import an exported DRM DMA-BUF surface into a Wayland `wl_buffer` using this session's dmabuf global.
+    pub fn importDmabuf(
+        self: *const CopyCaptureSession,
+        drm_format: u32,
+        planes: []const dmabuf_mod.DmaPlane,
+    ) dmabuf_mod.DmabufError!dmabuf_mod.DmabufBuffer {
+        const dmabuf = self.dmabuf orelse return dmabuf_mod.DmabufError.BufferCreationFailed;
+        return dmabuf_mod.DmabufBuffer.import(dmabuf, self.width, self.height, drm_format, planes);
     }
 
     pub fn deinit(self: *CopyCaptureSession) void {
@@ -269,7 +284,6 @@ pub const CopyCaptureSession = struct {
         if (self.source_mgr) |sm| c.ext_output_image_capture_source_manager_v1_destroy(sm);
         if (self.capture_mgr) |cm| c.ext_image_copy_capture_manager_v1_destroy(cm);
         if (self.output) |o| c.wl_output_destroy(o);
-        if (self.registry) |r| c.wl_registry_destroy(r);
         if (self.display) |d| c.wl_display_disconnect(d);
         if (self.allocator) |alloc| self.formats.deinit(alloc);
         self.* = .{};
@@ -446,15 +460,19 @@ pub const CopyCaptureSession = struct {
     }
 };
 
+const RegistryBindCtx = struct {
+    session: *CopyCaptureSession,
+    outputs: OutputEnumState = .{},
+};
+
 // C Trampolines
 fn registryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface: [*c]const u8, ver: u32) callconv(.c) void {
-    const self: *CopyCaptureSession = @ptrCast(@alignCast(data));
+    const bind_ctx: *RegistryBindCtx = @ptrCast(@alignCast(data));
+    const self = bind_ctx.session;
     const span = std.mem.span(iface);
 
     if (std.mem.eql(u8, span, "wl_output")) {
-        if (self.output == null) {
-            self.output = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_output_interface, @min(ver, 4)));
-        }
+        bindOutputSlot(&bind_ctx.outputs, reg, name, ver);
         return;
     }
     if (std.mem.eql(u8, span, "ext_image_copy_capture_manager_v1")) {
