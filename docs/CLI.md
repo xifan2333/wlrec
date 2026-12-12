@@ -21,7 +21,7 @@ wlrec <command> [subcommand] [flags]
 
 ### Core Verbs
 - `wlrec record [flags]` — Capture and encode video/audio to one or more files or RTMP endpoints.
-- `wlrec doctor [flags]` — Inspect Wayland protocols, VAAPI/DRM hardware, and audio availability. Replaces `probe`.
+- `wlrec doctor [flags]` — Inspect wlroots Wayland protocols (capture, DMA-BUF, optional foreign-toplevel), VAAPI/DRM hardware (required H.264 + optional HEVC/AV1 encode), and audio availability, with actionable hints in text mode. Replaces `probe`.
 - `wlrec version` — Print version and build metadata.
 - `wlrec help [command]` — Print help for the root command or a specific subcommand.
 
@@ -89,5 +89,5 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 
 ## 6. Non-Goals
 
-- X11 capture, NVIDIA-specific capture/encode paths, GUI, screenshots, or plugin systems.
+- Non-wlroots Wayland capture paths (xdg-desktop-portal / PipeWire screen capture, direct KMS helpers), X11 capture, NVIDIA-specific capture/encode paths, GUI, screenshots, or plugin systems.
 - Single-dash multi-letter flags (e.g., `-bm`, `-keyint`).
