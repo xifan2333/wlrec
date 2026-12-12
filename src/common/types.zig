@@ -49,6 +49,34 @@ pub const AudioSourceParseError = error{
     InvalidAudioSource,
 };
 
+/// Fixed-capacity UTF-8/ASCII string buffer truncating safely on overflow.
+pub fn BoundedString(comptime capacity: usize) type {
+    return struct {
+        const Self = @This();
+
+        buf: [capacity]u8 = @splat(0),
+        len: usize = 0,
+
+        pub fn set(self: *Self, src: []const u8) void {
+            const n = @min(self.buf.len, src.len);
+            @memcpy(self.buf[0..n], src[0..n]);
+            self.len = n;
+        }
+
+        pub fn setFromCStr(self: *Self, raw: [*c]const u8) void {
+            if (raw == null) {
+                self.len = 0;
+                return;
+            }
+            self.set(std.mem.span(raw));
+        }
+
+        pub fn slice(self: *const Self) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+}
+
 /// Validate a PulseAudio/PipeWire audio source name (non-empty, no embedded NUL).
 pub fn validateAudioSource(spec: []const u8) AudioSourceParseError![]const u8 {
     if (spec.len == 0 or std.mem.indexOfScalar(u8, spec, 0) != null) {
@@ -91,4 +119,10 @@ test "validateAudioSource accepts explicit source names and rejects empty or NUL
     try std.testing.expectError(AudioSourceParseError.InvalidAudioSource, validateAudioSource(""));
     const nul_spec = [_]u8{ 'b', 'a', 'd', 0, 's', 'r', 'c' };
     try std.testing.expectError(AudioSourceParseError.InvalidAudioSource, validateAudioSource(&nul_spec));
+
+    var bs = BoundedString(4){};
+    bs.set("abcdef");
+    try std.testing.expectEqualStrings("abcd", bs.slice());
+    bs.setFromCStr(null);
+    try std.testing.expectEqualStrings("", bs.slice());
 }

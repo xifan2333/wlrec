@@ -1,6 +1,5 @@
 const std = @import("std");
 const capture = @import("../capture/lib.zig");
-const doctor = @import("doctor.zig");
 
 pub fn writeSourceListText(outputs: []const capture.WaylandOutputInfo, writer: anytype) !void {
     if (outputs.len == 0) {
@@ -23,9 +22,9 @@ pub fn writeSourceListJson(outputs: []const capture.WaylandOutputInfo, writer: a
     for (outputs, 0..) |*out, idx| {
         if (idx > 0) try writer.writeByte(',');
         try writer.writeAll("{\"type\":\"output\",\"name\":");
-        try doctor.writeJsonString(writer, out.nameSlice());
+        try std.json.Stringify.encodeJsonString(out.nameSlice(), .{}, writer);
         try writer.writeAll(",\"description\":");
-        try doctor.writeJsonString(writer, out.descriptionSlice());
+        try std.json.Stringify.encodeJsonString(out.descriptionSlice(), .{}, writer);
         try writer.print(",\"width\":{},\"height\":{}}}", .{ out.width, out.height });
     }
     try writer.writeAll("]\n");
@@ -44,12 +43,8 @@ pub fn runSourceList(allocator: std.mem.Allocator, json: bool, writer: anytype) 
 
 test "writeSourceListText and writeSourceListJson format outputs cleanly" {
     var o0 = capture.WaylandOutputInfo{ .width = 1920, .height = 1080 };
-    const name = "DP-1";
-    @memcpy(o0.name_buf[0..name.len], name);
-    o0.name_len = name.len;
-    const desc = "Dell \"UltraSharp\"";
-    @memcpy(o0.desc_buf[0..desc.len], desc);
-    o0.desc_len = desc.len;
+    o0.name.set("DP-1");
+    o0.description.set("Dell \"UltraSharp\"");
 
     const items = [_]capture.WaylandOutputInfo{o0};
 

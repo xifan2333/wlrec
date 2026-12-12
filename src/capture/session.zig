@@ -21,19 +21,17 @@ pub const CaptureError = error{
 pub const FormatModifierPair = common.FormatModifierPair;
 
 pub const WaylandOutputInfo = struct {
-    name_buf: [64]u8 = @splat(0),
-    name_len: usize = 0,
-    desc_buf: [128]u8 = @splat(0),
-    desc_len: usize = 0,
+    name: common.BoundedString(64) = .{},
+    description: common.BoundedString(128) = .{},
     width: u32 = 0,
     height: u32 = 0,
 
     pub fn nameSlice(self: *const WaylandOutputInfo) []const u8 {
-        return self.name_buf[0..self.name_len];
+        return self.name.slice();
     }
 
     pub fn descriptionSlice(self: *const WaylandOutputInfo) []const u8 {
-        return self.desc_buf[0..self.desc_len];
+        return self.description.slice();
     }
 };
 
@@ -49,14 +47,6 @@ const OutputEnumState = struct {
     count: usize = 0,
 };
 
-fn copyBounded(dst: []u8, raw: [*c]const u8) usize {
-    if (raw == null) return 0;
-    const span = std.mem.span(raw);
-    const n = @min(dst.len, span.len);
-    @memcpy(dst[0..n], span[0..n]);
-    return n;
-}
-
 fn outputGeometry(_: ?*anyopaque, _: ?*c.wl_output, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*c]const u8, _: [*c]const u8, _: i32) callconv(.c) void {}
 fn outputDone(_: ?*anyopaque, _: ?*c.wl_output) callconv(.c) void {}
 fn outputScale(_: ?*anyopaque, _: ?*c.wl_output, _: i32) callconv(.c) void {}
@@ -71,12 +61,12 @@ fn outputMode(data: ?*anyopaque, _: ?*c.wl_output, flags: u32, w: i32, h: i32, _
 
 fn outputName(data: ?*anyopaque, _: ?*c.wl_output, name: [*c]const u8) callconv(.c) void {
     const slot: *OutputProbeSlot = @ptrCast(@alignCast(data orelse return));
-    slot.info.name_len = copyBounded(&slot.info.name_buf, name);
+    slot.info.name.setFromCStr(name);
 }
 
 fn outputDescription(data: ?*anyopaque, _: ?*c.wl_output, desc: [*c]const u8) callconv(.c) void {
     const slot: *OutputProbeSlot = @ptrCast(@alignCast(data orelse return));
-    slot.info.desc_len = copyBounded(&slot.info.desc_buf, desc);
+    slot.info.description.setFromCStr(desc);
 }
 
 const output_probe_listener = c.wl_output_listener{
