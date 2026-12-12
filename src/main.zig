@@ -75,7 +75,7 @@ fn printRecordSummary(
 }
 
 fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.RecordOptions, stdout: anytype) !void {
-    const device_path = cli.doctor.resolveDrmDevice();
+    const device_path = encode.resolveDrmDevice();
     try printRecordStartBanner(rec_opts, device_path, stdout);
 
     const dev_z = try allocator.dupeSentinel(u8, device_path, 0);

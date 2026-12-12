@@ -2,6 +2,75 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 
+pub const default_drm_device: [:0]const u8 = "/dev/dri/renderD128";
+
+/// Resolve the DRM render node from `WLREC_DRM_DEVICE`, falling back to `/dev/dri/renderD128`.
+pub fn resolveDrmDevice() []const u8 {
+    if (c.getenv("WLREC_DRM_DEVICE")) |raw| {
+        const val = std.mem.span(raw);
+        if (val.len > 0) return val;
+    }
+    return default_drm_device;
+}
+
+pub const VaapiProbeReport = struct {
+    available: bool = false,
+    va_major: i32 = 0,
+    va_minor: i32 = 0,
+    h264_encode_ok: bool = false,
+    vpp_ok: bool = false,
+    driver: common.BoundedString(64) = .{},
+
+    pub fn driverName(self: *const VaapiProbeReport) []const u8 {
+        return self.driver.slice();
+    }
+};
+
+fn hasEntrypoint(va_dpy: c.VADisplay, profile: c.VAProfile, wanted: []const c.VAEntrypoint) bool {
+    var entrypoints: [16]c.VAEntrypoint = undefined;
+    var num_entrypoints: c_int = 0;
+    if (c.vaQueryConfigEntrypoints(va_dpy, profile, &entrypoints[0], &num_entrypoints) != c.VA_STATUS_SUCCESS) {
+        return false;
+    }
+    const count: usize = @intCast(num_entrypoints);
+    for (entrypoints[0..count]) |ep| {
+        for (wanted) |target| {
+            if (ep == target) return true;
+        }
+    }
+    return false;
+}
+
+/// Probe VA-API initialization, H.264 hardware encode, and VideoProc support on `device_path`.
+pub fn probeVaapi(allocator: std.mem.Allocator, device_path: []const u8) VaapiProbeReport {
+    var report = VaapiProbeReport{};
+    const dev_z = allocator.dupeSentinel(u8, device_path, 0) catch return report;
+    defer allocator.free(dev_z);
+
+    const drm_fd = c.open(dev_z.ptr, c.O_RDWR);
+    if (drm_fd < 0) return report;
+    defer _ = c.close(drm_fd);
+
+    const va_dpy = c.vaGetDisplayDRM(drm_fd);
+    var va_maj: c_int = 0;
+    var va_min: c_int = 0;
+    if (c.vaInitialize(va_dpy, &va_maj, &va_min) != c.VA_STATUS_SUCCESS) return report;
+    defer _ = c.vaTerminate(va_dpy);
+
+    report.available = true;
+    report.va_major = @intCast(va_maj);
+    report.va_minor = @intCast(va_min);
+
+    const vendor = c.vaQueryVendorString(va_dpy);
+    report.driver.set(if (vendor != null) std.mem.span(vendor) else "Unknown");
+    report.h264_encode_ok = hasEntrypoint(va_dpy, c.VAProfileH264Main, &.{
+        c.VAEntrypointEncSlice,
+        c.VAEntrypointEncSliceLP,
+    });
+    report.vpp_ok = hasEntrypoint(va_dpy, c.VAProfileNone, &.{c.VAEntrypointVideoProc});
+    return report;
+}
+
 pub const VaapiError = error{
     OutOfMemory,
     DeviceCreateFailed,
@@ -272,7 +341,7 @@ pub const VaapiDevice = struct {
         height: u32,
         constraints: []const common.FormatModifierPair,
     ) VaapiError!VaapiDevice {
-        const path = device_path orelse "/dev/dri/renderD128";
+        const path = device_path orelse default_drm_device.ptr;
 
         var hw_device: ?*c.AVBufferRef = null;
         const ret = c.av_hwdevice_ctx_create(&hw_device, c.AV_HWDEVICE_TYPE_VAAPI, path, null, 0);
