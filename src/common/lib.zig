@@ -3,6 +3,12 @@ pub const ring_buffer = @import("ring_buffer.zig");
 pub const rate_control = @import("rate_control.zig");
 pub const types = @import("types.zig");
 pub const clock = @import("clock.zig");
+pub const event_fd = @import("event_fd.zig");
+
+pub const EventFd = event_fd.EventFd;
+pub const EventSignal = event_fd.EventSignal;
+pub const EventFdError = event_fd.EventFdError;
+pub const isFdSignaled = event_fd.isFdSignaled;
 
 pub const VfrClock = vfr_clock.VfrClock;
 pub const SpscRingBuffer = ring_buffer.SpscRingBuffer;

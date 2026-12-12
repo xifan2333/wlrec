@@ -8,8 +8,6 @@ pub const AudioTrackBuffer = pcm.AudioTrackBuffer;
 pub const SourceCursor = pcm.SourceCursor;
 pub const StreamAlignment = pcm.StreamAlignment;
 
-pub const EventFd = capture.EventFd;
-pub const EventSignal = capture.EventSignal;
 pub const AudioCapture = capture.AudioCapture;
 pub const AudioCaptureError = capture.AudioCaptureError;
 pub const AudioProbeReport = capture.AudioProbeReport;
