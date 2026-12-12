@@ -235,11 +235,7 @@ pub const FileWorker = struct {
             .video => self.video_src_time_base,
             .audio => self.audio_src_time_base,
         };
-        c.av_packet_rescale_ts(item.pkt, src_tb, stream.*.time_base);
-        item.pkt.*.stream_index = stream.*.index;
-        item.pkt.*.pos = -1;
-        const pkt_bytes: u64 = if (item.pkt.*.size > 0) @intCast(item.pkt.*.size) else 0;
-        if (c.av_interleaved_write_frame(self.fmt_ctx, item.pkt) < 0) return false;
+        const pkt_bytes = pq.writeInterleavedPacket(self.fmt_ctx, stream, src_tb, item.pkt) orelse return false;
         _ = self.bytes_written.fetchAdd(pkt_bytes, .monotonic);
         _ = self.packets_written.fetchAdd(1, .monotonic);
         return true;

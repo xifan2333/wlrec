@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 const rtmp = @import("rtmp.zig");
+const pq = @import("packet_queue.zig");
 const FileWorker = @import("file_worker.zig").FileWorker;
 
 pub const interleave_delta_us: i64 = 100_000;
@@ -145,12 +146,8 @@ pub const MuxSink = struct {
         codec_ctx: *const c.AVCodecContext,
         is_video: bool,
     ) MuxError!*c.AVStream {
-        const stream = c.avformat_new_stream(ctx, null) orelse return MuxError.StreamAllocFailed;
-        stream.*.id = @intCast(ctx.*.nb_streams - 1);
-        stream.*.time_base = codec_ctx.*.time_base;
-        if (is_video and codec_ctx.*.framerate.num > 0 and codec_ctx.*.framerate.den > 0) {
-            stream.*.avg_frame_rate = codec_ctx.*.framerate;
-        }
+        const fps: ?c.AVRational = if (is_video) codec_ctx.*.framerate else null;
+        const stream = pq.initStream(ctx, codec_ctx.*.time_base, fps) orelse return MuxError.StreamAllocFailed;
         if (c.avcodec_parameters_from_context(stream.*.codecpar, codec_ctx) < 0) {
             return MuxError.CodecParamsCopyFailed;
         }

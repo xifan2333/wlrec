@@ -27,6 +27,41 @@ pub fn cloneForQueue(raw_pkt: *const c.AVPacket) ?*c.AVPacket {
     return cloned;
 }
 
+/// Allocate and configure a new AVStream's id, time_base, and optional frame rate.
+pub fn initStream(
+    ctx: *c.AVFormatContext,
+    time_base: c.AVRational,
+    avg_frame_rate: ?c.AVRational,
+) ?*c.AVStream {
+    const stream = c.avformat_new_stream(ctx, null) orelse return null;
+    stream.*.id = @intCast(ctx.*.nb_streams - 1);
+    stream.*.time_base = time_base;
+    if (avg_frame_rate) |fps| {
+        if (fps.num > 0 and fps.den > 0) stream.*.avg_frame_rate = fps;
+    }
+    return stream;
+}
+
+/// Rescale packet timestamps for `stream`, assign stream_index/pos, and return packet byte size.
+pub fn preparePacketForStream(pkt: *c.AVPacket, src_tb: c.AVRational, stream: *const c.AVStream) u64 {
+    c.av_packet_rescale_ts(pkt, src_tb, stream.*.time_base);
+    pkt.*.stream_index = stream.*.index;
+    pkt.*.pos = -1;
+    return if (pkt.*.size > 0) @intCast(pkt.*.size) else 0;
+}
+
+/// Prepare `pkt` for `stream` and write it via `av_interleaved_write_frame`, returning byte size on success.
+pub fn writeInterleavedPacket(
+    fmt_ctx: *c.AVFormatContext,
+    stream: *const c.AVStream,
+    src_tb: c.AVRational,
+    pkt: *c.AVPacket,
+) ?u64 {
+    const pkt_bytes = preparePacketForStream(pkt, src_tb, stream);
+    if (c.av_interleaved_write_frame(fmt_ctx, pkt) < 0) return null;
+    return pkt_bytes;
+}
+
 fn effectiveDts(pkt: *const c.AVPacket) i64 {
     if (pkt.*.dts != c.AV_NOPTS_VALUE) return pkt.*.dts;
     if (pkt.*.pts != c.AV_NOPTS_VALUE) return pkt.*.pts;
