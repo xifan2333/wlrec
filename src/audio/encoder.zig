@@ -18,24 +18,6 @@ pub const AudioEncoderError = error{
     ReceivePacketFailed,
 };
 
-/// OwningHandle wrapping a reference-counted encoded AAC packet.
-pub const EncodedAudioPacket = struct {
-    pts: i64,
-    dts: i64,
-    duration: i64,
-    size: usize,
-    raw_packet: *c.AVPacket,
-
-    pub fn dataSlice(self: *const EncodedAudioPacket) []const u8 {
-        return self.raw_packet.*.data[0..self.size];
-    }
-
-    pub fn deinit(self: *EncodedAudioPacket) void {
-        var p: ?*c.AVPacket = self.raw_packet;
-        c.av_packet_free(&p);
-    }
-};
-
 fn configureCodecContext(
     ctx: *c.AVCodecContext,
     bitrate_bps: u32,
@@ -150,23 +132,14 @@ pub const AudioEncoder = struct {
         }
     }
 
-    /// Poll the next encoded AAC packet as a standalone OwningHandle.
-    pub fn receivePacket(self: *AudioEncoder) AudioEncoderError!?EncodedAudioPacket {
+    /// Poll the next encoded AAC packet borrowed from the encoder's internal scratch packet.
+    /// The returned pointer remains valid until the next `receivePacket()` or `deinit()` call.
+    pub fn receivePacket(self: *AudioEncoder) AudioEncoderError!?*const c.AVPacket {
         c.av_packet_unref(self.scratch_pkt);
         const rc = c.avcodec_receive_packet(self.codec_ctx, self.scratch_pkt);
         if (rc == averror_eagain or rc == c.AVERROR_EOF) return null;
         if (rc < 0) return AudioEncoderError.ReceivePacketFailed;
-
-        const cloned = c.av_packet_clone(self.scratch_pkt) orelse {
-            return AudioEncoderError.ReceivePacketFailed;
-        };
-        return .{
-            .pts = cloned.*.pts,
-            .dts = cloned.*.dts,
-            .duration = cloned.*.duration,
-            .size = @intCast(@max(@as(c_int, 0), cloned.*.size)),
-            .raw_packet = cloned,
-        };
+        return self.scratch_pkt;
     }
 };
 
@@ -196,20 +169,16 @@ test "AudioEncoder encodes stereo f32 blocks to AAC with global header and flush
     for (0..6) |blk_idx| {
         const pts: i64 = @intCast(blk_idx * pcm.frame_samples);
         try enc.submitStereoBlock(&block, pts);
-        while (try enc.receivePacket()) |pkt_val| {
-            var pkt = pkt_val;
-            defer pkt.deinit();
+        while (try enc.receivePacket()) |pkt| {
             total_packets += 1;
-            total_bytes += pkt.dataSlice().len;
+            total_bytes += @intCast(@max(@as(c_int, 0), pkt.*.size));
         }
     }
 
     try enc.flush();
-    while (try enc.receivePacket()) |pkt_val| {
-        var pkt = pkt_val;
-        defer pkt.deinit();
+    while (try enc.receivePacket()) |pkt| {
         total_packets += 1;
-        total_bytes += pkt.dataSlice().len;
+        total_bytes += @intCast(@max(@as(c_int, 0), pkt.*.size));
     }
 
     try std.testing.expect(total_packets >= 6);

@@ -160,87 +160,31 @@ fn mapAudioError(err: audio.AudioPipelineError) (RecordError || error{OutOfMemor
     return if (err == audio.AudioPipelineError.OutOfMemory) error.OutOfMemory else error.AudioInitFailed;
 }
 
-const AudioMuxForwarder = struct {
-    pipeline: *audio.AudioPipeline,
-    sink: *mux.MuxFanout,
-    stop_wake: audio.EventFd,
-    stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    write_error: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    thread: ?std.Thread = null,
-
-    fn init(pipeline: *audio.AudioPipeline, sink: *mux.MuxFanout) !AudioMuxForwarder {
-        const stop_wake = audio.EventFd.init() catch return error.AudioInitFailed;
-        return .{
-            .pipeline = pipeline,
-            .sink = sink,
-            .stop_wake = stop_wake,
-        };
-    }
-
-    fn start(self: *AudioMuxForwarder, t0_ns: ?u64) !void {
-        if (t0_ns) |ns| self.pipeline.setSessionStartNs(ns);
-        if (self.thread != null) return;
-        self.thread = std.Thread.spawn(.{}, threadMain, .{self}) catch return error.AudioInitFailed;
-    }
-
-    fn stopAndJoin(self: *AudioMuxForwarder) void {
-        self.stop_requested.store(true, .release);
-        self.stop_wake.signaler().notify();
-        if (self.thread) |t| {
-            t.join();
-            self.thread = null;
-        }
-    }
-
-    fn deinit(self: *AudioMuxForwarder) void {
-        self.stopAndJoin();
-        self.stop_wake.deinit();
-    }
-
-    fn drainAvailable(self: *AudioMuxForwarder) void {
-        while (self.pipeline.popPacket()) |pkt_val| {
-            var pkt = pkt_val;
-            defer pkt.deinit();
-            if (self.write_error.load(.acquire)) continue;
-            self.sink.writeAudioPacket(pkt.raw_packet) catch |err| {
-                std.log.warn("audio mux write failed: {s}", .{@errorName(err)});
-                self.write_error.store(true, .release);
-            };
-        }
-    }
-
-    fn threadMain(self: *AudioMuxForwarder) void {
-        const pkt_fd = self.pipeline.packetReadyFd();
-        while (!self.stop_requested.load(.acquire)) {
-            self.drainAvailable();
-            if (self.stop_requested.load(.acquire)) break;
-            var pfds = [_]std.posix.pollfd{
-                .{ .fd = pkt_fd, .events = std.posix.POLL.IN, .revents = 0 },
-                .{ .fd = self.stop_wake.fd, .events = std.posix.POLL.IN, .revents = 0 },
-            };
-            const ready = std.posix.poll(&pfds, 25) catch |err| {
-                std.log.debug("audio forwarder poll: {s}", .{@errorName(err)});
-                continue;
-            };
-            if (ready > 0 and (pfds[0].revents & std.posix.POLL.IN) != 0) {
-                self.pipeline.ackPacketReady();
-            }
-        }
-        self.drainAvailable();
-    }
-};
+fn writeFanoutAudioPacket(ctx: *anyopaque, raw_pkt: *const audio.RawPacket) bool {
+    const fanout: *mux.MuxFanout = @ptrCast(@alignCast(ctx));
+    fanout.writeAudioPacket(raw_pkt) catch |err| {
+        std.log.warn("audio mux write failed: {s}", .{@errorName(err)});
+        return false;
+    };
+    return true;
+}
 
 fn initAudioPipelineIfEnabled(
     allocator: std.mem.Allocator,
     config: RecordConfig,
-    global_header: bool,
+    sink: *mux.MuxFanout,
 ) !?*audio.AudioPipeline {
     if (config.audio_sources.len == 0) return null;
+    const packet_sink = audio.AudioPacketSink{
+        .ctx = sink,
+        .write_fn = writeFanoutAudioPacket,
+    };
     const ap = audio.AudioPipeline.init(
         allocator,
         config.audio_sources,
         config.audio_bitrate,
-        global_header,
+        sink.needsGlobalHeader(),
+        packet_sink,
     ) catch |err| return mapAudioError(err);
     errdefer ap.deinit();
     ap.start() catch |err| return mapAudioError(err);
@@ -251,7 +195,6 @@ fn flushRecording(
     encoder: *encode.VaapiEncoder,
     sink: *mux.MuxFanout,
     maybe_audio: ?*audio.AudioPipeline,
-    forwarder: *?AudioMuxForwarder,
     stats: *RecordStats,
 ) !void {
     encoder.sendFrame(null) catch return error.EncodeFailed;
@@ -259,10 +202,7 @@ fn flushRecording(
 
     if (maybe_audio) |ap| {
         ap.stopAndFlush();
-        if (forwarder.*) |*fwd| {
-            fwd.stopAndJoin();
-            if (fwd.write_error.load(.acquire)) return error.MuxWriteFailed;
-        }
+        if (ap.hasWriteFailed()) return error.MuxWriteFailed;
         const a_stats = ap.getStats();
         stats.audio_frames_captured = a_stats.frames_captured;
         stats.audio_frames_encoded = a_stats.frames_encoded;
@@ -492,15 +432,12 @@ fn runSessionPipeline(
     defer encoder.deinit();
     stats.frames_captured += 1;
 
-    const audio_ctx = if (maybe_audio) |ap| ap.enc.codec_ctx else null;
+    const audio_ctx = if (maybe_audio) |ap| ap.codecContext() else null;
     sink.openStreams(encoder.codec_ctx, audio_ctx) catch |err| return mapMuxError(err);
 
-    var forwarder: ?AudioMuxForwarder = if (maybe_audio) |ap|
-        try AudioMuxForwarder.init(ap, sink)
-    else
-        null;
-    defer if (forwarder) |*fwd| fwd.deinit();
-    if (forwarder) |*fwd| try fwd.start(clock.start_ns);
+    if (maybe_audio) |ap| {
+        if (clock.start_ns) |ns| ap.setSessionStartNs(ns);
+    }
 
     {
         var first_out = init_res.first_out;
@@ -522,7 +459,7 @@ fn runSessionPipeline(
         .stats = stats,
     };
     try recordLoop(&ctx);
-    try flushRecording(&encoder, sink, maybe_audio, &forwarder, stats);
+    try flushRecording(&encoder, sink, maybe_audio, stats);
 }
 
 /// Run end-to-end zero-copy screen recording session.
@@ -535,7 +472,7 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
         return error.UnsupportedTarget;
     }
 
-    const maybe_audio = try initAudioPipelineIfEnabled(allocator, config, sink.needsGlobalHeader());
+    const maybe_audio = try initAudioPipelineIfEnabled(allocator, config, &sink);
     defer if (maybe_audio) |ap| ap.deinit();
 
     var session: capture.CopyCaptureSession = .{};
