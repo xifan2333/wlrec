@@ -1,6 +1,5 @@
 const std = @import("std");
 const audio = @import("../audio/lib.zig");
-const doctor = @import("doctor.zig");
 
 fn formatRole(src: *const audio.AudioSourceInfo) []const u8 {
     if (src.is_default_monitor) return "default-monitor";
@@ -29,9 +28,9 @@ pub fn writeAudioListJson(sources: []const audio.AudioSourceInfo, writer: anytyp
     for (sources, 0..) |*src, idx| {
         if (idx > 0) try writer.writeByte(',');
         try writer.writeAll("{\"name\":");
-        try doctor.writeJsonString(writer, src.nameSlice());
+        try std.json.Stringify.encodeJsonString(src.nameSlice(), .{}, writer);
         try writer.writeAll(",\"description\":");
-        try doctor.writeJsonString(writer, src.descriptionSlice());
+        try std.json.Stringify.encodeJsonString(src.descriptionSlice(), .{}, writer);
         try writer.print(",\"monitor\":{},\"default_monitor\":{},\"default_input\":{}}}", .{
             src.is_monitor,
             src.is_default_monitor,

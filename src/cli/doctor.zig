@@ -53,29 +53,6 @@ fn writeAudioText(au: *const audio.AudioProbeReport, writer: anytype) !void {
     try writer.print("  @DEFAULT_SOURCE@:  {s} ({s})\n", .{ if (au.mic_available) "OK" else "WARN", src_name });
 }
 
-fn escapeJsonChar(ch: u8) ?[]const u8 {
-    return switch (ch) {
-        '"' => "\\\"",
-        '\\' => "\\\\",
-        '\n' => "\\n",
-        '\r' => "\\r",
-        '\t' => "\\t",
-        else => null,
-    };
-}
-
-pub fn writeJsonString(writer: anytype, s: []const u8) !void {
-    try writer.writeByte('"');
-    for (s) |ch| {
-        if (escapeJsonChar(ch)) |esc| {
-            try writer.writeAll(esc);
-        } else {
-            try writer.writeByte(ch);
-        }
-    }
-    try writer.writeByte('"');
-}
-
 pub fn writeJson(result: *const DoctorResult, device_path: []const u8, writer: anytype) !void {
     try writer.print(
         "{{\"ready\":{},\"wayland\":{{\"connected\":{},\"copy_capture\":{},\"source_manager\":{},\"dmabuf\":{}}},\"vaapi\":{{\"ok\":{},\"device\":",
@@ -88,9 +65,9 @@ pub fn writeJson(result: *const DoctorResult, device_path: []const u8, writer: a
             result.vaapi.available,
         },
     );
-    try writeJsonString(writer, device_path);
+    try std.json.Stringify.encodeJsonString(device_path, .{}, writer);
     try writer.writeAll(",\"driver\":");
-    try writeJsonString(writer, result.vaapi.driverName());
+    try std.json.Stringify.encodeJsonString(result.vaapi.driverName(), .{}, writer);
     try writer.print(
         ",\"h264_encode\":{},\"vpp\":{}}},\"audio\":{{\"ok\":{},\"monitor\":{},\"mic\":{}}}}}\n",
         .{
@@ -146,7 +123,7 @@ test "DoctorResult readiness and JSON output" {
         .h264_encode_ok = true,
         .vpp_ok = true,
     };
-    res.vaapi.driver.set("Intel \"i965\"");
+    res.vaapi.driver.set("Intel \"i965\"\x01");
     try std.testing.expect(res.isReady());
 
     var buf: [512]u8 = undefined;
@@ -154,5 +131,5 @@ test "DoctorResult readiness and JSON output" {
     try writeJson(&res, "/dev/dri/renderD128", &fbs);
     const out = fbs.buffered();
     try std.testing.expect(std.mem.indexOf(u8, out, "\"ready\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"driver\":\"Intel \\\"i965\\\"\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"driver\":\"Intel \\\"i965\\\"\\u0001\"") != null);
 }

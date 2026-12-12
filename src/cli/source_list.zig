@@ -1,6 +1,5 @@
 const std = @import("std");
 const capture = @import("../capture/lib.zig");
-const doctor = @import("doctor.zig");
 
 pub fn writeSourceListText(outputs: []const capture.WaylandOutputInfo, writer: anytype) !void {
     if (outputs.len == 0) {
@@ -23,9 +22,9 @@ pub fn writeSourceListJson(outputs: []const capture.WaylandOutputInfo, writer: a
     for (outputs, 0..) |*out, idx| {
         if (idx > 0) try writer.writeByte(',');
         try writer.writeAll("{\"type\":\"output\",\"name\":");
-        try doctor.writeJsonString(writer, out.nameSlice());
+        try std.json.Stringify.encodeJsonString(out.nameSlice(), .{}, writer);
         try writer.writeAll(",\"description\":");
-        try doctor.writeJsonString(writer, out.descriptionSlice());
+        try std.json.Stringify.encodeJsonString(out.descriptionSlice(), .{}, writer);
         try writer.print(",\"width\":{},\"height\":{}}}", .{ out.width, out.height });
     }
     try writer.writeAll("]\n");
