@@ -1,9 +1,6 @@
-pub const source = @import("source.zig");
 pub const dmabuf = @import("dmabuf.zig");
 pub const session = @import("session.zig");
 
-pub const CaptureSource = source.CaptureSource;
-pub const CaptureSourceConfig = source.CaptureSourceConfig;
 pub const DmabufBuffer = dmabuf.DmabufBuffer;
 pub const DmaPlane = dmabuf.DmaPlane;
 pub const CopyCaptureSession = session.CopyCaptureSession;
