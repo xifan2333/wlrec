@@ -294,57 +294,56 @@ fn initFirstFrame(
     return .{ .filter = filter, .encoder = encoder, .first_out = first_out };
 }
 
-const RecordingContext = struct {
+const HwVideoPipeline = struct {
     session: *capture.CopyCaptureSession,
     device: *encode.VaapiDevice,
     slots: *[2]SurfaceSlot,
     filter: *encode.VaapiFilterGraph,
     encoder: *encode.VaapiEncoder,
-    clock: *common.VfrClock,
-    config: *const RecordConfig,
-    deadline_ms: ?u64,
     sink: *mux.MuxFanout,
+    maybe_audio: ?*audio.AudioPipeline,
+    stop_fd: ?std.posix.fd_t,
+    deadline_ms: ?u64,
     stats: *RecordStats,
-};
 
-fn reinitFilter(ctx: *RecordingContext) encode.FilterError!void {
-    const new_filter = try encode.VaapiFilterGraph.init(
-        ctx.device,
-        ctx.encoder.width,
-        ctx.encoder.height,
-        ctx.session.frame_transform,
-    );
-    ctx.filter.deinit();
-    ctx.filter.* = new_filter;
-}
-
-fn rebindCapturePipeline(ctx: *RecordingContext) !void {
-    try rebindDeviceAndSlots(ctx.session, ctx.device, ctx.slots, ctx.config.stop_fd, ctx.deadline_ms);
-    reinitFilter(ctx) catch return error.FilterInitFailed;
-}
-
-fn processFrame(ctx: *RecordingContext, slot: *const SurfaceSlot) !void {
-    const pts_ns = ctx.session.captureFrame(&slot.buffer, ctx.config.stop_fd, ctx.deadline_ms) catch |err| {
-        if (isGracefulStop(err) or err == capture.CaptureError.BufferConstraints) return err;
-        return error.CaptureFailed;
-    };
-
-    if (ctx.clock.shouldDrop(pts_ns)) return;
-
-    if (ctx.session.frame_transform != ctx.filter.wl_transform) {
-        reinitFilter(ctx) catch return error.EncodeFailed;
+    fn reinitFilter(self: *HwVideoPipeline) encode.FilterError!void {
+        const new_filter = try encode.VaapiFilterGraph.init(
+            self.device,
+            self.encoder.width,
+            self.encoder.height,
+            self.session.frame_transform,
+        );
+        self.filter.deinit();
+        self.filter.* = new_filter;
     }
 
-    ctx.stats.frames_captured += 1;
-    const rel_pts_ns = ctx.clock.registerFrame(pts_ns);
-    const pts_ms = common.VfrClock.rescaleNs(rel_pts_ns, 1, 1000);
+    fn captureSlot(self: *HwVideoPipeline, slot_idx: usize) !u64 {
+        return self.session.captureFrame(&self.slots[slot_idx].buffer, self.stop_fd, self.deadline_ms) catch |err| {
+            if (isGracefulStop(err) or err == capture.CaptureError.BufferConstraints) return err;
+            return error.CaptureFailed;
+        };
+    }
 
-    var out_frame = ctx.filter.filterSurface(slot.surface.surface_id, pts_ms) catch return error.EncodeFailed;
-    defer out_frame.deinit();
+    fn rebind(self: *HwVideoPipeline) !void {
+        try rebindDeviceAndSlots(self.session, self.device, self.slots, self.stop_fd, self.deadline_ms);
+        self.reinitFilter() catch return error.FilterInitFailed;
+    }
 
-    ctx.encoder.sendFrame(&out_frame) catch return error.EncodeFailed;
-    try drainEncoderPackets(ctx.encoder, ctx.sink, ctx.stats);
-}
+    fn encodeSlot(self: *HwVideoPipeline, slot_idx: usize, pts_ms: i64) !void {
+        if (self.session.frame_transform != self.filter.wl_transform) {
+            self.reinitFilter() catch return error.EncodeFailed;
+        }
+        var out_frame = self.filter.filterSurface(self.slots[slot_idx].surface.surface_id, pts_ms) catch return error.EncodeFailed;
+        defer out_frame.deinit();
+
+        self.encoder.sendFrame(&out_frame) catch return error.EncodeFailed;
+        try drainEncoderPackets(self.encoder, self.sink, self.stats);
+    }
+
+    fn flush(self: *HwVideoPipeline) !void {
+        try flushRecording(self.encoder, self.sink, self.maybe_audio, self.stats);
+    }
+};
 
 fn shouldStop(stats: *const RecordStats, config: *const RecordConfig, deadline_ms: ?u64) bool {
     if (common.isFdSignaled(config.stop_fd)) return true;
@@ -363,28 +362,49 @@ const LoopAction = enum {
     stop,
 };
 
-fn stepRecording(ctx: *RecordingContext, slot: *const SurfaceSlot) !LoopAction {
-    processFrame(ctx, slot) catch |err| {
+fn stepSession(
+    pipeline: anytype,
+    slot_idx: usize,
+    clock: *common.VfrClock,
+    stats: *RecordStats,
+) !LoopAction {
+    const pts_ns = pipeline.captureSlot(slot_idx) catch |err| {
         if (isGracefulStop(err)) return .stop;
         if (err != capture.CaptureError.BufferConstraints) return err;
-        rebindCapturePipeline(ctx) catch |rebind_err| {
+        pipeline.rebind() catch |rebind_err| {
             if (isGracefulStop(rebind_err)) return .stop;
             return rebind_err;
         };
         return .retry;
     };
+
+    if (clock.shouldDrop(pts_ns)) return .advance;
+
+    stats.frames_captured += 1;
+    const rel_pts_ns = clock.registerFrame(pts_ns);
+    const pts_ms = common.VfrClock.rescaleNs(rel_pts_ns, 1, 1000);
+    try pipeline.encodeSlot(slot_idx, pts_ms);
     return .advance;
 }
 
-fn recordLoop(ctx: *RecordingContext) !void {
+/// Comptime-generic recording loop driver: alternates double-buffered slots, handles
+/// `BufferConstraints` rebinding, VFR dropping, graceful stop, and final flush with zero vtable.
+fn driveSession(
+    pipeline: anytype,
+    clock: *common.VfrClock,
+    config: *const RecordConfig,
+    deadline_ms: ?u64,
+    stats: *RecordStats,
+) !void {
     var slot_idx: usize = 1;
-    while (!shouldStop(ctx.stats, ctx.config, ctx.deadline_ms)) {
-        switch (try stepRecording(ctx, &ctx.slots[slot_idx])) {
+    while (!shouldStop(stats, config, deadline_ms)) {
+        switch (try stepSession(pipeline, slot_idx, clock, stats)) {
             .advance => slot_idx = (slot_idx + 1) % 2,
             .retry => {},
             .stop => break,
         }
     }
+    try pipeline.flush();
 }
 
 fn runSessionPipeline(
@@ -430,20 +450,19 @@ fn runSessionPipeline(
     }
     try drainEncoderPackets(&encoder, sink, stats);
 
-    var ctx = RecordingContext{
+    var pipeline = HwVideoPipeline{
         .session = session,
         .device = device,
         .slots = slots,
         .filter = &filter,
         .encoder = &encoder,
-        .clock = clock,
-        .config = &config,
-        .deadline_ms = deadline_ms,
         .sink = sink,
+        .maybe_audio = maybe_audio,
+        .stop_fd = config.stop_fd,
+        .deadline_ms = deadline_ms,
         .stats = stats,
     };
-    try recordLoop(&ctx);
-    try flushRecording(&encoder, sink, maybe_audio, stats);
+    try driveSession(&pipeline, clock, &config, deadline_ms, stats);
 }
 
 /// Run end-to-end zero-copy screen recording session.
@@ -569,4 +588,93 @@ test "RecordStats default values and rate control selection" {
     try std.testing.expect(!shouldStop(&stats, &stop_cfg, null));
     wake.signaler().notify();
     try std.testing.expect(shouldStop(&stats, &stop_cfg, null));
+}
+
+const FakeStep = union(enum) {
+    frame: u64,
+    constraints,
+    interrupted,
+    fatal,
+};
+
+const FakeVideoPipeline = struct {
+    steps: []const FakeStep,
+    cursor: usize = 0,
+    rebind_err: ?anyerror = null,
+    rebinds: usize = 0,
+    flushes: usize = 0,
+    encoded_slots: [8]usize = @splat(99),
+    encoded_pts_ms: [8]i64 = @splat(-1),
+    encoded_count: usize = 0,
+
+    fn captureSlot(self: *FakeVideoPipeline, _: usize) !u64 {
+        if (self.cursor >= self.steps.len) return capture.CaptureError.Interrupted;
+        const step = self.steps[self.cursor];
+        self.cursor += 1;
+        return switch (step) {
+            .frame => |pts_ns| pts_ns,
+            .constraints => capture.CaptureError.BufferConstraints,
+            .interrupted => capture.CaptureError.Interrupted,
+            .fatal => error.CaptureFailed,
+        };
+    }
+
+    fn rebind(self: *FakeVideoPipeline) !void {
+        self.rebinds += 1;
+        if (self.rebind_err) |err| return err;
+    }
+
+    fn encodeSlot(self: *FakeVideoPipeline, slot_idx: usize, pts_ms: i64) !void {
+        self.encoded_slots[self.encoded_count] = slot_idx;
+        self.encoded_pts_ms[self.encoded_count] = pts_ms;
+        self.encoded_count += 1;
+    }
+
+    fn flush(self: *FakeVideoPipeline) !void {
+        self.flushes += 1;
+    }
+};
+
+test "driveSession alternates slots, retries same slot on BufferConstraints, and drops VFR excess" {
+    const steps = [_]FakeStep{
+        .constraints,
+        .{ .frame = 1_000_000_000 }, // t0 -> slot 1 (retried after rebind), pts 0 ms
+        .{ .frame = 1_005_000_000 }, // 5 ms < 16.6 ms @ 60fps -> VFR dropped (slot 0)
+        .{ .frame = 1_030_000_000 }, // 30 ms -> slot 1, pts 30 ms
+        .{ .frame = 1_060_000_000 }, // 60 ms -> slot 0, pts 60 ms
+    };
+    var fake = FakeVideoPipeline{ .steps = &steps };
+    var clock = common.VfrClock.init(60);
+    const cfg = RecordConfig{ .output_paths = &.{"out.mp4"}, .max_frames = 3 };
+    var stats = RecordStats{};
+
+    try driveSession(&fake, &clock, &cfg, null, &stats);
+
+    try std.testing.expectEqual(@as(usize, 1), fake.rebinds);
+    try std.testing.expectEqual(@as(usize, 1), fake.flushes);
+    try std.testing.expectEqual(@as(u64, 3), stats.frames_captured);
+    try std.testing.expectEqual(@as(usize, 3), fake.encoded_count);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1, 0 }, fake.encoded_slots[0..3]);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 30, 60 }, fake.encoded_pts_ms[0..3]);
+}
+
+test "driveSession flushes on graceful Interrupted/rebind-Interrupted and aborts on fatal error" {
+    // Interrupted during rebind still flushes cleanly.
+    const rebind_int_steps = [_]FakeStep{.constraints};
+    var fake_int = FakeVideoPipeline{
+        .steps = &rebind_int_steps,
+        .rebind_err = capture.CaptureError.Interrupted,
+    };
+    var clock = common.VfrClock.init(60);
+    const cfg = RecordConfig{ .output_paths = &.{"out.mp4"} };
+    var stats = RecordStats{};
+    try driveSession(&fake_int, &clock, &cfg, null, &stats);
+    try std.testing.expectEqual(@as(usize, 1), fake_int.rebinds);
+    try std.testing.expectEqual(@as(usize, 1), fake_int.flushes);
+
+    // Fatal capture error propagates without calling flush.
+    const fatal_steps = [_]FakeStep{.fatal};
+    var fake_fatal = FakeVideoPipeline{ .steps = &fatal_steps };
+    try std.testing.expectError(error.CaptureFailed, driveSession(&fake_fatal, &clock, &cfg, null, &stats));
+    try std.testing.expectEqual(@as(usize, 0), fake_fatal.flushes);
 }
