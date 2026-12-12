@@ -81,6 +81,9 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
     const dev_z = try allocator.dupeSentinel(u8, device_path, 0);
     defer allocator.free(dev_z);
 
+    var sig_guard = try cli.signal.SignalStopGuard.init();
+    defer sig_guard.deinit();
+
     const config = record.engine.RecordConfig{
         .output_paths = rec_opts.outputs(),
         .source_output = rec_opts.source_output,
@@ -92,6 +95,7 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
         .audio_sources = rec_opts.audioSources(),
         .audio_bitrate = rec_opts.audio_bitrate,
         .duration_secs = rec_opts.duration_secs,
+        .stop_fd = sig_guard.fd,
     };
 
     const stats = try record.engine.runRecording(allocator, config);
