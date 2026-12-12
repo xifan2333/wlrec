@@ -127,6 +127,7 @@ pub const WaylandCapabilities = struct {
     copy_capture_ok: bool = false,
     source_mgr_ok: bool = false,
     dmabuf_ok: bool = false,
+    toplevel_list_ok: bool = false,
 };
 
 const supported_drm_formats = [_]u32{
@@ -510,6 +511,7 @@ fn probeRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface
     if (std.mem.eql(u8, span, "ext_image_copy_capture_manager_v1")) caps.copy_capture_ok = true;
     if (std.mem.eql(u8, span, "ext_output_image_capture_source_manager_v1")) caps.source_mgr_ok = true;
     if (std.mem.eql(u8, span, "zwp_linux_dmabuf_v1") and isSupportedDmabufVersion(ver)) caps.dmabuf_ok = true;
+    if (std.mem.eql(u8, span, "ext_foreign_toplevel_list_v1")) caps.toplevel_list_ok = true;
 }
 
 const probe_registry_listener = c.wl_registry_listener{
@@ -649,6 +651,22 @@ const frame_listener = c.ext_image_copy_capture_frame_v1_listener{
     .ready = frameReady,
     .failed = frameFailed,
 };
+
+test "probeRegistryGlobal classifies capture, dmabuf, and toplevel globals" {
+    var caps = WaylandCapabilities{};
+
+    probeRegistryGlobal(&caps, null, 0, "ext_image_copy_capture_manager_v1", 1);
+    probeRegistryGlobal(&caps, null, 0, "ext_output_image_capture_source_manager_v1", 1);
+    probeRegistryGlobal(&caps, null, 0, "ext_foreign_toplevel_list_v1", 1);
+    try std.testing.expect(caps.copy_capture_ok and caps.source_mgr_ok and caps.toplevel_list_ok);
+    try std.testing.expect(!caps.dmabuf_ok);
+
+    // dmabuf only counts at a supported version; toplevel does not depend on version.
+    probeRegistryGlobal(&caps, null, 0, "zwp_linux_dmabuf_v1", 1);
+    try std.testing.expect(!caps.dmabuf_ok);
+    probeRegistryGlobal(&caps, null, 0, "zwp_linux_dmabuf_v1", 4);
+    try std.testing.expect(caps.dmabuf_ok);
+}
 
 test "CopyCaptureSession struct initialization and deadline math" {
     var sess = CopyCaptureSession{};
