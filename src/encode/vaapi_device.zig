@@ -18,6 +18,8 @@ pub const VaapiProbeReport = struct {
     va_major: i32 = 0,
     va_minor: i32 = 0,
     h264_encode_ok: bool = false,
+    hevc_encode_ok: bool = false,
+    av1_encode_ok: bool = false,
     vpp_ok: bool = false,
     driver: common.BoundedString(64) = .{},
 
@@ -63,10 +65,13 @@ pub fn probeVaapi(allocator: std.mem.Allocator, device_path: []const u8) VaapiPr
 
     const vendor = c.vaQueryVendorString(va_dpy);
     report.driver.set(if (vendor != null) std.mem.span(vendor) else "Unknown");
-    report.h264_encode_ok = hasEntrypoint(va_dpy, c.VAProfileH264Main, &.{
+    const encode_eps = [_]c.VAEntrypoint{
         c.VAEntrypointEncSlice,
         c.VAEntrypointEncSliceLP,
-    });
+    };
+    report.h264_encode_ok = hasEntrypoint(va_dpy, c.VAProfileH264Main, &encode_eps);
+    report.hevc_encode_ok = hasEntrypoint(va_dpy, c.VAProfileHEVCMain, &encode_eps);
+    report.av1_encode_ok = hasEntrypoint(va_dpy, c.VAProfileAV1Profile0, &encode_eps);
     report.vpp_ok = hasEntrypoint(va_dpy, c.VAProfileNone, &.{c.VAEntrypointVideoProc});
     return report;
 }
