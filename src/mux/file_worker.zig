@@ -242,6 +242,159 @@ pub const FileWorker = struct {
     }
 };
 
+fn closeAvio(ctx: *c.AVFormatContext) void {
+    if ((ctx.*.oformat.*.flags & c.AVFMT_NOFILE) == 0 and ctx.*.pb != null) {
+        _ = c.avio_closep(&ctx.*.pb);
+    }
+}
+
+fn registerStream(
+    ctx: *c.AVFormatContext,
+    codec_ctx: *const c.AVCodecContext,
+    is_video: bool,
+) sink.MuxError!*c.AVStream {
+    const fps: ?c.AVRational = if (is_video) codec_ctx.*.framerate else null;
+    const stream = pq.initStream(ctx, codec_ctx.*.time_base, fps) orelse return sink.MuxError.StreamAllocFailed;
+    if (c.avcodec_parameters_from_context(stream.*.codecpar, codec_ctx) < 0) {
+        return sink.MuxError.CodecParamsCopyFailed;
+    }
+    return stream;
+}
+
+/// Exclusive OwningHandle for one local container file (AVFormatContext + async FileWorker).
+pub const FileSink = struct {
+    allocator: std.mem.Allocator,
+    fmt_ctx: *c.AVFormatContext,
+    header_written: bool = false,
+    finished: bool = false,
+    worker: ?*FileWorker = null,
+
+    pub fn init(allocator: std.mem.Allocator, format_name: [:0]const u8, target_z: [:0]const u8) sink.MuxError!FileSink {
+        var fmt_ctx: ?*c.AVFormatContext = null;
+        if (c.avformat_alloc_output_context2(&fmt_ctx, null, format_name.ptr, target_z.ptr) < 0 or fmt_ctx == null) {
+            return sink.MuxError.MuxContextAllocFailed;
+        }
+        return .{
+            .allocator = allocator,
+            .fmt_ctx = fmt_ctx.?,
+        };
+    }
+
+    pub fn needsGlobalHeader(self: *const FileSink) bool {
+        return (self.fmt_ctx.*.oformat.*.flags & c.AVFMT_GLOBALHEADER) != 0;
+    }
+
+    pub fn openStreams(
+        self: *FileSink,
+        target_z: [:0]const u8,
+        video_ctx: *const c.AVCodecContext,
+        audio_ctx: ?*const c.AVCodecContext,
+    ) sink.MuxError!void {
+        const ctx = self.fmt_ctx;
+        const v_stream = try registerStream(ctx, video_ctx, true);
+        var a_stream: ?*c.AVStream = null;
+        var a_tb = c.AVRational{ .num = 1, .den = 48_000 };
+        if (audio_ctx) |actx| {
+            a_stream = try registerStream(ctx, actx, false);
+            a_tb = actx.*.time_base;
+        }
+
+        // Bound sparse-stream interleave buffering so static VFR pauses do not stall live audio.
+        ctx.*.max_interleave_delta = sink.interleave_delta_us;
+
+        if ((ctx.*.oformat.*.flags & c.AVFMT_NOFILE) == 0) {
+            if (c.avio_open(&ctx.*.pb, target_z.ptr, c.AVIO_FLAG_WRITE) < 0) {
+                return sink.MuxError.OutputOpenFailed;
+            }
+        }
+        errdefer closeAvio(ctx);
+
+        if (c.avformat_write_header(ctx, null) < 0) {
+            return sink.MuxError.HeaderWriteFailed;
+        }
+
+        const worker = try FileWorker.init(
+            self.allocator,
+            ctx,
+            v_stream,
+            a_stream,
+            video_ctx.*.time_base,
+            a_tb,
+        );
+        errdefer worker.deinit();
+        try worker.start();
+        self.worker = worker;
+        self.header_written = true;
+    }
+
+    pub fn writeVideoPacket(self: *FileSink, raw_pkt: *const c.AVPacket) sink.MuxError!void {
+        const worker = self.worker orelse return sink.MuxError.PacketWriteFailed;
+        return worker.enqueueVideo(raw_pkt);
+    }
+
+    pub fn writeAudioPacket(self: *FileSink, raw_pkt: *const c.AVPacket) sink.MuxError!void {
+        const worker = self.worker orelse return sink.MuxError.PacketWriteFailed;
+        return worker.enqueueAudio(raw_pkt);
+    }
+
+    pub fn requestStop(self: *FileSink) void {
+        if (self.worker) |w| w.requestStop();
+    }
+
+    pub fn finish(self: *FileSink) sink.MuxError!void {
+        if (self.finished) return;
+        self.finished = true;
+
+        var worker_failed = false;
+        if (self.worker) |w| {
+            w.stopAndJoin();
+            worker_failed = w.hasFailed();
+        }
+
+        defer closeAvio(self.fmt_ctx);
+        if (self.header_written) {
+            self.header_written = false;
+            if (c.av_write_trailer(self.fmt_ctx) < 0) {
+                return sink.MuxError.TrailerWriteFailed;
+            }
+        }
+        if (worker_failed) return sink.MuxError.PacketWriteFailed;
+    }
+
+    pub fn hasFailed(self: *const FileSink) bool {
+        if (self.worker) |w| return w.hasFailed();
+        return false;
+    }
+
+    pub fn waitIdle(self: *const FileSink) void {
+        if (self.worker) |w| w.waitIdle();
+    }
+
+    /// Wait for the writer thread to finish queued packets, then flush libavformat's IO buffer.
+    pub fn flushBuffer(self: *FileSink) void {
+        self.waitIdle();
+        if (self.fmt_ctx.*.pb != null) c.avio_flush(self.fmt_ctx.*.pb);
+    }
+
+    pub fn getStats(self: *const FileSink) sink.MuxStats {
+        if (self.worker) |w| return w.getStats();
+        return .{};
+    }
+
+    pub fn deinit(self: *FileSink) void {
+        if (!self.finished) {
+            self.finish() catch |err| {
+                std.log.warn("mux file finish during deinit: {s}", .{@errorName(err)});
+            };
+        }
+        if (self.worker) |w| {
+            w.deinit();
+            self.worker = null;
+        }
+        c.avformat_free_context(self.fmt_ctx);
+    }
+};
+
 test "Admission drops on byte overflow and resumes only at the next video keyframe" {
     var a = Admission{ .max_bytes = 100, .max_stall_ms = 1000 };
     try std.testing.expect(a.admit(true, true, 40, 0, 0));

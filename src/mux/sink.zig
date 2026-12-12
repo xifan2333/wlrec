@@ -2,8 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 const rtmp = @import("rtmp.zig");
-const pq = @import("packet_queue.zig");
-const FileWorker = @import("file_worker.zig").FileWorker;
+const FileSink = @import("file_worker.zig").FileSink;
 
 pub const interleave_delta_us: i64 = 100_000;
 
@@ -71,26 +70,58 @@ pub fn parseTarget(target: []const u8) MuxError!MuxTarget {
     return MuxError.UnsupportedTarget;
 }
 
-fn closeAvio(ctx: *c.AVFormatContext) void {
-    if ((ctx.*.oformat.*.flags & c.AVFMT_NOFILE) == 0 and ctx.*.pb != null) {
-        _ = c.avio_closep(&ctx.*.pb);
-    }
-}
+const RtmpSink = struct {
+    worker: ?*rtmp.RtmpWorker = null,
+    finished: bool = false,
 
-/// Unified container and stream multiplexer wrapping FFmpeg libavformat.
+    fn openStreams(
+        self: *RtmpSink,
+        allocator: std.mem.Allocator,
+        target_z: [:0]const u8,
+        video_ctx: *const c.AVCodecContext,
+        audio_ctx: ?*const c.AVCodecContext,
+    ) MuxError!void {
+        const worker = try rtmp.RtmpWorker.init(allocator, target_z, video_ctx, audio_ctx);
+        errdefer worker.deinit();
+        try worker.start();
+        self.worker = worker;
+    }
+
+    fn requestStop(self: *RtmpSink) void {
+        if (self.worker) |w| w.requestStop();
+    }
+
+    fn finish(self: *RtmpSink) void {
+        if (self.finished) return;
+        self.finished = true;
+        if (self.worker) |w| w.stopAndJoin();
+    }
+
+    fn getStats(self: *const RtmpSink) MuxStats {
+        if (self.worker) |w| return w.getStats();
+        return .{};
+    }
+
+    fn deinit(self: *RtmpSink) void {
+        self.finish();
+        if (self.worker) |w| {
+            w.deinit();
+            self.worker = null;
+        }
+    }
+};
+
+const SinkBackend = union(enum) {
+    file: FileSink,
+    rtmp: RtmpSink,
+};
+
+/// Unified container and stream multiplexer wrapping local FileSink and live RtmpSink adapters.
 pub const MuxSink = struct {
     allocator: std.mem.Allocator,
     target_z: [:0]u8,
     target_info: MuxTarget,
-    fmt_ctx: ?*c.AVFormatContext = null,
-    video_stream: ?*c.AVStream = null,
-    audio_stream: ?*c.AVStream = null,
-    video_src_time_base: c.AVRational = .{ .num = 1, .den = 1000 },
-    audio_src_time_base: c.AVRational = .{ .num = 1, .den = 48000 },
-    header_written: bool = false,
-    finished: bool = false,
-    rtmp_worker: ?*rtmp.RtmpWorker = null,
-    file_worker: ?*FileWorker = null,
+    backend: SinkBackend,
 
     /// Allocate the FFmpeg output format context without performing disk or network I/O.
     pub fn init(allocator: std.mem.Allocator, target: []const u8) MuxError!MuxSink {
@@ -98,34 +129,29 @@ pub const MuxSink = struct {
         const target_z = allocator.dupeSentinel(u8, target, 0) catch return MuxError.OutOfMemory;
         errdefer allocator.free(target_z);
 
-        var fmt_ctx: ?*c.AVFormatContext = null;
-        if (target_info.sink_type == .file) {
-            if (c.avformat_alloc_output_context2(&fmt_ctx, null, target_info.format_name.ptr, target_z.ptr) < 0 or fmt_ctx == null) {
-                return MuxError.MuxContextAllocFailed;
-            }
-            errdefer if (fmt_ctx) |ctx| c.avformat_free_context(ctx);
-        }
+        const backend: SinkBackend = switch (target_info.sink_type) {
+            .file => .{ .file = try FileSink.init(allocator, target_info.format_name, target_z) },
+            .rtmp => .{ .rtmp = .{} },
+        };
 
         return .{
             .allocator = allocator,
             .target_z = target_z,
             .target_info = target_info,
-            .fmt_ctx = fmt_ctx,
+            .backend = backend,
         };
     }
 
     /// Return true when this sink targets a live RTMP/RTMPS endpoint.
     pub fn isRtmp(self: *const MuxSink) bool {
-        return self.target_info.sink_type == .rtmp;
+        return self.backend == .rtmp;
     }
 
-    /// Signal an asynchronous RTMP worker to stop without blocking on join.
+    /// Signal an asynchronous worker to stop without blocking on join.
     pub fn requestStop(self: *MuxSink) void {
-        if (self.rtmp_worker) |worker| {
-            worker.requestStop();
-        }
-        if (self.file_worker) |worker| {
-            worker.requestStop();
+        switch (self.backend) {
+            .file => |*f| f.requestStop(),
+            .rtmp => |*r| r.requestStop(),
         }
     }
 
@@ -136,22 +162,10 @@ pub const MuxSink = struct {
 
     /// Return true when the container requires AV_CODEC_FLAG_GLOBAL_HEADER before avcodec_open2.
     pub fn needsGlobalHeader(self: *const MuxSink) bool {
-        if (self.target_info.sink_type == .rtmp) return true;
-        const ctx = self.fmt_ctx orelse return false;
-        return (ctx.*.oformat.*.flags & c.AVFMT_GLOBALHEADER) != 0;
-    }
-
-    fn registerStream(
-        ctx: *c.AVFormatContext,
-        codec_ctx: *const c.AVCodecContext,
-        is_video: bool,
-    ) MuxError!*c.AVStream {
-        const fps: ?c.AVRational = if (is_video) codec_ctx.*.framerate else null;
-        const stream = pq.initStream(ctx, codec_ctx.*.time_base, fps) orelse return MuxError.StreamAllocFailed;
-        if (c.avcodec_parameters_from_context(stream.*.codecpar, codec_ctx) < 0) {
-            return MuxError.CodecParamsCopyFailed;
-        }
-        return stream;
+        return switch (self.backend) {
+            .file => |*f| f.needsGlobalHeader(),
+            .rtmp => true,
+        };
     }
 
     /// Create video and optional audio streams, open the output, and write the container header.
@@ -163,142 +177,77 @@ pub const MuxSink = struct {
         if (audio_ctx != null and !self.supportsAudio()) {
             return MuxError.UnsupportedTarget;
         }
-
-        if (self.target_info.sink_type == .rtmp) {
-            const worker = try rtmp.RtmpWorker.init(self.allocator, self.target_z, video_ctx, audio_ctx);
-            errdefer worker.deinit();
-            try worker.start();
-            self.rtmp_worker = worker;
-            self.header_written = true;
-            return;
+        switch (self.backend) {
+            .file => |*f| try f.openStreams(self.target_z, video_ctx, audio_ctx),
+            .rtmp => |*r| try r.openStreams(self.allocator, self.target_z, video_ctx, audio_ctx),
         }
-
-        const ctx = self.fmt_ctx orelse return MuxError.MuxContextAllocFailed;
-        const v_stream = try registerStream(ctx, video_ctx, true);
-        self.video_stream = v_stream;
-        self.video_src_time_base = video_ctx.*.time_base;
-
-        if (audio_ctx) |actx| {
-            self.audio_stream = try registerStream(ctx, actx, false);
-            self.audio_src_time_base = actx.*.time_base;
-        }
-
-        // Bound sparse-stream interleave buffering so static VFR pauses do not stall live audio.
-        ctx.*.max_interleave_delta = interleave_delta_us;
-
-        if ((ctx.*.oformat.*.flags & c.AVFMT_NOFILE) == 0) {
-            if (c.avio_open(&ctx.*.pb, self.target_z.ptr, c.AVIO_FLAG_WRITE) < 0) {
-                return MuxError.OutputOpenFailed;
-            }
-        }
-        errdefer closeAvio(ctx);
-
-        if (c.avformat_write_header(ctx, null) < 0) {
-            return MuxError.HeaderWriteFailed;
-        }
-
-        const worker = try FileWorker.init(
-            self.allocator,
-            ctx,
-            v_stream,
-            self.audio_stream,
-            self.video_src_time_base,
-            self.audio_src_time_base,
-        );
-        errdefer worker.deinit();
-        try worker.start();
-        self.file_worker = worker;
-        self.header_written = true;
     }
 
-    /// Hand an encoded video packet to the RTMP worker or the file worker; neither blocks on I/O.
+    /// Hand an encoded video packet to the active backend; neither blocks on I/O.
     pub fn writeVideoPacket(self: *MuxSink, raw_pkt: *const c.AVPacket) MuxError!void {
-        if (self.rtmp_worker) |worker| {
-            worker.enqueueVideoPacket(raw_pkt);
-            return;
+        switch (self.backend) {
+            .file => |*f| return f.writeVideoPacket(raw_pkt),
+            .rtmp => |*r| {
+                const w = r.worker orelse return MuxError.PacketWriteFailed;
+                w.enqueueVideoPacket(raw_pkt);
+            },
         }
-        const worker = self.file_worker orelse return MuxError.PacketWriteFailed;
-        return worker.enqueueVideo(raw_pkt);
     }
 
-    /// Hand an encoded audio packet to the RTMP worker or the file worker; neither blocks on I/O.
+    /// Hand an encoded audio packet to the active backend; neither blocks on I/O.
     pub fn writeAudioPacket(self: *MuxSink, raw_pkt: *const c.AVPacket) MuxError!void {
-        if (self.rtmp_worker) |worker| {
-            worker.enqueueAudioPacket(raw_pkt);
-            return;
+        switch (self.backend) {
+            .file => |*f| return f.writeAudioPacket(raw_pkt),
+            .rtmp => |*r| {
+                const w = r.worker orelse return MuxError.PacketWriteFailed;
+                w.enqueueAudioPacket(raw_pkt);
+            },
         }
-        const worker = self.file_worker orelse return MuxError.PacketWriteFailed;
-        return worker.enqueueAudio(raw_pkt);
     }
 
     /// Flush buffered packets, write the container trailer, and close the output handle.
     pub fn finish(self: *MuxSink) MuxError!void {
-        if (self.finished) return;
-        self.finished = true;
-
-        if (self.rtmp_worker) |worker| {
-            worker.stopAndJoin();
-            return;
+        switch (self.backend) {
+            .file => |*f| try f.finish(),
+            .rtmp => |*r| r.finish(),
         }
-
-        // Drain the queued packets first: unlike RTMP, a file must not lose its tail.
-        var worker_failed = false;
-        if (self.file_worker) |worker| {
-            worker.stopAndJoin();
-            worker_failed = worker.hasFailed();
-        }
-
-        const ctx = self.fmt_ctx orelse return;
-        defer closeAvio(ctx);
-
-        if (self.header_written) {
-            self.header_written = false;
-            if (c.av_write_trailer(ctx) < 0) {
-                return MuxError.TrailerWriteFailed;
-            }
-        }
-        if (worker_failed) return MuxError.PacketWriteFailed;
     }
 
     /// Return true once the file writer thread hit a write error. RTMP sinks never report this.
     pub fn hasFailed(self: *const MuxSink) bool {
-        if (self.file_worker) |worker| return worker.hasFailed();
-        return false;
+        return switch (self.backend) {
+            .file => |*f| f.hasFailed(),
+            .rtmp => false,
+        };
     }
 
-    /// Block until every file packet queued so far was written or dropped, so the caller can read
-    /// the file or flush the muxer without racing the writer thread. RTMP sinks are unaffected.
+    /// Block until every file packet queued so far was written or dropped. RTMP sinks are unaffected.
     pub fn waitIdle(self: *const MuxSink) void {
-        if (self.file_worker) |worker| worker.waitIdle();
+        switch (self.backend) {
+            .file => |*f| f.waitIdle(),
+            .rtmp => {},
+        }
+    }
+
+    /// Wait until queued file packets are written, then flush the container IO buffer.
+    pub fn flushBuffer(self: *MuxSink) void {
+        switch (self.backend) {
+            .file => |*f| f.flushBuffer(),
+            .rtmp => {},
+        }
     }
 
     pub fn getStats(self: *const MuxSink) MuxStats {
-        if (self.rtmp_worker) |worker| {
-            return worker.getStats();
-        }
-        if (self.file_worker) |worker| {
-            return worker.getStats();
-        }
-        return .{};
+        return switch (self.backend) {
+            .file => |*f| f.getStats(),
+            .rtmp => |*r| r.getStats(),
+        };
     }
 
     pub fn deinit(self: *MuxSink) void {
-        if (!self.finished) {
-            self.finish() catch |err| {
-                std.log.warn("mux finish during deinit: {s}", .{@errorName(err)});
-            };
-        }
-        if (self.rtmp_worker) |worker| {
-            worker.deinit();
-            self.rtmp_worker = null;
-        }
-        if (self.file_worker) |worker| {
-            worker.deinit();
-            self.file_worker = null;
-        }
-        if (self.fmt_ctx) |ctx| {
-            c.avformat_free_context(ctx);
-            self.fmt_ctx = null;
+        switch (self.backend) {
+            .file => |*f| f.deinit(),
+            .rtmp => |*r| r.deinit(),
         }
         self.allocator.free(self.target_z);
     }
@@ -511,9 +460,8 @@ test "MuxSink supportsAudio rejects raw h264 with audio and muxes concurrent A/V
             ap.*.duration = 1024;
             try flv_sink.writeAudioPacket(ap);
         }
-        // Writes are asynchronous: let the worker finish before flushing from this thread.
-        flv_sink.waitIdle();
-        c.avio_flush(flv_sink.fmt_ctx.?.pb);
+        // Writes are asynchronous: let the worker finish before flushing the container buffer.
+        flv_sink.flushBuffer();
 
         const file = try std.Io.Dir.cwd().openFile(std.Io.Threaded.global_single_threaded.io(), pause_path, .{});
         defer file.close(std.Io.Threaded.global_single_threaded.io());
