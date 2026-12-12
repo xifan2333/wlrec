@@ -1,4 +1,5 @@
 const std = @import("std");
+const c = @import("c");
 const common = @import("../common/lib.zig");
 const pcm = @import("pcm.zig");
 const capture = @import("capture.zig");
@@ -6,7 +7,18 @@ const encoder = @import("encoder.zig");
 
 const max_prestart_frames: usize = 24_576;
 const dual_starvation_threshold: usize = pcm.frame_samples * 4;
-pub const packet_queue_capacity: usize = 256;
+
+pub const RawPacket = c.AVPacket;
+
+/// Non-blocking sink seam receiving encoded AAC packets directly from the audio pump thread.
+pub const AudioPacketSink = struct {
+    ctx: *anyopaque,
+    write_fn: *const fn (ctx: *anyopaque, raw_pkt: *const RawPacket) bool,
+
+    pub fn write(self: AudioPacketSink, raw_pkt: *const RawPacket) bool {
+        return self.write_fn(self.ctx, raw_pkt);
+    }
+};
 
 pub const AudioPipelineError = error{
     OutOfMemory,
@@ -163,19 +175,19 @@ pub const AudioSessionMixer = struct {
 };
 
 /// Real-time background audio pump bridging 1..2 AudioCapture streams into an AudioEncoder
-/// and an SPSC queue of owned EncodedAudioPacket handles.
+/// and pushing encoded AAC packets directly into a non-blocking AudioPacketSink.
 pub const AudioPipeline = struct {
     allocator: std.mem.Allocator,
     in_wake: capture.EventFd,
-    out_wake: capture.EventFd,
     sources: [2]?*capture.AudioCapture = .{ null, null },
     source_count: usize = 0,
     mixer: AudioSessionMixer,
     enc: encoder.AudioEncoder,
-    out_packets: common.SpscRingBuffer(encoder.EncodedAudioPacket, packet_queue_capacity) = .init(),
+    packet_sink: AudioPacketSink,
 
     session_start_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    write_failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     frames_encoded: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     packets_emitted: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     packets_dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -187,14 +199,12 @@ pub const AudioPipeline = struct {
         sources: []const []const u8,
         bitrate_bps: u32,
         global_header: bool,
+        packet_sink: AudioPacketSink,
     ) AudioPipelineError!*AudioPipeline {
         if (sources.len == 0 or sources.len > common.max_audio_sources) return AudioPipelineError.InvalidConfig;
 
         var in_wake = try capture.EventFd.init();
         errdefer in_wake.deinit();
-
-        var out_wake = try capture.EventFd.init();
-        errdefer out_wake.deinit();
 
         var enc = try encoder.AudioEncoder.init(bitrate_bps, global_header);
         errdefer enc.deinit();
@@ -219,31 +229,27 @@ pub const AudioPipeline = struct {
         self.* = .{
             .allocator = allocator,
             .in_wake = in_wake,
-            .out_wake = out_wake,
             .sources = created,
             .source_count = count,
             .mixer = AudioSessionMixer.init(track_ptrs[0..count]),
             .enc = enc,
+            .packet_sink = packet_sink,
         };
         return self;
+    }
+
+    pub fn codecContext(self: *const AudioPipeline) *const c.AVCodecContext {
+        return self.enc.codec_ctx;
+    }
+
+    pub fn hasWriteFailed(self: *const AudioPipeline) bool {
+        return self.write_failed.load(.acquire);
     }
 
     pub fn setSessionStartNs(self: *AudioPipeline, start_ns: u64) void {
         const safe_ns = @max(@as(u64, 1), start_ns);
         _ = self.session_start_ns.cmpxchgStrong(0, safe_ns, .release, .monotonic);
         self.in_wake.signaler().notify();
-    }
-
-    pub fn popPacket(self: *AudioPipeline) ?encoder.EncodedAudioPacket {
-        return self.out_packets.pop();
-    }
-
-    pub fn packetReadyFd(self: *const AudioPipeline) std.posix.fd_t {
-        return self.out_wake.fd;
-    }
-
-    pub fn ackPacketReady(self: *const AudioPipeline) void {
-        self.out_wake.clear();
     }
 
     pub fn start(self: *AudioPipeline) AudioPipelineError!void {
@@ -264,15 +270,10 @@ pub const AudioPipeline = struct {
 
     pub fn deinit(self: *AudioPipeline) void {
         self.stopAndFlush();
-        while (self.out_packets.pop()) |pkt_val| {
-            var pkt = pkt_val;
-            pkt.deinit();
-        }
         for (self.sources[0..self.source_count]) |maybe_cap| {
             if (maybe_cap) |cap| cap.deinit();
         }
         self.enc.deinit();
-        self.out_wake.deinit();
         self.in_wake.deinit();
         self.allocator.destroy(self);
     }
@@ -303,12 +304,15 @@ pub const AudioPipeline = struct {
                 _ = self.encode_errors.fetchAdd(1, .monotonic);
                 return;
             };
-            var pkt = maybe_pkt orelse return;
-            if (self.out_packets.push(pkt)) {
+            const pkt = maybe_pkt orelse return;
+            if (self.write_failed.load(.acquire)) {
+                _ = self.packets_dropped.fetchAdd(1, .monotonic);
+                continue;
+            }
+            if (self.packet_sink.write(pkt)) {
                 _ = self.packets_emitted.fetchAdd(1, .monotonic);
-                self.out_wake.signaler().notify();
             } else {
-                pkt.deinit();
+                self.write_failed.store(true, .release);
                 _ = self.packets_dropped.fetchAdd(1, .monotonic);
             }
         }
@@ -354,9 +358,21 @@ pub const AudioPipeline = struct {
 };
 
 test "AudioSessionMixer + AudioEncoder dual-source silent endpoint resilience and multi-block flush" {
+    const DummySink = struct {
+        count: usize = 0,
+        allow: bool = true,
+        fn write(ctx: *anyopaque, _: *const c.AVPacket) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.count += 1;
+            return self.allow;
+        }
+    };
+    var dummy = DummySink{};
+    const dummy_sink = AudioPacketSink{ .ctx = &dummy, .write_fn = DummySink.write };
+
     try std.testing.expectError(
         AudioPipelineError.InvalidConfig,
-        AudioPipeline.init(std.testing.allocator, &.{}, encoder.default_bitrate_bps, true),
+        AudioPipeline.init(std.testing.allocator, &.{}, encoder.default_bitrate_bps, true, dummy_sink),
     );
 
     var enc = try encoder.AudioEncoder.init(encoder.default_bitrate_bps, true);
@@ -379,27 +395,22 @@ test "AudioSessionMixer + AudioEncoder dual-source silent endpoint resilience an
     var block: [pcm.block_floats]f32 = undefined;
     var pts: i64 = 0;
     var encoded_blocks: usize = 0;
-    var packet_count: usize = 0;
 
     // Flush must align active desktop stream despite silent mic and encode all 3 blocks
     while (mixer.pullNextBlock(t0_ns, true, &block, &pts)) {
         try enc.submitStereoBlock(&block, pts);
         encoded_blocks += 1;
-        while (try enc.receivePacket()) |pkt_val| {
-            var pkt = pkt_val;
-            pkt.deinit();
-            packet_count += 1;
+        while (try enc.receivePacket()) |pkt| {
+            try std.testing.expect(dummy_sink.write(pkt));
         }
     }
     try enc.flush();
-    while (try enc.receivePacket()) |pkt_val| {
-        var pkt = pkt_val;
-        pkt.deinit();
-        packet_count += 1;
+    while (try enc.receivePacket()) |pkt| {
+        try std.testing.expect(dummy_sink.write(pkt));
     }
 
     try std.testing.expectEqual(@as(usize, 3), encoded_blocks);
-    try std.testing.expect(packet_count >= 3);
+    try std.testing.expect(dummy.count >= 3);
 }
 
 test "AudioSessionMixer preserves continuous stream PTS when sibling overflows" {
