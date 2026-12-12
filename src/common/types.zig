@@ -31,12 +31,6 @@ pub const DmabufPlane = struct {
     modifier: u64,
 };
 
-/// Capture source target type.
-pub const CaptureSourceType = enum {
-    output,
-    toplevel,
-};
-
 /// Multiplexer sink target type.
 pub const MuxSinkType = enum {
     file,
@@ -83,30 +77,6 @@ pub fn validateAudioSource(spec: []const u8) AudioSourceParseError![]const u8 {
         return AudioSourceParseError.InvalidAudioSource;
     }
     return spec;
-}
-
-/// Aggregate recording session metrics returned upon completion.
-pub const SessionStats = struct {
-    frames_captured: u64 = 0,
-    frames_encoded: u64 = 0,
-    frames_dropped: u64 = 0,
-    bytes_written: u64 = 0,
-    duration_ms: u64 = 0,
-
-    pub fn averageFps(self: SessionStats) f64 {
-        if (self.duration_ms == 0) return 0.0;
-        const dur_s = @as(f64, @floatFromInt(self.duration_ms)) / 1000.0;
-        return @as(f64, @floatFromInt(self.frames_encoded)) / dur_s;
-    }
-};
-
-test "SessionStats averageFps calculation" {
-    const stats = SessionStats{
-        .frames_captured = 300,
-        .frames_encoded = 300,
-        .duration_ms = 10_000,
-    };
-    try std.testing.expectEqual(@as(f64, 30.0), stats.averageFps());
 }
 
 test "validateAudioSource accepts explicit source names and rejects empty or NUL" {
