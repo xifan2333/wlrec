@@ -15,24 +15,7 @@ pub const AudioCaptureError = error{
 pub const default_monitor_source: [:0]const u8 = "@DEFAULT_MONITOR@";
 pub const default_mic_source: [:0]const u8 = "@DEFAULT_SOURCE@";
 
-pub const BoundedEndpointName = struct {
-    buf: [128]u8 = @splat(0),
-    len: usize = 0,
-
-    pub fn setFromCStr(self: *BoundedEndpointName, raw: [*c]const u8) void {
-        if (raw == null) {
-            self.len = 0;
-            return;
-        }
-        const span = std.mem.span(raw);
-        self.len = @min(self.buf.len, span.len);
-        @memcpy(self.buf[0..self.len], span[0..self.len]);
-    }
-
-    pub fn slice(self: *const BoundedEndpointName) []const u8 {
-        return self.buf[0..self.len];
-    }
-};
+pub const BoundedEndpointName = common.BoundedString(128);
 
 const ResolvedTarget = struct {
     ptr: [*:0]const u8,

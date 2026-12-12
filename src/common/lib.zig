@@ -22,6 +22,7 @@ pub const drm_mod_invalid = types.drm_mod_invalid;
 pub const SessionStats = types.SessionStats;
 pub const CaptureSourceType = types.CaptureSourceType;
 pub const MuxSinkType = types.MuxSinkType;
+pub const BoundedString = types.BoundedString;
 pub const max_audio_sources = types.max_audio_sources;
 pub const validateAudioSource = types.validateAudioSource;
 pub const AudioSourceParseError = types.AudioSourceParseError;
