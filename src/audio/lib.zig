@@ -20,6 +20,7 @@ pub const AudioEncoderError = encoder.AudioEncoderError;
 pub const default_bitrate_bps = encoder.default_bitrate_bps;
 
 pub const AudioSessionMixer = pipeline.AudioSessionMixer;
+pub const AudioMode = pipeline.AudioMode;
 pub const RawPacket = pipeline.RawPacket;
 pub const AudioPacketSink = pipeline.AudioPacketSink;
 pub const AudioPipeline = pipeline.AudioPipeline;
