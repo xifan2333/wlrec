@@ -133,18 +133,18 @@ const SwToVaapiFilter = struct {
 
     fn createSrcFilter(
         graph: *c.AVFilterGraph,
-        in_format: c_int,
-        width: c_int,
-        height: c_int,
+        sample_frame: *const c.AVFrame,
     ) CameraPipelineError!*c.AVFilterContext {
         const flt = c.avfilter_get_by_name("buffer") orelse return CameraPipelineError.FilterInitFailed;
         const ctx = c.avfilter_graph_alloc_filter(graph, flt, "cam_in") orelse return CameraPipelineError.FilterInitFailed;
         const par = c.av_buffersrc_parameters_alloc() orelse return CameraPipelineError.FilterInitFailed;
         defer c.av_free(par);
 
-        par.*.format = in_format;
-        par.*.width = width;
-        par.*.height = height;
+        par.*.format = sample_frame.*.format;
+        par.*.width = sample_frame.*.width;
+        par.*.height = sample_frame.*.height;
+        par.*.color_space = sample_frame.*.colorspace;
+        par.*.color_range = sample_frame.*.color_range;
         par.*.time_base = c.AVRational{ .num = 1, .den = 1000 };
         par.*.sample_aspect_ratio = c.AVRational{ .num = 1, .den = 1 };
         if (c.av_buffersrc_parameters_set(ctx, par) < 0) return CameraPipelineError.FilterInitFailed;
@@ -154,14 +154,12 @@ const SwToVaapiFilter = struct {
 
     fn init(
         hw_device_ctx: *c.AVBufferRef,
-        in_format: c_int,
-        width: c_int,
-        height: c_int,
+        sample_frame: *const c.AVFrame,
     ) CameraPipelineError!SwToVaapiFilter {
         var graph: ?*c.AVFilterGraph = c.avfilter_graph_alloc() orelse return CameraPipelineError.FilterInitFailed;
         errdefer c.avfilter_graph_free(&graph);
 
-        const in_ctx = try createSrcFilter(graph.?, in_format, width, height);
+        const in_ctx = try createSrcFilter(graph.?, sample_frame);
         const scale_ctx = try createFilter(
             graph.?,
             "scale",
@@ -183,9 +181,9 @@ const SwToVaapiFilter = struct {
             .graph = graph.?,
             .in_ctx = in_ctx,
             .out_ctx = out_ctx,
-            .in_format = in_format,
-            .in_width = width,
-            .in_height = height,
+            .in_format = sample_frame.*.format,
+            .in_width = sample_frame.*.width,
+            .in_height = sample_frame.*.height,
         };
     }
 
@@ -370,12 +368,7 @@ pub const CameraPipeline = struct {
         sw_frame: *c.AVFrame,
         pts_ms: i64,
     ) ?EncodeStage {
-        var filter = SwToVaapiFilter.init(
-            self.hw_device_ctx,
-            sw_frame.*.format,
-            sw_frame.*.width,
-            sw_frame.*.height,
-        ) catch |err| {
+        var filter = SwToVaapiFilter.init(self.hw_device_ctx, sw_frame) catch |err| {
             std.log.warn("camera: filter init failed: {s}", .{@errorName(err)});
             return null;
         };

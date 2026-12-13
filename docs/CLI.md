@@ -28,6 +28,7 @@ wlrec <command> [subcommand] [flags]
 ### Resource Groups (`<resource> <action>`)
 - `wlrec source list [flags]` — List available capture sources (Wayland outputs, toplevels when supported).
 - `wlrec audio list [flags]` — List available PulseAudio/PipeWire audio sources (marking default monitor and default input).
+- `wlrec camera list [flags]` — List available V4L2 video-capture cameras (filtering metadata nodes, reporting preferred MJPG/YUYV mode).
 
 Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the same `<resource> <action>` pattern.
 
@@ -69,6 +70,13 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Use short, backend-agnostic names: `h264` (default), `hevc`, `av1`.
 - Do not expose FFmpeg-internal encoder names such as `h264_vaapi` as primary CLI values.
 - Advanced FFmpeg parameters use dedicated passthrough flags (e.g., `--video-opt key=value`, `--audio-opt key=value`, `--mux-opt key=value`).
+
+### Camera Track (`--camera`, `--camera-output`)
+- `--camera <device>` and `--camera-output <path>` must be passed together (passing only one is a usage error, exit code `2`).
+- Captures a V4L2 webcam (`MJPG` preferred, `YUYV` fallback, up to `1280x720@30fps`) into an **independent local video file** (`.mp4`/`.mkv`/`.flv`/`.h264`) encoded with VA-API H.264 (`nv12`, BT.709).
+- Timestamps are anchored to the same `CLOCK_MONOTONIC` session origin (`VfrClock` `t0 = 0`) as the screen recording, audio tracks, and `--track` cursor sidecar for frame-accurate post-composition.
+- Runtime camera faults (e.g., USB unplug) are isolated: the webcam track flushes and stops cleanly without aborting the main screen recording.
+- Discovery is provided by `wlrec camera list [--json]`.
 
 ### Cursor & Track Sidecar (`--no-cursor`, `--track`)
 - By default, `wlrec record` paints the compositor cursor into captured video frames (`EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS`). Pass `--no-cursor` to omit the cursor for clean post-production footage.

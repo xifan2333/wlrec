@@ -17,6 +17,21 @@ fn printStringList(items: []const []const u8, stdout: anytype) !void {
     }
 }
 
+fn printRecordOptionalBanner(rec_opts: cli.args.RecordOptions, stdout: anytype) !void {
+    const audio_srcs = rec_opts.audioSources();
+    if (audio_srcs.len > 0) {
+        try stdout.writeAll(", audio: ");
+        try printStringList(audio_srcs, stdout);
+        try stdout.print(" @ {} bps", .{rec_opts.audio_bitrate});
+    }
+    if (rec_opts.camera_device) |cdev| {
+        try stdout.print(", camera: {s} -> {s}", .{ cdev, rec_opts.camera_output orelse "" });
+    }
+    if (rec_opts.track_path) |tpath| {
+        try stdout.print(", track: {s}", .{tpath});
+    }
+}
+
 fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, device_path: []const u8, stdout: anytype) !void {
     try stdout.writeAll("Recording screen to ");
     try printStringList(rec_opts.outputs(), stdout);
@@ -33,17 +48,38 @@ fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, device_path: []const
             rec_opts.qp,
         });
     }
-    const audio_srcs = rec_opts.audioSources();
-    if (audio_srcs.len > 0) {
-        try stdout.writeAll(", audio: ");
-        try printStringList(audio_srcs, stdout);
-        try stdout.print(" @ {} bps", .{rec_opts.audio_bitrate});
-    }
-    if (rec_opts.track_path) |tpath| {
-        try stdout.print(", track: {s}", .{tpath});
-    }
+    try printRecordOptionalBanner(rec_opts, stdout);
     try stdout.writeAll(")...\n");
     try stdout.flush();
+}
+
+fn printCameraSummary(rec_opts: cli.args.RecordOptions, stats: record.engine.RecordStats, stdout: anytype) !void {
+    if (rec_opts.camera_device == null) return;
+    try stdout.print(", camera: {} frames captured, {} encoded", .{
+        stats.camera_frames_captured,
+        stats.camera_frames_encoded,
+    });
+    if (stats.camera_frames_dropped > 0) {
+        try stdout.print(" ({} dropped)", .{stats.camera_frames_dropped});
+    }
+    if (stats.camera_failed) {
+        try stdout.writeAll(" [isolated fault]");
+    }
+}
+
+fn printDropSummary(stats: record.engine.RecordStats, stdout: anytype) !void {
+    if (stats.packets_dropped == 0 and stats.reconnects == 0 and stats.outputs_failed == 0 and
+        stats.audio_packets_dropped == 0 and stats.audio_frames_dropped == 0)
+    {
+        return;
+    }
+    try stdout.print(" ({} video/mux dropped, {} audio pkts dropped, {} pcm frames dropped, {} reconnects, {} outputs failed)", .{
+        stats.packets_dropped,
+        stats.audio_packets_dropped,
+        stats.audio_frames_dropped,
+        stats.reconnects,
+        stats.outputs_failed,
+    });
 }
 
 fn printRecordSummary(
@@ -65,20 +101,11 @@ fn printRecordSummary(
             stats.audio_frames_encoded,
         });
     }
+    try printCameraSummary(rec_opts, stats, stdout);
     if (rec_opts.track_path != null) {
         try stdout.print(", track: {} events", .{stats.telemetry_events});
     }
-    if (stats.packets_dropped > 0 or stats.reconnects > 0 or stats.outputs_failed > 0 or
-        stats.audio_packets_dropped > 0 or stats.audio_frames_dropped > 0)
-    {
-        try stdout.print(" ({} video/mux dropped, {} audio pkts dropped, {} pcm frames dropped, {} reconnects, {} outputs failed)", .{
-            stats.packets_dropped,
-            stats.audio_packets_dropped,
-            stats.audio_frames_dropped,
-            stats.reconnects,
-            stats.outputs_failed,
-        });
-    }
+    try printDropSummary(stats, stdout);
     try stdout.writeAll("\n");
 }
 
@@ -104,6 +131,8 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
         .audio_bitrate = rec_opts.audio_bitrate,
         .paint_cursors = rec_opts.paint_cursors,
         .track_path = rec_opts.track_path,
+        .camera_device = rec_opts.camera_device,
+        .camera_output = rec_opts.camera_output,
         .duration_secs = rec_opts.duration_secs,
         .stop_fd = sig_guard.fd,
     };
