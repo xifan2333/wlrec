@@ -306,8 +306,7 @@ fn negotiatePreferredMode(fd: std.posix.fd_t) ?CameraMode {
     return null;
 }
 
-fn cArraySlice(raw: anytype) []const u8 {
-    const bytes: []const u8 = @ptrCast(&raw);
+fn cArraySlice(bytes: []const u8) []const u8 {
     const end = std.mem.indexOfScalar(u8, bytes, 0) orelse bytes.len;
     return bytes[0..end];
 }
@@ -335,8 +334,8 @@ fn probeCameraPath(path_z: [:0]const u8) ?CameraInfo {
         .fps = mode.fps,
     };
     info.device.set(path_z);
-    info.name.set(cArraySlice(cap.card));
-    info.driver.set(cArraySlice(cap.driver));
+    info.name.set(cArraySlice(&cap.card));
+    info.driver.set(cArraySlice(&cap.driver));
     return info;
 }
 
@@ -644,4 +643,9 @@ test "fourccToPixelFormat and V4l2Capture invalid path validation" {
 
     try std.testing.expectError(V4l2Error.InvalidDevicePath, V4l2Capture.init(""));
     try std.testing.expectError(V4l2Error.OpenFailed, V4l2Capture.init("/dev/video_wlrec_nonexistent"));
+
+    const padded = [_]u8{ 'U', 'V', 'C', 0, 'X', 'Y' };
+    try std.testing.expectEqualStrings("UVC", cArraySlice(&padded));
+    const full = [_]u8{ 'A', 'B', 'C' };
+    try std.testing.expectEqualStrings("ABC", cArraySlice(&full));
 }

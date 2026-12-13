@@ -112,19 +112,39 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
     try printRecordSummary(rec_opts, stats, stdout);
 }
 
+fn handleDoctorSubcommand(allocator: std.mem.Allocator, json: bool, stdout: anytype) !u8 {
+    const res = try cli.doctor.runDoctor(allocator, json, stdout);
+    return if (res.isReady()) 0 else 1;
+}
+
 fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, stdout: anytype) !u8 {
-    switch (opts.subcommand) {
-        .help => try cli.args.printUsage(stdout),
-        .version => try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n"),
-        .doctor => {
-            const res = try cli.doctor.runDoctor(allocator, opts.list.json, stdout);
-            if (!res.isReady()) return 1;
+    return switch (opts.subcommand) {
+        .help => {
+            try cli.args.printUsage(stdout);
+            return 0;
         },
-        .audio_list => try cli.audio_list.runAudioList(allocator, opts.list.json, stdout),
-        .source_list => try cli.source_list.runSourceList(allocator, opts.list.json, stdout),
-        .record => try handleRecordSubcommand(allocator, opts.record, stdout),
-    }
-    return 0;
+        .version => {
+            try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n");
+            return 0;
+        },
+        .doctor => try handleDoctorSubcommand(allocator, opts.list.json, stdout),
+        .audio_list => {
+            try cli.audio_list.runAudioList(allocator, opts.list.json, stdout);
+            return 0;
+        },
+        .camera_list => {
+            try cli.camera_list.runCameraList(allocator, opts.list.json, stdout);
+            return 0;
+        },
+        .source_list => {
+            try cli.source_list.runSourceList(allocator, opts.list.json, stdout);
+            return 0;
+        },
+        .record => {
+            try handleRecordSubcommand(allocator, opts.record, stdout);
+            return 0;
+        },
+    };
 }
 
 pub fn main(init: std.process.Init) !void {
