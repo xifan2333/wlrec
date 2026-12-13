@@ -4,6 +4,7 @@ const project = @import("project.zig");
 const eval = @import("eval.zig");
 
 pub const default_drm_device: [:0]const u8 = "/dev/dri/renderD128";
+const drm_mod_invalid: u64 = 0x00ffffffffffffff;
 
 pub fn resolveDrmDevice() []const u8 {
     if (c.getenv("WLREC_DRM_DEVICE")) |raw| {
@@ -434,7 +435,7 @@ pub const GlCompositor = struct {
         ia[n] = c.EGL_DMA_BUF_PLANE0_PITCH_EXT;
         ia[n + 1] = @intCast(desc.layers[0].pitch[0]);
         n += 2;
-        if (mod != c.DRM_FORMAT_MOD_INVALID) {
+        if (mod != drm_mod_invalid) {
             ia[n] = c.EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT;
             ia[n + 1] = @bitCast(@as(u32, @truncate(mod)));
             n += 2;
