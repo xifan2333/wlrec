@@ -187,7 +187,7 @@ pub const AudioCopier = struct {
         if (c.avformat_open_input(&in_fmt, path_z.ptr, null, null) < 0 or in_fmt == null) {
             return AudioExportError.OpenFailed;
         }
-        errdefer c.avformat_close_input(&in_fmt);
+        errdefer if (in_fmt != null) c.avformat_close_input(&in_fmt);
 
         if (c.avformat_find_stream_info(in_fmt.?, null) < 0) return AudioExportError.OpenFailed;
 
@@ -198,12 +198,14 @@ pub const AudioCopier = struct {
             .in_fmt = in_fmt.?,
             .stream_copy = stream_copy,
         };
+        // Ownership transferred to `self`; disarm raw pointer cleanup to prevent double-close.
+        in_fmt = null;
         errdefer self.deinit();
 
-        const n_streams: usize = @intCast(in_fmt.?.nb_streams);
+        const n_streams: usize = @intCast(self.in_fmt.*.nb_streams);
         for (0..n_streams) |i| {
             if (self.track_count >= max_audio_tracks) break;
-            const in_st = in_fmt.?.streams[i];
+            const in_st = self.in_fmt.*.streams[i];
             if (in_st.*.codecpar.*.codec_type != c.AVMEDIA_TYPE_AUDIO) continue;
             self.tracks[self.track_count] = try registerOneTrack(out_fmt, in_st, @intCast(i), stream_copy, global_hdr);
             self.track_count += 1;
@@ -240,7 +242,8 @@ pub const AudioCopier = struct {
         }
     }
 
-    fn decodePacketForClip(
+    const ClipPump = struct {
+        copier: *AudioCopier,
         tr: AudioTrackPlan,
         in_st: *const c.AVStream,
         dec_ctx: *c.AVCodecContext,
@@ -248,55 +251,56 @@ pub const AudioCopier = struct {
         filt_out: *c.AVFilterContext,
         enc: *c.AVCodecContext,
         out_fmt: *c.AVFormatContext,
-        cl: project.Clip,
+        pkt: *c.AVPacket,
+        out_pkt: *c.AVPacket,
         dec_frame: *c.AVFrame,
         filt_frame: *c.AVFrame,
-        out_pkt: *c.AVPacket,
-        sample_cursor: *i64,
-    ) AudioExportError!void {
-        while (c.avcodec_receive_frame(dec_ctx, dec_frame) == 0) {
-            defer c.av_frame_unref(dec_frame);
-            const f_ms = ptsMs(dec_frame.*.pts, in_st.*.time_base);
-            if (f_ms + 25.0 < cl.start_ms or f_ms >= cl.end_ms) continue;
-            if (c.av_buffersrc_add_frame_flags(filt_in, dec_frame, c.AV_BUFFERSRC_FLAG_KEEP_REF) < 0) {
-                return AudioExportError.WriteFailed;
+        sample_cursor: i64 = 0,
+
+        fn receiveForClip(self: *ClipPump, cl: project.Clip, clip_end_sample: i64) AudioExportError!void {
+            while (c.avcodec_receive_frame(self.dec_ctx, self.dec_frame) == 0) {
+                defer c.av_frame_unref(self.dec_frame);
+                const f_ms = ptsMs(self.dec_frame.*.pts, self.in_st.*.time_base);
+                const sr: f64 = if (self.dec_frame.*.sample_rate > 0) @floatFromInt(self.dec_frame.*.sample_rate) else 48_000.0;
+                const dur_ms = @as(f64, @floatFromInt(self.dec_frame.*.nb_samples)) * 1000.0 / sr;
+                if (f_ms + dur_ms <= cl.start_ms or f_ms >= cl.end_ms) continue;
+                if (self.sample_cursor >= clip_end_sample) continue;
+                if (c.av_buffersrc_add_frame_flags(self.filt_in, self.dec_frame, c.AV_BUFFERSRC_FLAG_KEEP_REF) < 0) {
+                    return AudioExportError.WriteFailed;
+                }
+                try drainFilteredToEncoder(
+                    self.filt_out,
+                    self.enc,
+                    self.out_fmt,
+                    self.tr.out_stream,
+                    self.filt_frame,
+                    self.out_pkt,
+                    &self.sample_cursor,
+                );
             }
-            try drainFilteredToEncoder(filt_out, enc, out_fmt, tr.out_stream, filt_frame, out_pkt, sample_cursor);
         }
-    }
 
-    fn pumpClipAudio(
-        self: *AudioCopier,
-        tr: AudioTrackPlan,
-        in_st: *const c.AVStream,
-        dec_ctx: *c.AVCodecContext,
-        filt_in: *c.AVFilterContext,
-        filt_out: *c.AVFilterContext,
-        enc: *c.AVCodecContext,
-        out_fmt: *c.AVFormatContext,
-        cl: project.Clip,
-        sample_cursor: *i64,
-    ) AudioExportError!void {
-        var pkt: ?*c.AVPacket = c.av_packet_alloc() orelse return AudioExportError.OutOfMemory;
-        defer c.av_packet_free(&pkt);
-        var out_pkt: ?*c.AVPacket = c.av_packet_alloc() orelse return AudioExportError.OutOfMemory;
-        defer c.av_packet_free(&out_pkt);
-        var dec_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return AudioExportError.OutOfMemory;
-        defer c.av_frame_free(&dec_frame);
-        var filt_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return AudioExportError.OutOfMemory;
-        defer c.av_frame_free(&filt_frame);
+        fn pumpClip(self: *ClipPump, cl: project.Clip, acc_out_ms: f64) AudioExportError!void {
+            // Re-anchor sample cursor to exact cumulative output clip offset to prevent multi-cut A/V drift.
+            const clip_start_sample: i64 = @intFromFloat(@round(acc_out_ms * 48.0));
+            const clip_end_sample: i64 = @intFromFloat(@round((acc_out_ms + (cl.end_ms - cl.start_ms)) * 48.0));
+            if (self.sample_cursor < clip_start_sample) self.sample_cursor = clip_start_sample;
 
-        seekInputMs(self.in_fmt, tr.in_stream_idx, in_st.*.time_base, cl.start_ms);
-        c.avcodec_flush_buffers(dec_ctx);
+            seekInputMs(self.copier.in_fmt, self.tr.in_stream_idx, self.in_st.*.time_base, cl.start_ms);
+            c.avcodec_flush_buffers(self.dec_ctx);
 
-        while (c.av_read_frame(self.in_fmt, pkt.?) >= 0) {
-            defer c.av_packet_unref(pkt.?);
-            if (pkt.?.stream_index != tr.in_stream_idx) continue;
-            if (ptsMs(pkt.?.pts, in_st.*.time_base) > cl.end_ms + 50.0) break;
-            if (c.avcodec_send_packet(dec_ctx, pkt.?) < 0) continue;
-            try decodePacketForClip(tr, in_st, dec_ctx, filt_in, filt_out, enc, out_fmt, cl, dec_frame.?, filt_frame.?, out_pkt.?, sample_cursor);
+            while (c.av_read_frame(self.copier.in_fmt, self.pkt) >= 0) {
+                defer c.av_packet_unref(self.pkt);
+                if (self.pkt.*.stream_index != self.tr.in_stream_idx) continue;
+                if (ptsMs(self.pkt.*.pts, self.in_st.*.time_base) > cl.end_ms + 50.0) break;
+                if (c.avcodec_send_packet(self.dec_ctx, self.pkt) < 0) continue;
+                try self.receiveForClip(cl, clip_end_sample);
+            }
+            // Flush decoder at EOF so trailing samples inside the final clip are not lost.
+            _ = c.avcodec_send_packet(self.dec_ctx, null);
+            try self.receiveForClip(cl, clip_end_sample);
         }
-    }
+    };
 
     fn exportClippedTrack(
         self: *AudioCopier,
@@ -316,22 +320,40 @@ pub const AudioCopier = struct {
         var fgraph: ?*c.AVFilterGraph = filt.graph;
         defer c.avfilter_graph_free(&fgraph);
 
-        const enc = tr.enc_ctx orelse return AudioExportError.CodecInitFailed;
-        var sample_cursor: i64 = 0;
-
-        for (clips) |cl| {
-            try self.pumpClipAudio(tr, in_st, dec_ctx.?, filt.in_ctx, filt.out_ctx, enc, out_fmt, cl, &sample_cursor);
-        }
-
+        var pkt: ?*c.AVPacket = c.av_packet_alloc() orelse return AudioExportError.OutOfMemory;
+        defer c.av_packet_free(&pkt);
         var out_pkt: ?*c.AVPacket = c.av_packet_alloc() orelse return AudioExportError.OutOfMemory;
         defer c.av_packet_free(&out_pkt);
+        var dec_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return AudioExportError.OutOfMemory;
+        defer c.av_frame_free(&dec_frame);
         var filt_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return AudioExportError.OutOfMemory;
         defer c.av_frame_free(&filt_frame);
 
+        var pump = ClipPump{
+            .copier = self,
+            .tr = tr,
+            .in_st = in_st,
+            .dec_ctx = dec_ctx.?,
+            .filt_in = filt.in_ctx,
+            .filt_out = filt.out_ctx,
+            .enc = tr.enc_ctx orelse return AudioExportError.CodecInitFailed,
+            .out_fmt = out_fmt,
+            .pkt = pkt.?,
+            .out_pkt = out_pkt.?,
+            .dec_frame = dec_frame.?,
+            .filt_frame = filt_frame.?,
+        };
+
+        var acc_out_ms: f64 = 0.0;
+        for (clips) |cl| {
+            try pump.pumpClip(cl, acc_out_ms);
+            acc_out_ms += cl.end_ms - cl.start_ms;
+        }
+
         _ = c.av_buffersrc_add_frame_flags(filt.in_ctx, null, 0);
-        try drainFilteredToEncoder(filt.out_ctx, enc, out_fmt, tr.out_stream, filt_frame.?, out_pkt.?, &sample_cursor);
-        _ = c.avcodec_send_frame(enc, null);
-        try drainEncodedAudio(enc, out_fmt, tr.out_stream, out_pkt.?);
+        try drainFilteredToEncoder(filt.out_ctx, pump.enc, out_fmt, tr.out_stream, filt_frame.?, out_pkt.?, &pump.sample_cursor);
+        _ = c.avcodec_send_frame(pump.enc, null);
+        try drainEncodedAudio(pump.enc, out_fmt, tr.out_stream, out_pkt.?);
     }
 
     pub fn exportAll(self: *AudioCopier, out_fmt: *c.AVFormatContext, clips: []const project.Clip) AudioExportError!void {

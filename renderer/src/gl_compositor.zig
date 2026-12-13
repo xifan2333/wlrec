@@ -380,7 +380,7 @@ pub const GlCompositor = struct {
         create_img_fn: *const fn (c.EGLDisplay, c.EGLContext, c.EGLenum, c.EGLClientBuffer, [*c]const c.EGLint) callconv(.c) c.EGLImageKHR,
         destroy_img_fn: c.PFNEGLDESTROYIMAGEKHRPROC,
         tex_img_fn: *const fn (c.GLenum, c.GLeglImageOES) callconv(.c) void,
-    ) ?VaapiRenderTarget {
+    ) GlError!VaapiRenderTarget {
         var attribs: [2]c.VASurfaceAttrib = std.mem.zeroes([2]c.VASurfaceAttrib);
         attribs[0].type = c.VASurfaceAttribPixelFormat;
         attribs[0].flags = c.VA_SURFACE_ATTRIB_SETTABLE;
@@ -393,8 +393,10 @@ pub const GlCompositor = struct {
 
         var surf: c.VASurfaceID = c.VA_INVALID_ID;
         if (c.vaCreateSurfaces(va_dpy, c.VA_RT_FORMAT_RGB32, width, height, &surf, 1, &attribs[0], 2) != c.VA_STATUS_SUCCESS) {
-            return null;
+            return GlError.ZeroCopyUnavailable;
         }
+        errdefer _ = c.vaDestroySurfaces(va_dpy, &surf, 1);
+
         var desc: c.VADRMPRIMESurfaceDescriptor = std.mem.zeroes(c.VADRMPRIMESurfaceDescriptor);
         if (c.vaExportSurfaceHandle(
             va_dpy,
@@ -403,18 +405,16 @@ pub const GlCompositor = struct {
             c.VA_EXPORT_SURFACE_READ_WRITE | c.VA_EXPORT_SURFACE_COMPOSED_LAYERS,
             &desc,
         ) != c.VA_STATUS_SUCCESS) {
-            _ = c.vaDestroySurfaces(va_dpy, &surf, 1);
-            return null;
+            return GlError.ZeroCopyUnavailable;
         }
+        errdefer closeDescFds(&desc);
+
         if (desc.num_layers == 0 or desc.num_objects == 0 or desc.num_objects > 4) {
-            closeDescFds(&desc);
-            _ = c.vaDestroySurfaces(va_dpy, &surf, 1);
-            return null;
+            return GlError.ZeroCopyUnavailable;
         }
 
         const obj_idx = desc.layers[0].object_index[0];
         const mod = desc.objects[obj_idx].drm_format_modifier;
-        const fd = desc.objects[obj_idx].fd;
         var ia: [20]c.EGLint = undefined;
         var n: usize = 0;
         ia[n] = c.EGL_WIDTH;
@@ -427,7 +427,7 @@ pub const GlCompositor = struct {
         ia[n + 1] = @bitCast(desc.layers[0].drm_format);
         n += 2;
         ia[n] = c.EGL_DMA_BUF_PLANE0_FD_EXT;
-        ia[n + 1] = fd;
+        ia[n + 1] = desc.objects[obj_idx].fd;
         n += 2;
         ia[n] = c.EGL_DMA_BUF_PLANE0_OFFSET_EXT;
         ia[n + 1] = @intCast(desc.layers[0].offset[0]);
@@ -446,27 +446,24 @@ pub const GlCompositor = struct {
         ia[n] = c.EGL_NONE;
 
         const img = create_img_fn(self.egl_display, null, c.EGL_LINUX_DMA_BUF_EXT, null, &ia[0]);
-        if (img == null) {
-            closeDescFds(&desc);
-            _ = c.vaDestroySurfaces(va_dpy, &surf, 1);
-            return null;
-        }
+        if (img == null) return GlError.ZeroCopyUnavailable;
+        errdefer if (destroy_img_fn) |dfn| {
+            _ = dfn(self.egl_display, img);
+        };
 
         var fbo: c.GLuint = 0;
         var tex: c.GLuint = 0;
         c.glGenFramebuffers(1, &fbo);
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
+        errdefer c.glDeleteFramebuffers(1, &fbo);
         c.glGenTextures(1, &tex);
+        errdefer c.glDeleteTextures(1, &tex);
+
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         c.glBindTexture(c.GL_TEXTURE_2D, tex);
         tex_img_fn(c.GL_TEXTURE_2D, img);
         c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, tex, 0);
         if (c.glCheckFramebufferStatus(c.GL_FRAMEBUFFER) != c.GL_FRAMEBUFFER_COMPLETE) {
-            c.glDeleteTextures(1, &tex);
-            c.glDeleteFramebuffers(1, &fbo);
-            if (destroy_img_fn) |dfn| _ = dfn(self.egl_display, img);
-            closeDescFds(&desc);
-            _ = c.vaDestroySurfaces(va_dpy, &surf, 1);
-            return null;
+            return GlError.FramebufferFailed;
         }
 
         var target = VaapiRenderTarget{
@@ -501,6 +498,8 @@ pub const GlCompositor = struct {
         for (zero_copy_candidates) |cand| {
             if (self.tryBuildVaapiTarget(va_dpy, width, height, cand, create_fn, destroy_fn, tex_fn)) |target| {
                 return target;
+            } else |err| {
+                std.log.debug("wlrec-render: zero-copy candidate skipped: {s}", .{@errorName(err)});
             }
         }
         return GlError.ZeroCopyUnavailable;

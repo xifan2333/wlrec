@@ -217,7 +217,7 @@ fn parseClips(allocator: std.mem.Allocator, raw: RawProject) ProjectError![]Clip
 
 fn resolveOptionalPath(allocator: std.mem.Allocator, base_dir: ?[]const u8, maybe_rel: ?[]const u8) ProjectError!?[]const u8 {
     const rel = maybe_rel orelse return null;
-    if (rel.len == 0) return null;
+    if (rel.len == 0) return ProjectError.InvalidRange;
     return try resolveSourcePath(allocator, base_dir, rel);
 }
 
@@ -328,6 +328,12 @@ const RawTrackLine = struct {
     y: ?f32 = null,
 };
 
+const track_kind_map = std.StaticStringMap(TrackEventKind).initComptime(.{
+    .{ "enter", .enter },
+    .{ "leave", .leave },
+    .{ "move", .move },
+});
+
 fn parseTrackLine(allocator: std.mem.Allocator, line: []const u8) ?TrackEvent {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -338,12 +344,12 @@ fn parseTrackLine(allocator: std.mem.Allocator, line: []const u8) ?TrackEvent {
 
     const v = parsed.value;
     const t_ms = v.t_ms orelse return null;
-    if (std.mem.eql(u8, v.kind, "enter")) return .{ .kind = .enter, .t_ms = t_ms };
-    if (std.mem.eql(u8, v.kind, "leave")) return .{ .kind = .leave, .t_ms = t_ms };
-    if (std.mem.eql(u8, v.kind, "move")) {
-        return .{ .kind = .move, .t_ms = t_ms, .x = v.x orelse return null, .y = v.y orelse return null };
-    }
-    return null;
+    const kind = track_kind_map.get(v.kind) orelse return null;
+    return switch (kind) {
+        .enter => .{ .kind = .enter, .t_ms = t_ms },
+        .leave => .{ .kind = .leave, .t_ms = t_ms },
+        .move => .{ .kind = .move, .t_ms = t_ms, .x = v.x orelse return null, .y = v.y orelse return null },
+    };
 }
 
 /// Parse a `wlrec --track` JSONL sidecar buffer into ordered cursor visibility and move events.

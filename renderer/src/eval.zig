@@ -25,7 +25,7 @@ pub fn totalOutputDurationMs(clips: []const project.Clip, source_duration_ms: f6
 pub fn mapOutputToSourceMs(clips: []const project.Clip, source_duration_ms: f64, t_out_ms: f64) ?f64 {
     if (t_out_ms < 0.0) return null;
     if (clips.len == 0) {
-        if (source_duration_ms <= 0.0) return null;
+        if (source_duration_ms <= 0.0 or t_out_ms > source_duration_ms + 0.001) return null;
         return @min(t_out_ms, source_duration_ms);
     }
     var acc: f64 = 0.0;
