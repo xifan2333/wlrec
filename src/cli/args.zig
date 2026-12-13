@@ -2,11 +2,13 @@ const std = @import("std");
 const common = @import("../common/lib.zig");
 const capture = @import("../capture/lib.zig");
 const audio = @import("../audio/lib.zig");
+const camera = @import("../camera/lib.zig");
 
 pub const Subcommand = enum {
     doctor,
     record,
     audio_list,
+    camera_list,
     source_list,
     help,
     version,
@@ -30,6 +32,8 @@ pub const RecordOptions = struct {
     duration_secs: u64 = 0,
     paint_cursors: bool = true,
     track_path: ?[]const u8 = null,
+    camera_device: ?[]const u8 = null,
+    camera_output: ?[]const u8 = null,
 
     pub fn outputs(self: *const RecordOptions) []const []const u8 {
         if (self.output_count == 0) return &default_outputs;
@@ -38,6 +42,12 @@ pub const RecordOptions = struct {
 
     pub fn audioSources(self: *const RecordOptions) []const []const u8 {
         return self.audio_sources[0..self.audio_source_count];
+    }
+
+    pub fn cameraTrack(self: *const RecordOptions) ?camera.CameraTrackSpec {
+        const dev = self.camera_device orelse return null;
+        const out = self.camera_output orelse return null;
+        return .{ .device = dev, .output = out };
     }
 };
 
@@ -58,6 +68,7 @@ pub const CliError = error{
     InvalidNumber,
     InvalidAudioSource,
     InvalidCaptureSource,
+    IncompleteCameraOptions,
     TooManyAudioSources,
     TooManyOutputs,
 };
@@ -111,6 +122,16 @@ fn setTrack(opts: *RecordOptions, val: []const u8) CliError!void {
     opts.track_path = val;
 }
 
+fn setCamera(opts: *RecordOptions, val: []const u8) CliError!void {
+    if (val.len == 0) return error.MissingOptionValue;
+    opts.camera_device = val;
+}
+
+fn setCameraOutput(opts: *RecordOptions, val: []const u8) CliError!void {
+    if (val.len == 0) return error.MissingOptionValue;
+    opts.camera_output = val;
+}
+
 fn setAudio(opts: *RecordOptions, val: []const u8) CliError!void {
     const valid = common.validateAudioSource(val) catch return error.InvalidAudioSource;
     if (opts.audio_source_count >= common.max_audio_sources) return error.TooManyAudioSources;
@@ -138,6 +159,8 @@ const flag_map = std.StaticStringMap(FlagHandler).initComptime(.{
     .{ "--fps", setFps },
     .{ "--duration", setDuration },
     .{ "--track", setTrack },
+    .{ "--camera", setCamera },
+    .{ "--camera-output", setCameraOutput },
     .{ "--audio", setAudio },
     .{ "--audio-bitrate", setAudioBitrate },
 });
@@ -228,22 +251,52 @@ fn parseRecordCommand(rest: []const []const u8) !CliOptions {
     if (rest.len > 0 and try parseRecordArgs(&opts.record, rest)) {
         return CliOptions{ .subcommand = .help };
     }
+    if ((opts.record.camera_device != null) != (opts.record.camera_output != null)) {
+        return error.IncompleteCameraOptions;
+    }
     return opts;
 }
 
+const CommandHandler = *const fn ([]const []const u8) CliError!CliOptions;
+
+fn parseHelpCommand(_: []const []const u8) CliError!CliOptions {
+    return .{ .subcommand = .help };
+}
+
+fn parseVersionCommand(_: []const []const u8) CliError!CliOptions {
+    return .{ .subcommand = .version };
+}
+
+fn parseAudioCommand(rest: []const []const u8) CliError!CliOptions {
+    return parseListResourceCommand(.audio_list, rest);
+}
+
+fn parseCameraCommand(rest: []const []const u8) CliError!CliOptions {
+    return parseListResourceCommand(.camera_list, rest);
+}
+
+fn parseSourceCommand(rest: []const []const u8) CliError!CliOptions {
+    return parseListResourceCommand(.source_list, rest);
+}
+
+const command_map = std.StaticStringMap(CommandHandler).initComptime(.{
+    .{ "-h", parseHelpCommand },
+    .{ "--help", parseHelpCommand },
+    .{ "help", parseHelpCommand },
+    .{ "-v", parseVersionCommand },
+    .{ "--version", parseVersionCommand },
+    .{ "version", parseVersionCommand },
+    .{ "doctor", parseDoctorCommand },
+    .{ "audio", parseAudioCommand },
+    .{ "camera", parseCameraCommand },
+    .{ "source", parseSourceCommand },
+    .{ "record", parseRecordCommand },
+});
+
 pub fn parseFromSlice(args: []const []const u8) !CliOptions {
     if (args.len <= 1) return CliOptions{ .subcommand = .help };
-
-    const first = args[1];
-    if (isHelpFlag(first) or std.mem.eql(u8, first, "help")) return CliOptions{ .subcommand = .help };
-    if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "version")) {
-        return CliOptions{ .subcommand = .version };
-    }
-    if (std.mem.eql(u8, first, "doctor")) return parseDoctorCommand(args[2..]);
-    if (std.mem.eql(u8, first, "audio")) return parseListResourceCommand(.audio_list, args[2..]);
-    if (std.mem.eql(u8, first, "source")) return parseListResourceCommand(.source_list, args[2..]);
-    if (std.mem.eql(u8, first, "record")) return parseRecordCommand(args[2..]);
-    return error.UnknownSubcommand;
+    const handler = command_map.get(args[1]) orelse return error.UnknownSubcommand;
+    return handler(args[2..]);
 }
 
 pub fn printUsage(writer: anytype) !void {
@@ -258,6 +311,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  record              Record screen using Wayland copy capture & VAAPI
         \\  source list         List available Wayland capture sources
         \\  audio list          List available PulseAudio/PipeWire audio sources
+        \\  camera list         List available V4L2 camera devices
         \\  help, -h, --help    Show this help message
         \\  version, -v         Show version information
         \\
@@ -272,6 +326,8 @@ pub fn printUsage(writer: anytype) !void {
         \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
         \\  --audio <source>        PulseAudio/PipeWire audio source name; repeatable up to 2 (omit for no audio)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
+        \\  --camera <device>       V4L2 camera device path (see `wlrec camera list`; requires --camera-output)
+        \\  --camera-output <path>  Independent synced webcam output file (.mp4/.mkv/.flv/.h264; requires --camera)
         \\  --duration <seconds>    Recording duration limit in seconds (0 = unlimited)
         \\  --no-cursor             Omit cursor from captured video frames (default: paint cursor)
         \\  --track <path>          Write protocol-native cursor trajectory JSONL sidecar
@@ -465,4 +521,28 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
 
     const bad_no_cur = [_][]const u8{ "wlrec", "record", "--no-cursor=true" };
     try std.testing.expectError(error.UnknownOption, parseFromSlice(&bad_no_cur));
+
+    const cl_args = [_][]const u8{ "wlrec", "camera", "list", "--json" };
+    const cl_opts = try parseFromSlice(&cl_args);
+    try std.testing.expectEqual(Subcommand.camera_list, cl_opts.subcommand);
+    try std.testing.expectEqual(true, cl_opts.list.json);
+
+    const cam_pair = [_][]const u8{
+        "wlrec",           "record",
+        "--camera",        "/dev/video0",
+        "--camera-output", "/tmp/cam.mp4",
+    };
+    const cam_opts = try parseFromSlice(&cam_pair);
+    try std.testing.expectEqualStrings("/dev/video0", cam_opts.record.camera_device.?);
+    try std.testing.expectEqualStrings("/tmp/cam.mp4", cam_opts.record.camera_output.?);
+
+    const cam_only = [_][]const u8{ "wlrec", "record", "--camera", "/dev/video0" };
+    try std.testing.expectError(error.IncompleteCameraOptions, parseFromSlice(&cam_only));
+
+    const cam_out_only = [_][]const u8{ "wlrec", "record", "--camera-output=/tmp/cam.mp4" };
+    try std.testing.expectError(error.IncompleteCameraOptions, parseFromSlice(&cam_out_only));
+
+    const cam_help = [_][]const u8{ "wlrec", "record", "--camera", "/dev/video0", "--help" };
+    const cam_help_opts = try parseFromSlice(&cam_help);
+    try std.testing.expectEqual(Subcommand.help, cam_help_opts.subcommand);
 }

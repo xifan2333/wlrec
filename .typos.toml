@@ -18,3 +18,6 @@ callconv = "callconv"
 anyopaque = "anyopaque"
 wlrec = "wlrec"
 WRONLY = "WRONLY"
+# Linux V4L2 kernel ABI (`v4l2_streamparm`, `.parm`, `VIDIOC_S_PARM`)
+parm = "parm"
+PARM = "PARM"

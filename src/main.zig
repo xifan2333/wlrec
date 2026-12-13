@@ -4,6 +4,7 @@ pub const common = @import("common/lib.zig");
 pub const capture = @import("capture/lib.zig");
 pub const encode = @import("encode/lib.zig");
 pub const audio = @import("audio/lib.zig");
+pub const camera = @import("camera/lib.zig");
 pub const mux = @import("mux/lib.zig");
 pub const telemetry = @import("telemetry/lib.zig");
 pub const record = @import("record/lib.zig");
@@ -13,6 +14,21 @@ fn printStringList(items: []const []const u8, stdout: anytype) !void {
     for (items, 0..) |item, idx| {
         if (idx > 0) try stdout.writeAll(", ");
         try stdout.writeAll(item);
+    }
+}
+
+fn printRecordOptionalBanner(rec_opts: cli.args.RecordOptions, stdout: anytype) !void {
+    const audio_srcs = rec_opts.audioSources();
+    if (audio_srcs.len > 0) {
+        try stdout.writeAll(", audio: ");
+        try printStringList(audio_srcs, stdout);
+        try stdout.print(" @ {} bps", .{rec_opts.audio_bitrate});
+    }
+    if (rec_opts.cameraTrack()) |cam| {
+        try stdout.print(", camera: {s} -> {s}", .{ cam.device, cam.output });
+    }
+    if (rec_opts.track_path) |tpath| {
+        try stdout.print(", track: {s}", .{tpath});
     }
 }
 
@@ -32,17 +48,38 @@ fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, device_path: []const
             rec_opts.qp,
         });
     }
-    const audio_srcs = rec_opts.audioSources();
-    if (audio_srcs.len > 0) {
-        try stdout.writeAll(", audio: ");
-        try printStringList(audio_srcs, stdout);
-        try stdout.print(" @ {} bps", .{rec_opts.audio_bitrate});
-    }
-    if (rec_opts.track_path) |tpath| {
-        try stdout.print(", track: {s}", .{tpath});
-    }
+    try printRecordOptionalBanner(rec_opts, stdout);
     try stdout.writeAll(")...\n");
     try stdout.flush();
+}
+
+fn printCameraSummary(rec_opts: cli.args.RecordOptions, stats: record.engine.RecordStats, stdout: anytype) !void {
+    if (rec_opts.cameraTrack() == null) return;
+    try stdout.print(", camera: {} frames captured, {} encoded", .{
+        stats.camera_frames_captured,
+        stats.camera_frames_encoded,
+    });
+    if (stats.camera_frames_dropped > 0) {
+        try stdout.print(" ({} dropped)", .{stats.camera_frames_dropped});
+    }
+    if (stats.camera_failed) {
+        try stdout.writeAll(" [isolated fault]");
+    }
+}
+
+fn printDropSummary(stats: record.engine.RecordStats, stdout: anytype) !void {
+    if (stats.packets_dropped == 0 and stats.reconnects == 0 and stats.outputs_failed == 0 and
+        stats.audio_packets_dropped == 0 and stats.audio_frames_dropped == 0)
+    {
+        return;
+    }
+    try stdout.print(" ({} video/mux dropped, {} audio pkts dropped, {} pcm frames dropped, {} reconnects, {} outputs failed)", .{
+        stats.packets_dropped,
+        stats.audio_packets_dropped,
+        stats.audio_frames_dropped,
+        stats.reconnects,
+        stats.outputs_failed,
+    });
 }
 
 fn printRecordSummary(
@@ -64,20 +101,11 @@ fn printRecordSummary(
             stats.audio_frames_encoded,
         });
     }
+    try printCameraSummary(rec_opts, stats, stdout);
     if (rec_opts.track_path != null) {
         try stdout.print(", track: {} events", .{stats.telemetry_events});
     }
-    if (stats.packets_dropped > 0 or stats.reconnects > 0 or stats.outputs_failed > 0 or
-        stats.audio_packets_dropped > 0 or stats.audio_frames_dropped > 0)
-    {
-        try stdout.print(" ({} video/mux dropped, {} audio pkts dropped, {} pcm frames dropped, {} reconnects, {} outputs failed)", .{
-            stats.packets_dropped,
-            stats.audio_packets_dropped,
-            stats.audio_frames_dropped,
-            stats.reconnects,
-            stats.outputs_failed,
-        });
-    }
+    try printDropSummary(stats, stdout);
     try stdout.writeAll("\n");
 }
 
@@ -103,6 +131,7 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
         .audio_bitrate = rec_opts.audio_bitrate,
         .paint_cursors = rec_opts.paint_cursors,
         .track_path = rec_opts.track_path,
+        .camera = rec_opts.cameraTrack(),
         .duration_secs = rec_opts.duration_secs,
         .stop_fd = sig_guard.fd,
     };
@@ -111,19 +140,39 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
     try printRecordSummary(rec_opts, stats, stdout);
 }
 
+fn handleDoctorSubcommand(allocator: std.mem.Allocator, json: bool, stdout: anytype) !u8 {
+    const res = try cli.doctor.runDoctor(allocator, json, stdout);
+    return if (res.isReady()) 0 else 1;
+}
+
 fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, stdout: anytype) !u8 {
-    switch (opts.subcommand) {
-        .help => try cli.args.printUsage(stdout),
-        .version => try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n"),
-        .doctor => {
-            const res = try cli.doctor.runDoctor(allocator, opts.list.json, stdout);
-            if (!res.isReady()) return 1;
+    return switch (opts.subcommand) {
+        .help => {
+            try cli.args.printUsage(stdout);
+            return 0;
         },
-        .audio_list => try cli.audio_list.runAudioList(allocator, opts.list.json, stdout),
-        .source_list => try cli.source_list.runSourceList(allocator, opts.list.json, stdout),
-        .record => try handleRecordSubcommand(allocator, opts.record, stdout),
-    }
-    return 0;
+        .version => {
+            try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n");
+            return 0;
+        },
+        .doctor => try handleDoctorSubcommand(allocator, opts.list.json, stdout),
+        .audio_list => {
+            try cli.audio_list.runAudioList(allocator, opts.list.json, stdout);
+            return 0;
+        },
+        .camera_list => {
+            try cli.camera_list.runCameraList(allocator, opts.list.json, stdout);
+            return 0;
+        },
+        .source_list => {
+            try cli.source_list.runSourceList(allocator, opts.list.json, stdout);
+            return 0;
+        },
+        .record => {
+            try handleRecordSubcommand(allocator, opts.record, stdout);
+            return 0;
+        },
+    };
 }
 
 pub fn main(init: std.process.Init) !void {

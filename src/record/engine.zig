@@ -3,6 +3,7 @@ const common = @import("../common/lib.zig");
 const capture = @import("../capture/lib.zig");
 const encode = @import("../encode/lib.zig");
 const audio = @import("../audio/lib.zig");
+const camera = @import("../camera/lib.zig");
 const mux = @import("../mux/lib.zig");
 const telemetry = @import("../telemetry/lib.zig");
 
@@ -15,6 +16,7 @@ pub const RecordError = error{
     FilterInitFailed,
     EncoderInitFailed,
     AudioInitFailed,
+    CameraInitFailed,
     TelemetryInitFailed,
     CaptureFailed,
     EncodeFailed,
@@ -35,6 +37,7 @@ pub const RecordConfig = struct {
     audio_bitrate: u32 = audio.default_bitrate_bps,
     paint_cursors: bool = true,
     track_path: ?[]const u8 = null,
+    camera: ?camera.CameraTrackSpec = null,
     max_frames: ?u64 = null,
     duration_secs: u64 = 0,
     stop_fd: ?std.posix.fd_t = null,
@@ -55,6 +58,10 @@ pub const RecordStats = struct {
     audio_frames_encoded: u64 = 0,
     audio_frames_dropped: u64 = 0,
     audio_packets_dropped: u64 = 0,
+    camera_frames_captured: u64 = 0,
+    camera_frames_encoded: u64 = 0,
+    camera_frames_dropped: u64 = 0,
+    camera_failed: bool = false,
     telemetry_events: u64 = 0,
 };
 
@@ -158,6 +165,30 @@ fn mapAudioError(err: audio.AudioPipelineError) (RecordError || error{OutOfMemor
     return if (err == audio.AudioPipelineError.OutOfMemory) error.OutOfMemory else error.AudioInitFailed;
 }
 
+fn mapCameraError(err: camera.CameraPipelineError) (RecordError || error{OutOfMemory}) {
+    return switch (err) {
+        camera.CameraPipelineError.OutOfMemory => error.OutOfMemory,
+        camera.CameraPipelineError.UnsupportedTarget => error.UnsupportedTarget,
+        else => error.CameraInitFailed,
+    };
+}
+
+fn initCameraPipelineIfEnabled(
+    allocator: std.mem.Allocator,
+    config: RecordConfig,
+) !?*camera.CameraPipeline {
+    const cam = config.camera orelse return null;
+    const cp = camera.CameraPipeline.init(allocator, .{
+        .device_path = cam.device,
+        .output_path = cam.output,
+        .drm_device_path = config.device_path,
+        .rate_control = common.RateControlProfile.cqp(config.qp),
+    }) catch |err| return mapCameraError(err);
+    errdefer cp.deinit();
+    cp.start() catch |err| return mapCameraError(err);
+    return cp;
+}
+
 fn writeFanoutAudioPacket(ctx: *anyopaque, track_index: usize, raw_pkt: *const audio.RawPacket) bool {
     const fanout: *mux.MuxFanout = @ptrCast(@alignCast(ctx));
     fanout.writeAudioTrackPacket(track_index, raw_pkt) catch |err| {
@@ -199,6 +230,7 @@ fn flushRecording(
     encoder: *encode.VaapiEncoder,
     sink: *mux.MuxFanout,
     maybe_audio: ?*audio.AudioPipeline,
+    maybe_camera: ?*camera.CameraPipeline,
     stats: *RecordStats,
 ) !void {
     encoder.sendFrame(null) catch return error.EncodeFailed;
@@ -212,6 +244,15 @@ fn flushRecording(
         stats.audio_frames_encoded = a_stats.frames_encoded;
         stats.audio_frames_dropped = a_stats.frames_dropped;
         stats.audio_packets_dropped = a_stats.packets_dropped;
+    }
+
+    if (maybe_camera) |cp| {
+        cp.stopAndFlush();
+        const c_stats = cp.getStats();
+        stats.camera_frames_captured = c_stats.frames_captured;
+        stats.camera_frames_encoded = c_stats.frames_encoded;
+        stats.camera_frames_dropped = c_stats.frames_dropped;
+        stats.camera_failed = c_stats.failed;
     }
 
     sink.finish() catch |err| return mapMuxError(err);
@@ -313,6 +354,7 @@ const HwVideoPipeline = struct {
     encoder: *encode.VaapiEncoder,
     sink: *mux.MuxFanout,
     maybe_audio: ?*audio.AudioPipeline,
+    maybe_camera: ?*camera.CameraPipeline,
     maybe_telemetry: ?*telemetry.TelemetryWriter,
     fps: u32,
     stop_fd: ?std.posix.fd_t,
@@ -355,7 +397,7 @@ const HwVideoPipeline = struct {
     }
 
     fn flush(self: *HwVideoPipeline) !void {
-        try flushRecording(self.encoder, self.sink, self.maybe_audio, self.stats);
+        try flushRecording(self.encoder, self.sink, self.maybe_audio, self.maybe_camera, self.stats);
     }
 };
 
@@ -481,6 +523,37 @@ fn attachTelemetryToSession(
     }
 }
 
+const Sidecars = struct {
+    audio_pipeline: ?*audio.AudioPipeline = null,
+    camera_pipeline: ?*camera.CameraPipeline = null,
+    telemetry_writer: ?telemetry.TelemetryWriter = null,
+
+    fn init(allocator: std.mem.Allocator, config: RecordConfig, sink: *mux.MuxFanout) !Sidecars {
+        const ap = try initAudioPipelineIfEnabled(allocator, config, sink);
+        errdefer if (ap) |p| p.deinit();
+
+        const cp = try initCameraPipelineIfEnabled(allocator, config);
+        errdefer if (cp) |p| p.deinit();
+
+        const tw = try initTelemetryIfEnabled(allocator, config);
+        return .{
+            .audio_pipeline = ap,
+            .camera_pipeline = cp,
+            .telemetry_writer = tw,
+        };
+    }
+
+    fn deinit(self: *Sidecars) void {
+        if (self.telemetry_writer) |*tw| tw.deinit();
+        if (self.camera_pipeline) |cp| cp.deinit();
+        if (self.audio_pipeline) |ap| ap.deinit();
+    }
+
+    fn telemetryPtr(self: *Sidecars) ?*telemetry.TelemetryWriter {
+        return if (self.telemetry_writer) |*tw| tw else null;
+    }
+};
+
 fn runSessionPipeline(
     session: *capture.CopyCaptureSession,
     device: *encode.VaapiDevice,
@@ -489,8 +562,7 @@ fn runSessionPipeline(
     deadline_ms: ?u64,
     clock: *common.VfrClock,
     sink: *mux.MuxFanout,
-    maybe_audio: ?*audio.AudioPipeline,
-    maybe_telemetry: ?*telemetry.TelemetryWriter,
+    sidecars: *Sidecars,
     stats: *RecordStats,
 ) !void {
     const init_res = initFirstFrame(
@@ -511,13 +583,14 @@ fn runSessionPipeline(
     defer encoder.deinit();
     stats.frames_captured += 1;
 
-    try openFanoutStreams(sink, &encoder, maybe_audio);
+    try openFanoutStreams(sink, &encoder, sidecars.audio_pipeline);
 
     if (clock.start_ns) |ns| {
-        if (maybe_audio) |ap| ap.setSessionStartNs(ns);
+        if (sidecars.audio_pipeline) |ap| ap.setSessionStartNs(ns);
+        if (sidecars.camera_pipeline) |cp| cp.setSessionStartNs(ns);
     }
     // Anchor telemetry origin to VfrClock start before attaching cursor session so t_ms is strictly monotonic.
-    if (maybe_telemetry) |tw| attachTelemetryToSession(session, tw, clock.start_ns, config.fps);
+    if (sidecars.telemetryPtr()) |tw| attachTelemetryToSession(session, tw, clock.start_ns, config.fps);
 
     {
         var first_out = init_res.first_out;
@@ -533,8 +606,9 @@ fn runSessionPipeline(
         .filter = &filter,
         .encoder = &encoder,
         .sink = sink,
-        .maybe_audio = maybe_audio,
-        .maybe_telemetry = maybe_telemetry,
+        .maybe_audio = sidecars.audio_pipeline,
+        .maybe_camera = sidecars.camera_pipeline,
+        .maybe_telemetry = sidecars.telemetryPtr(),
         .fps = config.fps,
         .stop_fd = config.stop_fd,
         .deadline_ms = deadline_ms,
@@ -564,11 +638,8 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
         return error.UnsupportedTarget;
     }
 
-    const maybe_audio = try initAudioPipelineIfEnabled(allocator, config, &sink);
-    defer if (maybe_audio) |ap| ap.deinit();
-
-    var maybe_telemetry = try initTelemetryIfEnabled(allocator, config);
-    defer if (maybe_telemetry) |*tw| tw.deinit();
+    var sidecars = try Sidecars.init(allocator, config, &sink);
+    defer sidecars.deinit();
 
     var session: capture.CopyCaptureSession = .{};
     session.initWithOptions(allocator, null, .{
@@ -597,19 +668,8 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
     const start_ms = common.clock.monotonicMs();
     const deadline_ms: ?u64 = if (config.duration_secs > 0) start_ms + config.duration_secs * 1000 else null;
 
-    try runSessionPipeline(
-        &session,
-        &device,
-        &slots,
-        config,
-        deadline_ms,
-        &clock,
-        &sink,
-        maybe_audio,
-        if (maybe_telemetry) |*tw| tw else null,
-        &stats,
-    );
-    finishTelemetry(&session, &maybe_telemetry, &stats);
+    try runSessionPipeline(&session, &device, &slots, config, deadline_ms, &clock, &sink, &sidecars, &stats);
+    finishTelemetry(&session, &sidecars.telemetry_writer, &stats);
 
     return stats;
 }
@@ -663,6 +723,21 @@ test "RecordStats default values and rate control selection" {
 
     try std.testing.expectEqual(RecordError.AudioInitFailed, mapAudioError(audio.AudioPipelineError.EncoderOpenFailed));
     try std.testing.expectEqual(error.OutOfMemory, mapAudioError(audio.AudioPipelineError.OutOfMemory));
+    try std.testing.expectEqual(RecordError.CameraInitFailed, mapCameraError(camera.CameraPipelineError.OpenFailed));
+    try std.testing.expectEqual(RecordError.UnsupportedTarget, mapCameraError(camera.CameraPipelineError.UnsupportedTarget));
+    try std.testing.expectEqual(error.OutOfMemory, mapCameraError(camera.CameraPipelineError.OutOfMemory));
+
+    try std.testing.expect(try initCameraPipelineIfEnabled(std.testing.allocator, .{ .output_paths = &.{"out.mp4"} }) == null);
+    try std.testing.expectError(
+        RecordError.UnsupportedTarget,
+        initCameraPipelineIfEnabled(std.testing.allocator, .{
+            .output_paths = &.{"out.mp4"},
+            .camera = .{
+                .device = "/dev/video_wlrec_nonexistent",
+                .output = "rtmp://127.0.0.1/live/cam",
+            },
+        }),
+    );
 
     try std.testing.expectError(
         RecordError.UnsupportedTarget,
