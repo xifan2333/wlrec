@@ -75,6 +75,14 @@ pub const MuxFanout = struct {
         return true;
     }
 
+    /// Return true when every configured target supports multiple independent audio tracks.
+    pub fn supportsMultiTrackAudio(self: *const MuxFanout) bool {
+        for (self.slots) |*slot| {
+            if (!slot.sink.supportsMultiTrackAudio()) return false;
+        }
+        return true;
+    }
+
     /// Return the unified AV_CODEC_FLAG_GLOBAL_HEADER requirement across all sinks.
     pub fn needsGlobalHeader(self: *const MuxFanout) bool {
         return self.slots[0].sink.needsGlobalHeader();
@@ -94,9 +102,21 @@ pub const MuxFanout = struct {
         video_ctx: *const c.AVCodecContext,
         audio_ctx: ?*const c.AVCodecContext,
     ) sink.MuxError!void {
-        if (audio_ctx != null and !self.supportsAudio()) {
-            return sink.MuxError.UnsupportedTarget;
+        if (audio_ctx) |actx| {
+            const tracks = [_]sink.AudioTrackSpec{.{ .codec_ctx = actx }};
+            return self.openStreamsMulti(video_ctx, &tracks);
         }
+        return self.openStreamsMulti(video_ctx, &.{});
+    }
+
+    /// Open video and 0..N independent audio tracks across all targets, rolling back on startup error.
+    pub fn openStreamsMulti(
+        self: *MuxFanout,
+        video_ctx: *const c.AVCodecContext,
+        audio_tracks: []const sink.AudioTrackSpec,
+    ) sink.MuxError!void {
+        if (audio_tracks.len > 0 and !self.supportsAudio()) return sink.MuxError.UnsupportedTarget;
+        if (audio_tracks.len > 1 and !self.supportsMultiTrackAudio()) return sink.MuxError.UnsupportedTarget;
 
         var opened: usize = 0;
         errdefer {
@@ -109,12 +129,12 @@ pub const MuxFanout = struct {
         }
 
         for (self.slots) |*slot| {
-            try slot.sink.openStreams(video_ctx, audio_ctx);
+            try slot.sink.openStreamsMulti(video_ctx, audio_tracks);
             opened += 1;
         }
     }
 
-    fn writeToSlot(slot: *FanoutSlot, comptime is_video: bool, raw_pkt: *const c.AVPacket) bool {
+    fn writeToSlot(slot: *FanoutSlot, comptime is_video: bool, track_index: usize, raw_pkt: *const c.AVPacket) bool {
         if (slotFailed(slot)) {
             _ = slot.dropped.fetchAdd(1, .monotonic);
             return false;
@@ -122,7 +142,7 @@ pub const MuxFanout = struct {
         const result = if (is_video)
             slot.sink.writeVideoPacket(raw_pkt)
         else
-            slot.sink.writeAudioPacket(raw_pkt);
+            slot.sink.writeAudioTrackPacket(track_index, raw_pkt);
 
         result catch |err| {
             slot.failed.store(true, .release);
@@ -133,22 +153,27 @@ pub const MuxFanout = struct {
         return true;
     }
 
-    fn fanoutPacket(self: *MuxFanout, comptime is_video: bool, raw_pkt: *const c.AVPacket) sink.MuxError!void {
+    fn fanoutPacket(self: *MuxFanout, comptime is_video: bool, track_index: usize, raw_pkt: *const c.AVPacket) sink.MuxError!void {
         var delivered: usize = 0;
         for (self.slots) |*slot| {
-            if (writeToSlot(slot, is_video, raw_pkt)) delivered += 1;
+            if (writeToSlot(slot, is_video, track_index, raw_pkt)) delivered += 1;
         }
         if (delivered == 0) return sink.MuxError.PacketWriteFailed;
     }
 
     /// Fan out an immutable encoded video packet to every active sink via AVPacket refcounting.
     pub fn writeVideoPacket(self: *MuxFanout, raw_pkt: *const c.AVPacket) sink.MuxError!void {
-        return self.fanoutPacket(true, raw_pkt);
+        return self.fanoutPacket(true, 0, raw_pkt);
     }
 
-    /// Fan out an immutable encoded audio packet to every active sink via AVPacket refcounting.
+    /// Fan out an immutable encoded audio packet on track 0 to every active sink.
     pub fn writeAudioPacket(self: *MuxFanout, raw_pkt: *const c.AVPacket) sink.MuxError!void {
-        return self.fanoutPacket(false, raw_pkt);
+        return self.fanoutPacket(false, 0, raw_pkt);
+    }
+
+    /// Fan out an immutable encoded audio packet for `track_index` to every active sink.
+    pub fn writeAudioTrackPacket(self: *MuxFanout, track_index: usize, raw_pkt: *const c.AVPacket) sink.MuxError!void {
+        return self.fanoutPacket(false, track_index, raw_pkt);
     }
 
     /// Stop RTMP workers concurrently and flush/finalize every sink without short-circuiting siblings.

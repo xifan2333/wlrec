@@ -10,13 +10,18 @@ const dual_starvation_threshold: usize = pcm.frame_samples * 4;
 
 pub const RawPacket = c.AVPacket;
 
+pub const AudioMode = enum {
+    mixed,
+    separate,
+};
+
 /// Non-blocking sink seam receiving encoded AAC packets directly from the audio pump thread.
 pub const AudioPacketSink = struct {
     ctx: *anyopaque,
-    write_fn: *const fn (ctx: *anyopaque, raw_pkt: *const RawPacket) bool,
+    write_fn: *const fn (ctx: *anyopaque, track_index: usize, raw_pkt: *const RawPacket) bool,
 
-    pub fn write(self: AudioPacketSink, raw_pkt: *const RawPacket) bool {
-        return self.write_fn(self.ctx, raw_pkt);
+    pub fn write(self: AudioPacketSink, track_index: usize, raw_pkt: *const RawPacket) bool {
+        return self.write_fn(self.ctx, track_index, raw_pkt);
     }
 };
 
@@ -174,15 +179,21 @@ pub const AudioSessionMixer = struct {
     }
 };
 
-/// Real-time background audio pump bridging 1..2 AudioCapture streams into an AudioEncoder
-/// and pushing encoded AAC packets directly into a non-blocking AudioPacketSink.
+const EncodedLane = struct {
+    mixer: AudioSessionMixer,
+    enc: encoder.AudioEncoder,
+    title: common.BoundedString(128) = .{},
+};
+
+/// Real-time background audio pump bridging 1..2 AudioCapture streams into 1 (mixed) or N (separate)
+/// AudioEncoders and pushing encoded AAC packets directly into a non-blocking AudioPacketSink.
 pub const AudioPipeline = struct {
     allocator: std.mem.Allocator,
     in_wake: common.EventFd,
-    sources: [2]?*capture.AudioCapture = .{ null, null },
+    sources: [common.max_audio_sources]?*capture.AudioCapture = @splat(null),
     source_count: usize = 0,
-    mixer: AudioSessionMixer,
-    enc: encoder.AudioEncoder,
+    lanes: [common.max_audio_sources]?EncodedLane = @splat(null),
+    lane_count: usize = 0,
     packet_sink: AudioPacketSink,
 
     session_start_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -194,11 +205,52 @@ pub const AudioPipeline = struct {
     encode_errors: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     thread: ?std.Thread = null,
 
+    fn initLanes(
+        created: []const ?*capture.AudioCapture,
+        sources: []const []const u8,
+        mode: AudioMode,
+        bitrate_bps: u32,
+        global_header: bool,
+        out_lanes: *[common.max_audio_sources]?EncodedLane,
+    ) AudioPipelineError!usize {
+        const separate = mode == .separate and sources.len > 1;
+        const lane_count: usize = if (separate) sources.len else 1;
+        var built: usize = 0;
+        errdefer for (out_lanes[0..built]) |*maybe_lane| {
+            if (maybe_lane.*) |*lane| lane.enc.deinit();
+        };
+
+        if (separate) {
+            for (0..lane_count) |i| {
+                const track_slice = [_]*pcm.AudioTrackBuffer{&created[i].?.track};
+                var lane = EncodedLane{
+                    .mixer = AudioSessionMixer.init(&track_slice),
+                    .enc = try encoder.AudioEncoder.init(bitrate_bps, global_header),
+                };
+                lane.title.set(sources[i]);
+                out_lanes[i] = lane;
+                built += 1;
+            }
+        } else {
+            var track_ptrs: [common.max_audio_sources]*pcm.AudioTrackBuffer = undefined;
+            for (0..sources.len) |i| track_ptrs[i] = &created[i].?.track;
+            var lane = EncodedLane{
+                .mixer = AudioSessionMixer.init(track_ptrs[0..sources.len]),
+                .enc = try encoder.AudioEncoder.init(bitrate_bps, global_header),
+            };
+            lane.title.set(if (sources.len == 1) sources[0] else "mixed");
+            out_lanes[0] = lane;
+            built = 1;
+        }
+        return lane_count;
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         sources: []const []const u8,
         bitrate_bps: u32,
         global_header: bool,
+        mode: AudioMode,
         packet_sink: AudioPacketSink,
     ) AudioPipelineError!*AudioPipeline {
         if (sources.len == 0 or sources.len > common.max_audio_sources) return AudioPipelineError.InvalidConfig;
@@ -206,11 +258,8 @@ pub const AudioPipeline = struct {
         var in_wake = common.EventFd.init() catch return AudioPipelineError.WakeFdCreateFailed;
         errdefer in_wake.deinit();
 
-        var enc = try encoder.AudioEncoder.init(bitrate_bps, global_header);
-        errdefer enc.deinit();
-
         const sig = in_wake.signaler();
-        var created: [2]?*capture.AudioCapture = .{ null, null };
+        var created: [common.max_audio_sources]?*capture.AudioCapture = @splat(null);
         var count: usize = 0;
         errdefer for (created[0..count]) |maybe_cap| {
             if (maybe_cap) |cap| cap.deinit();
@@ -221,25 +270,39 @@ pub const AudioPipeline = struct {
             count += 1;
         }
 
-        const self = allocator.create(AudioPipeline) catch return AudioPipelineError.OutOfMemory;
-        var track_ptrs: [2]*pcm.AudioTrackBuffer = .{
-            &created[0].?.track,
-            if (count == 2) &created[1].?.track else &created[0].?.track,
+        var lanes: [common.max_audio_sources]?EncodedLane = @splat(null);
+        const lane_count = try initLanes(created[0..count], sources, mode, bitrate_bps, global_header, &lanes);
+        errdefer for (lanes[0..lane_count]) |*maybe_lane| {
+            if (maybe_lane.*) |*lane| lane.enc.deinit();
         };
+
+        const self = allocator.create(AudioPipeline) catch return AudioPipelineError.OutOfMemory;
         self.* = .{
             .allocator = allocator,
             .in_wake = in_wake,
             .sources = created,
             .source_count = count,
-            .mixer = AudioSessionMixer.init(track_ptrs[0..count]),
-            .enc = enc,
+            .lanes = lanes,
+            .lane_count = lane_count,
             .packet_sink = packet_sink,
         };
         return self;
     }
 
+    pub fn trackCount(self: *const AudioPipeline) usize {
+        return self.lane_count;
+    }
+
     pub fn codecContext(self: *const AudioPipeline) *const c.AVCodecContext {
-        return self.enc.codec_ctx;
+        return self.laneCodecContext(0);
+    }
+
+    pub fn laneCodecContext(self: *const AudioPipeline, idx: usize) *const c.AVCodecContext {
+        return self.lanes[idx].?.enc.codec_ctx;
+    }
+
+    pub fn laneTitle(self: *const AudioPipeline, idx: usize) []const u8 {
+        return self.lanes[idx].?.title.slice();
     }
 
     pub fn hasWriteFailed(self: *const AudioPipeline) bool {
@@ -273,7 +336,9 @@ pub const AudioPipeline = struct {
         for (self.sources[0..self.source_count]) |maybe_cap| {
             if (maybe_cap) |cap| cap.deinit();
         }
-        self.enc.deinit();
+        for (self.lanes[0..self.lane_count]) |*maybe_lane| {
+            if (maybe_lane.*) |*lane| lane.enc.deinit();
+        }
         self.in_wake.deinit();
         self.allocator.destroy(self);
     }
@@ -297,9 +362,10 @@ pub const AudioPipeline = struct {
         };
     }
 
-    fn drainEncodedPackets(self: *AudioPipeline) void {
+    fn drainLanePackets(self: *AudioPipeline, lane_idx: usize) void {
+        const lane = &self.lanes[lane_idx].?;
         while (true) {
-            const maybe_pkt = self.enc.receivePacket() catch |err| {
+            const maybe_pkt = lane.enc.receivePacket() catch |err| {
                 std.log.warn("audio encoder receivePacket failed: {s}", .{@errorName(err)});
                 _ = self.encode_errors.fetchAdd(1, .monotonic);
                 return;
@@ -309,7 +375,7 @@ pub const AudioPipeline = struct {
                 _ = self.packets_dropped.fetchAdd(1, .monotonic);
                 continue;
             }
-            if (self.packet_sink.write(pkt)) {
+            if (self.packet_sink.write(lane_idx, pkt)) {
                 _ = self.packets_emitted.fetchAdd(1, .monotonic);
             } else {
                 self.write_failed.store(true, .release);
@@ -318,32 +384,42 @@ pub const AudioPipeline = struct {
         }
     }
 
-    fn pumpAvailableBlocks(self: *AudioPipeline, flushing: bool) void {
-        const t0_ns = self.session_start_ns.load(.acquire);
+    fn pumpLaneBlocks(self: *AudioPipeline, lane_idx: usize, t0_ns: u64, flushing: bool) void {
+        const lane = &self.lanes[lane_idx].?;
         var block: [pcm.block_floats]f32 = undefined;
         var pts: i64 = 0;
 
-        while (self.mixer.pullNextBlock(t0_ns, flushing, &block, &pts)) {
-            self.enc.submitStereoBlock(&block, pts) catch |err| {
+        while (lane.mixer.pullNextBlock(t0_ns, flushing, &block, &pts)) {
+            lane.enc.submitStereoBlock(&block, pts) catch |err| {
                 std.log.warn("audio encoder submitStereoBlock failed: {s}", .{@errorName(err)});
                 _ = self.encode_errors.fetchAdd(1, .monotonic);
                 continue;
             };
             _ = self.frames_encoded.fetchAdd(pcm.frame_samples, .monotonic);
-            self.drainEncodedPackets();
+            self.drainLanePackets(lane_idx);
+        }
+    }
+
+    fn pumpAvailableBlocks(self: *AudioPipeline, flushing: bool) void {
+        const t0_ns = self.session_start_ns.load(.acquire);
+        for (0..self.lane_count) |i| {
+            self.pumpLaneBlocks(i, t0_ns, flushing);
         }
     }
 
     fn flushTailAndEncoder(self: *AudioPipeline) void {
         self.pumpAvailableBlocks(false);
         self.pumpAvailableBlocks(true);
-        if (!self.mixer.started) return;
-        self.enc.flush() catch |err| {
-            std.log.warn("audio encoder flush failed: {s}", .{@errorName(err)});
-            _ = self.encode_errors.fetchAdd(1, .monotonic);
-            return;
-        };
-        self.drainEncodedPackets();
+        for (0..self.lane_count) |i| {
+            const lane = &self.lanes[i].?;
+            if (!lane.mixer.started) continue;
+            lane.enc.flush() catch |err| {
+                std.log.warn("audio encoder flush failed: {s}", .{@errorName(err)});
+                _ = self.encode_errors.fetchAdd(1, .monotonic);
+                continue;
+            };
+            self.drainLanePackets(i);
+        }
     }
 
     fn pumpThreadMain(self: *AudioPipeline) void {
@@ -359,11 +435,11 @@ pub const AudioPipeline = struct {
 
 test "AudioSessionMixer + AudioEncoder dual-source silent endpoint resilience and multi-block flush" {
     const DummySink = struct {
-        count: usize = 0,
+        counts: [common.max_audio_sources]usize = @splat(0),
         allow: bool = true,
-        fn write(ctx: *anyopaque, _: *const c.AVPacket) bool {
+        fn write(ctx: *anyopaque, track_index: usize, _: *const c.AVPacket) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.count += 1;
+            self.counts[track_index] += 1;
             return self.allow;
         }
     };
@@ -372,7 +448,7 @@ test "AudioSessionMixer + AudioEncoder dual-source silent endpoint resilience an
 
     try std.testing.expectError(
         AudioPipelineError.InvalidConfig,
-        AudioPipeline.init(std.testing.allocator, &.{}, encoder.default_bitrate_bps, true, dummy_sink),
+        AudioPipeline.init(std.testing.allocator, &.{}, encoder.default_bitrate_bps, true, .mixed, dummy_sink),
     );
 
     var enc = try encoder.AudioEncoder.init(encoder.default_bitrate_bps, true);
@@ -401,16 +477,16 @@ test "AudioSessionMixer + AudioEncoder dual-source silent endpoint resilience an
         try enc.submitStereoBlock(&block, pts);
         encoded_blocks += 1;
         while (try enc.receivePacket()) |pkt| {
-            try std.testing.expect(dummy_sink.write(pkt));
+            try std.testing.expect(dummy_sink.write(0, pkt));
         }
     }
     try enc.flush();
     while (try enc.receivePacket()) |pkt| {
-        try std.testing.expect(dummy_sink.write(pkt));
+        try std.testing.expect(dummy_sink.write(0, pkt));
     }
 
     try std.testing.expectEqual(@as(usize, 3), encoded_blocks);
-    try std.testing.expect(dummy.count >= 3);
+    try std.testing.expect(dummy.counts[0] >= 3);
 }
 
 test "AudioSessionMixer preserves continuous stream PTS when sibling overflows" {
@@ -440,4 +516,30 @@ test "AudioSessionMixer preserves continuous stream PTS when sibling overflows" 
     // while mic receives 500 frames of silence pad to stay phase-aligned after its drop!
     try std.testing.expectEqual(@as(i64, 0), pts0);
     try std.testing.expectEqual(@as(i64, 1024), pts1);
+}
+
+test "separate 1-track AudioSessionMixers emit independent lanes anchored to same t0" {
+    var track_a = pcm.AudioTrackBuffer{};
+    var track_b = pcm.AudioTrackBuffer{};
+    const slice_a = [_]*pcm.AudioTrackBuffer{&track_a};
+    const slice_b = [_]*pcm.AudioTrackBuffer{&track_b};
+    var lane_a = AudioSessionMixer.init(&slice_a);
+    var lane_b = AudioSessionMixer.init(&slice_b);
+
+    const t0_ns: u64 = 3_000_000_000;
+    const tone_a: [pcm.block_floats]f32 = @splat(0.25);
+    const tone_b: [pcm.block_floats]f32 = @splat(-0.25);
+    _ = track_a.pushInterleaved(&tone_a, t0_ns);
+    _ = track_b.pushInterleaved(&tone_b, t0_ns + 50 * std.time.ns_per_ms);
+
+    var out_a: [pcm.block_floats]f32 = undefined;
+    var out_b: [pcm.block_floats]f32 = undefined;
+    var pts_a: i64 = -1;
+    var pts_b: i64 = -1;
+    try std.testing.expect(lane_a.pullNextBlock(t0_ns, false, &out_a, &pts_a));
+    try std.testing.expect(lane_b.pullNextBlock(t0_ns, false, &out_b, &pts_b));
+    try std.testing.expectEqual(@as(i64, 0), pts_a);
+    try std.testing.expectEqual(@as(i64, 2400), pts_b); // 50ms @ 48kHz = 2400 samples
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), out_a[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.25), out_b[0], 1e-6);
 }

@@ -28,6 +28,11 @@ pub const MuxStats = struct {
     reconnects: u64 = 0,
 };
 
+pub const AudioTrackSpec = struct {
+    codec_ctx: *const c.AVCodecContext,
+    title: []const u8 = "",
+};
+
 pub const MuxTarget = struct {
     sink_type: common.MuxSinkType,
     format_name: [:0]const u8,
@@ -160,6 +165,13 @@ pub const MuxSink = struct {
         return !std.mem.eql(u8, self.target_info.format_name, "h264");
     }
 
+    /// Return true when the container supports multiple independent audio tracks.
+    pub fn supportsMultiTrackAudio(self: *const MuxSink) bool {
+        return self.backend == .file and
+            (std.mem.eql(u8, self.target_info.format_name, "mp4") or
+                std.mem.eql(u8, self.target_info.format_name, "matroska"));
+    }
+
     /// Return true when the container requires AV_CODEC_FLAG_GLOBAL_HEADER before avcodec_open2.
     pub fn needsGlobalHeader(self: *const MuxSink) bool {
         return switch (self.backend) {
@@ -168,18 +180,35 @@ pub const MuxSink = struct {
         };
     }
 
-    /// Create video and optional audio streams, open the output, and write the container header.
+    /// Create video and optional single audio stream, open the output, and write the container header.
     pub fn openStreams(
         self: *MuxSink,
         video_ctx: *const c.AVCodecContext,
         audio_ctx: ?*const c.AVCodecContext,
     ) MuxError!void {
-        if (audio_ctx != null and !self.supportsAudio()) {
-            return MuxError.UnsupportedTarget;
+        if (audio_ctx) |actx| {
+            const tracks = [_]AudioTrackSpec{.{ .codec_ctx = actx }};
+            return self.openStreamsMulti(video_ctx, &tracks);
         }
+        return self.openStreamsMulti(video_ctx, &.{});
+    }
+
+    /// Create video and 0..N independent audio streams, open the output, and write the container header.
+    pub fn openStreamsMulti(
+        self: *MuxSink,
+        video_ctx: *const c.AVCodecContext,
+        audio_tracks: []const AudioTrackSpec,
+    ) MuxError!void {
+        if (audio_tracks.len > 0 and !self.supportsAudio()) return MuxError.UnsupportedTarget;
+        if (audio_tracks.len > 1 and !self.supportsMultiTrackAudio()) return MuxError.UnsupportedTarget;
+        if (audio_tracks.len > common.max_audio_sources) return MuxError.UnsupportedTarget;
+
         switch (self.backend) {
-            .file => |*f| try f.openStreams(self.target_z, video_ctx, audio_ctx),
-            .rtmp => |*r| try r.openStreams(self.allocator, self.target_z, video_ctx, audio_ctx),
+            .file => |*f| try f.openStreamsMulti(self.target_z, video_ctx, audio_tracks),
+            .rtmp => |*r| {
+                const actx = if (audio_tracks.len == 1) audio_tracks[0].codec_ctx else null;
+                try r.openStreams(self.allocator, self.target_z, video_ctx, actx);
+            },
         }
     }
 
@@ -194,11 +223,17 @@ pub const MuxSink = struct {
         }
     }
 
-    /// Hand an encoded audio packet to the active backend; neither blocks on I/O.
+    /// Hand an encoded audio packet for track 0 to the active backend; neither blocks on I/O.
     pub fn writeAudioPacket(self: *MuxSink, raw_pkt: *const c.AVPacket) MuxError!void {
+        return self.writeAudioTrackPacket(0, raw_pkt);
+    }
+
+    /// Hand an encoded audio packet for `track_index` to the active backend; neither blocks on I/O.
+    pub fn writeAudioTrackPacket(self: *MuxSink, track_index: usize, raw_pkt: *const c.AVPacket) MuxError!void {
         switch (self.backend) {
-            .file => |*f| return f.writeAudioPacket(raw_pkt),
+            .file => |*f| return f.writeAudioTrackPacket(track_index, raw_pkt),
             .rtmp => |*r| {
+                if (track_index != 0) return MuxError.PacketWriteFailed;
                 const w = r.worker orelse return MuxError.PacketWriteFailed;
                 w.enqueueAudioPacket(raw_pkt);
             },
@@ -397,18 +432,39 @@ fn sendTestAudioBatch(sink_ptr: *MuxSink) !void {
     try sendTestBatch(sink_ptr, false, &specs);
 }
 
+const TestAvContexts = struct {
+    prev_log: c_int,
+    video: *c.AVCodecContext,
+    audio: *c.AVCodecContext,
+
+    fn init() !TestAvContexts {
+        const prev_log = c.av_log_get_level();
+        c.av_log_set_level(c.AV_LOG_ERROR);
+        errdefer c.av_log_set_level(prev_log);
+
+        const vctx = try allocTestH264Context(true);
+        errdefer {
+            var opt: ?*c.AVCodecContext = vctx;
+            c.avcodec_free_context(&opt);
+        }
+        const actx = try allocTestAacContext();
+        return .{ .prev_log = prev_log, .video = vctx, .audio = actx };
+    }
+
+    fn deinit(self: *TestAvContexts) void {
+        var a_opt: ?*c.AVCodecContext = self.audio;
+        c.avcodec_free_context(&a_opt);
+        var v_opt: ?*c.AVCodecContext = self.video;
+        c.avcodec_free_context(&v_opt);
+        c.av_log_set_level(self.prev_log);
+    }
+};
+
 test "MuxSink supportsAudio rejects raw h264 with audio and muxes concurrent A/V streams" {
-    const prev_log = c.av_log_get_level();
-    c.av_log_set_level(c.AV_LOG_ERROR);
-    defer c.av_log_set_level(prev_log);
-
-    const vctx = try allocTestH264Context(true);
-    var vctx_opt: ?*c.AVCodecContext = vctx;
-    defer c.avcodec_free_context(&vctx_opt);
-
-    const actx = try allocTestAacContext();
-    var actx_opt: ?*c.AVCodecContext = actx;
-    defer c.avcodec_free_context(&actx_opt);
+    var ctxs = try TestAvContexts.init();
+    defer ctxs.deinit();
+    const vctx = ctxs.video;
+    const actx = ctxs.audio;
 
     var dir_tpl = "/tmp/wlrec-avmux-test-XXXXXX".*;
     const dir_ptr = c.mkdtemp(&dir_tpl[0]) orelse return error.TempDirFailed;
@@ -549,4 +605,56 @@ test "MuxSink writes valid MP4, MKV, FLV, and H264 files with synthetic packets"
             try std.testing.expectEqualSlices(u8, &[_]u8{ 0x1a, 0x45, 0xdf, 0xa3 }, head[0..4]);
         }
     }
+}
+
+test "MuxSink muxes two independent audio tracks with title metadata into MP4 and rejects FLV" {
+    var ctxs = try TestAvContexts.init();
+    defer ctxs.deinit();
+
+    const tracks = [_]AudioTrackSpec{
+        .{ .codec_ctx = ctxs.audio, .title = "desktop" },
+        .{ .codec_ctx = ctxs.audio, .title = "mic" },
+    };
+
+    var flv_sink = try MuxSink.init(std.testing.allocator, "/tmp/wlrec-mt-reject.flv");
+    defer flv_sink.deinit();
+    try std.testing.expect(!flv_sink.supportsMultiTrackAudio());
+    try std.testing.expectError(MuxError.UnsupportedTarget, flv_sink.openStreamsMulti(ctxs.video, &tracks));
+
+    var rtmp_sink = try MuxSink.init(std.testing.allocator, "rtmp://127.0.0.1/live/mt");
+    defer rtmp_sink.deinit();
+    try std.testing.expect(!rtmp_sink.supportsMultiTrackAudio());
+
+    const path_z: [:0]const u8 = "/tmp/wlrec-mux-multitrack-test.mp4";
+    defer _ = c.unlink(path_z.ptr);
+
+    {
+        var mp4_sink = try MuxSink.init(std.testing.allocator, path_z);
+        defer mp4_sink.deinit();
+        try std.testing.expect(mp4_sink.supportsMultiTrackAudio());
+        try mp4_sink.openStreamsMulti(ctxs.video, &tracks);
+
+        try sendTestVideoBatch(&mp4_sink);
+        for (testAudioSpecs(0)) |spec| {
+            const p0 = try buildTestPacket(spec);
+            var h0: ?*c.AVPacket = p0;
+            defer c.av_packet_free(&h0);
+            try mp4_sink.writeAudioTrackPacket(0, p0);
+
+            const p1 = try buildTestPacket(spec);
+            var h1: ?*c.AVPacket = p1;
+            defer c.av_packet_free(&h1);
+            try mp4_sink.writeAudioTrackPacket(1, p1);
+        }
+        try mp4_sink.finish();
+        try std.testing.expectEqual(@as(u64, 15), mp4_sink.getStats().packets_written);
+    }
+
+    var in_ctx: ?*c.AVFormatContext = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.avformat_open_input(&in_ctx, path_z.ptr, null, null));
+    defer c.avformat_close_input(&in_ctx);
+    try std.testing.expectEqual(@as(c_uint, 3), in_ctx.?.nb_streams);
+    const s1_title = c.av_dict_get(in_ctx.?.streams[1].*.metadata, "handler_name", null, 0);
+    const s2_title = c.av_dict_get(in_ctx.?.streams[2].*.metadata, "handler_name", null, 0);
+    try std.testing.expect(s1_title != null and s2_title != null);
 }

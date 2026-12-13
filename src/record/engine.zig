@@ -158,13 +158,17 @@ fn mapAudioError(err: audio.AudioPipelineError) (RecordError || error{OutOfMemor
     return if (err == audio.AudioPipelineError.OutOfMemory) error.OutOfMemory else error.AudioInitFailed;
 }
 
-fn writeFanoutAudioPacket(ctx: *anyopaque, raw_pkt: *const audio.RawPacket) bool {
+fn writeFanoutAudioPacket(ctx: *anyopaque, track_index: usize, raw_pkt: *const audio.RawPacket) bool {
     const fanout: *mux.MuxFanout = @ptrCast(@alignCast(ctx));
-    fanout.writeAudioPacket(raw_pkt) catch |err| {
-        std.log.warn("audio mux write failed: {s}", .{@errorName(err)});
+    fanout.writeAudioTrackPacket(track_index, raw_pkt) catch |err| {
+        std.log.warn("audio mux write failed (track {}): {s}", .{ track_index, @errorName(err) });
         return false;
     };
     return true;
+}
+
+fn selectAudioMode(audio_source_count: usize, sink: *const mux.MuxFanout) audio.AudioMode {
+    return if (audio_source_count > 1 and sink.supportsMultiTrackAudio()) .separate else .mixed;
 }
 
 fn initAudioPipelineIfEnabled(
@@ -177,11 +181,13 @@ fn initAudioPipelineIfEnabled(
         .ctx = sink,
         .write_fn = writeFanoutAudioPacket,
     };
+    const mode = selectAudioMode(config.audio_sources.len, sink);
     const ap = audio.AudioPipeline.init(
         allocator,
         config.audio_sources,
         config.audio_bitrate,
         sink.needsGlobalHeader(),
+        mode,
         packet_sink,
     ) catch |err| return mapAudioError(err);
     errdefer ap.deinit();
@@ -442,6 +448,26 @@ fn initTelemetryIfEnabled(allocator: std.mem.Allocator, config: RecordConfig) !?
     };
 }
 
+fn openFanoutStreams(
+    sink: *mux.MuxFanout,
+    encoder: *const encode.VaapiEncoder,
+    maybe_audio: ?*const audio.AudioPipeline,
+) !void {
+    if (maybe_audio) |ap| {
+        var specs: [common.max_audio_sources]mux.AudioTrackSpec = undefined;
+        const count = ap.trackCount();
+        for (0..count) |i| {
+            specs[i] = .{
+                .codec_ctx = ap.laneCodecContext(i),
+                .title = ap.laneTitle(i),
+            };
+        }
+        sink.openStreamsMulti(encoder.codec_ctx, specs[0..count]) catch |err| return mapMuxError(err);
+    } else {
+        sink.openStreamsMulti(encoder.codec_ctx, &.{}) catch |err| return mapMuxError(err);
+    }
+}
+
 fn attachTelemetryToSession(
     session: *capture.CopyCaptureSession,
     tw: *telemetry.TelemetryWriter,
@@ -485,8 +511,7 @@ fn runSessionPipeline(
     defer encoder.deinit();
     stats.frames_captured += 1;
 
-    const audio_ctx = if (maybe_audio) |ap| ap.codecContext() else null;
-    sink.openStreams(encoder.codec_ctx, audio_ctx) catch |err| return mapMuxError(err);
+    try openFanoutStreams(sink, &encoder, maybe_audio);
 
     if (clock.start_ns) |ns| {
         if (maybe_audio) |ap| ap.setSessionStartNs(ns);

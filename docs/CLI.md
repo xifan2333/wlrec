@@ -56,7 +56,7 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Omitting `--audio` disables audio capture.
 - `--audio <source>` is repeatable; each occurrence adds one PulseAudio/PipeWire source name (including native system names such as `@DEFAULT_MONITOR@` and `@DEFAULT_SOURCE@`).
 - No `wlrec`-specific magic words (`none`, `desktop`, `mic`, `both`).
-- Multiple `--audio` sources are mixed into a single audio track.
+- Multiple `--audio` sources are recorded as **separate independent AAC tracks** (each tagged with its source name in `title`/`handler_name` metadata) when all outputs are `.mp4`/`.mkv`, so mic and desktop audio can be adjusted or denoised independently in post-editing. When any output is `.flv` or `rtmp://` (single-audio-track protocol), sources are automatically mixed into one AAC track.
 - Discovery is provided by `wlrec audio list` (human-readable table by default, structured with `--json`).
 
 ### Capture Source Selection (`--source`)
