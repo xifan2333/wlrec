@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/xifan2333/wlrec/schemas/project.v1.schema.json",
+  "title": "wlrec Project v1",
+  "description": "Minimal declarative non-destructive Screen Studio project specification shared by wlrec-render and wlrec studio.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "output", "sources"],
+  "properties": {
+    "version": {
+      "const": "wlrec.project/v1"
+    },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "fps"],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 7680
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4320
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        }
+      }
+    },
+    "sources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["screen"],
+      "properties": {
+        "screen": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path to the main screen recording (.mp4/.mkv), relative to project.json or absolute."
+        },
+        "camera": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Optional path to the independent synced webcam recording produced by `wlrec record --camera-output`."
+        },
+        "track": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Optional path to the cursor trajectory JSONL sidecar produced by `wlrec record --track`."
+        }
+      }
+    },
+    "style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bg_top": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "default": "#1e293b"
+        },
+        "bg_bottom": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "default": "#0f172a"
+        },
+        "padding": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.4,
+          "default": 0.06,
+          "description": "Normalized canvas padding around the display card."
+        },
+        "radius": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 128,
+          "default": 18,
+          "description": "Display card corner radius in output pixels."
+        },
+        "shadow": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.85,
+          "description": "Drop shadow intensity [0..1]."
+        }
+      }
+    },
+    "clips": {
+      "type": "array",
+      "description": "Ordered non-destructive kept intervals in source milliseconds. Empty means keep the full screen recording.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_ms", "end_ms"],
+        "properties": {
+          "start_ms": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      }
+    },
+    "zooms": {
+      "type": "array",
+      "description": "Zoom intervals anchored in source milliseconds. Omit x/y to follow the smoothed cursor trajectory.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_ms", "end_ms", "scale"],
+        "properties": {
+          "start_ms": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "scale": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 6
+          },
+          "x": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "maximum": 1
+          },
+          "y": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "maximum": 1
+          },
+          "transition_ms": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2000,
+            "default": 320
+          }
+        }
+      }
+    },
+    "camera": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "corner": {
+          "type": "string",
+          "enum": ["bottom-right", "bottom-left", "top-right", "top-left"],
+          "default": "bottom-right"
+        },
+        "size": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 0.5,
+          "default": 0.2,
+          "description": "Camera PiP width as a fraction of output width."
+        },
+        "radius": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 512,
+          "default": 20,
+          "description": "Camera PiP corner radius in output pixels (clamped to min(w,h)/2 in shader)."
+        },
+        "margin": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.2,
+          "default": 0.035,
+          "description": "Normalized inset from canvas edges."
+        }
+      }
+    },
+    "cursor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "size": {
+          "type": "number",
+          "minimum": 2,
+          "maximum": 64,
+          "default": 10,
+          "description": "Cursor overlay radius in output pixels."
+        },
+        "smooth_ms": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 500,
+          "default": 60,
+          "description": "Exponential smoothing time constant in milliseconds."
+        }
+      }
+    }
+  }
+}
