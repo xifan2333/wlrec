@@ -68,9 +68,10 @@ pub const FileWorker = struct {
     allocator: std.mem.Allocator,
     fmt_ctx: *c.AVFormatContext,
     video_stream: *c.AVStream,
-    audio_stream: ?*c.AVStream,
+    audio_streams: [common.max_audio_sources]?*c.AVStream = @splat(null),
+    audio_stream_count: usize = 0,
     video_src_time_base: c.AVRational,
-    audio_src_time_base: c.AVRational,
+    audio_src_time_bases: [common.max_audio_sources]c.AVRational = @splat(.{ .num = 1, .den = 48_000 }),
     queue: FileQueue,
     admission: Admission = .{},
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -87,9 +88,9 @@ pub const FileWorker = struct {
         allocator: std.mem.Allocator,
         fmt_ctx: *c.AVFormatContext,
         video_stream: *c.AVStream,
-        audio_stream: ?*c.AVStream,
+        audio_streams: []const *c.AVStream,
         video_src_time_base: c.AVRational,
-        audio_src_time_base: c.AVRational,
+        audio_src_time_bases: []const c.AVRational,
     ) sink.MuxError!*FileWorker {
         var queue = FileQueue.init() catch return sink.MuxError.OutputOpenFailed;
         errdefer queue.deinit();
@@ -98,11 +99,14 @@ pub const FileWorker = struct {
             .allocator = allocator,
             .fmt_ctx = fmt_ctx,
             .video_stream = video_stream,
-            .audio_stream = audio_stream,
+            .audio_stream_count = audio_streams.len,
             .video_src_time_base = video_src_time_base,
-            .audio_src_time_base = audio_src_time_base,
             .queue = queue,
         };
+        for (audio_streams, 0..) |st, i| {
+            worker.audio_streams[i] = st;
+            worker.audio_src_time_bases[i] = audio_src_time_bases[i];
+        }
         return worker;
     }
 
@@ -113,16 +117,21 @@ pub const FileWorker = struct {
 
     /// Queue a video packet. Fails once the worker hit a write error or was asked to stop.
     pub fn enqueueVideo(self: *FileWorker, raw_pkt: *const c.AVPacket) sink.MuxError!void {
-        return self.enqueue(.video, raw_pkt);
+        return self.enqueue(.video, 0, raw_pkt);
     }
 
-    /// Queue an audio packet. Fails when the file has no audio stream.
-    pub fn enqueueAudio(self: *FileWorker, raw_pkt: *const c.AVPacket) sink.MuxError!void {
-        if (self.audio_stream == null) return sink.MuxError.PacketWriteFailed;
-        return self.enqueue(.audio, raw_pkt);
+    /// Queue an audio packet for `track_index`. Fails when that audio stream does not exist.
+    pub fn enqueueAudioTrack(self: *FileWorker, track_index: usize, raw_pkt: *const c.AVPacket) sink.MuxError!void {
+        if (track_index >= self.audio_stream_count) return sink.MuxError.PacketWriteFailed;
+        return self.enqueue(.audio, @intCast(track_index), raw_pkt);
     }
 
-    fn enqueue(self: *FileWorker, comptime kind: pq.StreamKind, raw_pkt: *const c.AVPacket) sink.MuxError!void {
+    fn enqueue(
+        self: *FileWorker,
+        comptime kind: pq.StreamKind,
+        track_index: u8,
+        raw_pkt: *const c.AVPacket,
+    ) sink.MuxError!void {
         if (self.stop_requested.load(.acquire) or self.failed.load(.acquire)) {
             return sink.MuxError.PacketWriteFailed;
         }
@@ -140,7 +149,7 @@ pub const FileWorker = struct {
         _ = self.queued.fetchAdd(1, .release);
         const pushed = switch (kind) {
             .video => self.queue.pushVideo(raw_pkt),
-            .audio => self.queue.pushAudio(raw_pkt),
+            .audio => self.queue.pushAudioTrack(raw_pkt, track_index),
         };
         if (!pushed) {
             _ = self.queued.fetchSub(1, .release);
@@ -194,7 +203,8 @@ pub const FileWorker = struct {
     }
 
     fn drainReady(self: *FileWorker) void {
-        while (self.queue.popOrdered(self.video_src_time_base, self.audio_src_time_base)) |item| {
+        const audio_tb = self.audio_src_time_bases[0];
+        while (self.queue.popOrdered(self.video_src_time_base, audio_tb)) |item| {
             self.process(item);
         }
     }
@@ -229,11 +239,14 @@ pub const FileWorker = struct {
     fn writeOne(self: *FileWorker, item: pq.QueuedPacket) bool {
         const stream = switch (item.kind) {
             .video => self.video_stream,
-            .audio => self.audio_stream orelse return false,
+            .audio => if (item.track_index < self.audio_stream_count)
+                self.audio_streams[item.track_index] orelse return false
+            else
+                return false,
         };
         const src_tb = switch (item.kind) {
             .video => self.video_src_time_base,
-            .audio => self.audio_src_time_base,
+            .audio => self.audio_src_time_bases[item.track_index],
         };
         const pkt_bytes = pq.writeInterleavedPacket(self.fmt_ctx, stream, src_tb, item.pkt) orelse return false;
         _ = self.bytes_written.fetchAdd(pkt_bytes, .monotonic);
@@ -246,6 +259,14 @@ fn closeAvio(ctx: *c.AVFormatContext) void {
     if ((ctx.*.oformat.*.flags & c.AVFMT_NOFILE) == 0 and ctx.*.pb != null) {
         _ = c.avio_closep(&ctx.*.pb);
     }
+}
+
+fn setStreamTitle(allocator: std.mem.Allocator, stream: *c.AVStream, title: []const u8) void {
+    if (title.len == 0) return;
+    const title_z = allocator.dupeSentinel(u8, title, 0) catch return;
+    defer allocator.free(title_z);
+    _ = c.av_dict_set(&stream.*.metadata, "title", title_z.ptr, 0);
+    _ = c.av_dict_set(&stream.*.metadata, "handler_name", title_z.ptr, 0);
 }
 
 fn registerStream(
@@ -284,19 +305,21 @@ pub const FileSink = struct {
         return (self.fmt_ctx.*.oformat.*.flags & c.AVFMT_GLOBALHEADER) != 0;
     }
 
-    pub fn openStreams(
+    pub fn openStreamsMulti(
         self: *FileSink,
         target_z: [:0]const u8,
         video_ctx: *const c.AVCodecContext,
-        audio_ctx: ?*const c.AVCodecContext,
+        audio_tracks: []const sink.AudioTrackSpec,
     ) sink.MuxError!void {
         const ctx = self.fmt_ctx;
         const v_stream = try registerStream(ctx, video_ctx, true);
-        var a_stream: ?*c.AVStream = null;
-        var a_tb = c.AVRational{ .num = 1, .den = 48_000 };
-        if (audio_ctx) |actx| {
-            a_stream = try registerStream(ctx, actx, false);
-            a_tb = actx.*.time_base;
+
+        var a_streams: [common.max_audio_sources]*c.AVStream = undefined;
+        var a_tbs: [common.max_audio_sources]c.AVRational = undefined;
+        for (audio_tracks, 0..) |track, i| {
+            a_streams[i] = try registerStream(ctx, track.codec_ctx, false);
+            setStreamTitle(self.allocator, a_streams[i], track.title);
+            a_tbs[i] = track.codec_ctx.*.time_base;
         }
 
         // Bound sparse-stream interleave buffering so static VFR pauses do not stall live audio.
@@ -317,9 +340,9 @@ pub const FileSink = struct {
             self.allocator,
             ctx,
             v_stream,
-            a_stream,
+            a_streams[0..audio_tracks.len],
             video_ctx.*.time_base,
-            a_tb,
+            a_tbs[0..audio_tracks.len],
         );
         errdefer worker.deinit();
         try worker.start();
@@ -332,9 +355,9 @@ pub const FileSink = struct {
         return worker.enqueueVideo(raw_pkt);
     }
 
-    pub fn writeAudioPacket(self: *FileSink, raw_pkt: *const c.AVPacket) sink.MuxError!void {
+    pub fn writeAudioTrackPacket(self: *FileSink, track_index: usize, raw_pkt: *const c.AVPacket) sink.MuxError!void {
         const worker = self.worker orelse return sink.MuxError.PacketWriteFailed;
-        return worker.enqueueAudio(raw_pkt);
+        return worker.enqueueAudioTrack(track_index, raw_pkt);
     }
 
     pub fn requestStop(self: *FileSink) void {

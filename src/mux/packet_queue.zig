@@ -7,9 +7,15 @@ pub const StreamKind = enum {
     audio,
 };
 
+pub const AudioPacketEntry = struct {
+    pkt: *c.AVPacket,
+    track_index: u8 = 0,
+};
+
 pub const QueuedPacket = struct {
     kind: StreamKind,
     pkt: *c.AVPacket,
+    track_index: u8 = 0,
 };
 
 pub fn freeRawPacket(pkt: *c.AVPacket) void {
@@ -75,7 +81,7 @@ pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usiz
         const Self = @This();
 
         video: common.SpscRingBuffer(*c.AVPacket, video_capacity) = .init(),
-        audio: common.SpscRingBuffer(*c.AVPacket, audio_capacity) = .init(),
+        audio: common.SpscRingBuffer(AudioPacketEntry, audio_capacity) = .init(),
         wake: common.EventFd,
 
         pub fn init() error{WakeFdFailed}!Self {
@@ -89,17 +95,24 @@ pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usiz
 
         /// Clone and enqueue a video packet. Returns false, without blocking, when it was not queued.
         pub fn pushVideo(self: *Self, raw_pkt: *const c.AVPacket) bool {
-            return self.pushTo(&self.video, raw_pkt);
-        }
-
-        /// Clone and enqueue an audio packet. Returns false, without blocking, when it was not queued.
-        pub fn pushAudio(self: *Self, raw_pkt: *const c.AVPacket) bool {
-            return self.pushTo(&self.audio, raw_pkt);
-        }
-
-        fn pushTo(self: *const Self, ring: anytype, raw_pkt: *const c.AVPacket) bool {
             const cloned = cloneForQueue(raw_pkt) orelse return false;
-            if (!ring.push(cloned)) {
+            if (!self.video.push(cloned)) {
+                freeRawPacket(cloned);
+                return false;
+            }
+            self.signalWake();
+            return true;
+        }
+
+        /// Clone and enqueue an audio packet on track 0. Returns false when not queued.
+        pub fn pushAudio(self: *Self, raw_pkt: *const c.AVPacket) bool {
+            return self.pushAudioTrack(raw_pkt, 0);
+        }
+
+        /// Clone and enqueue an audio packet tagged with `track_index`. Returns false when not queued.
+        pub fn pushAudioTrack(self: *Self, raw_pkt: *const c.AVPacket, track_index: u8) bool {
+            const cloned = cloneForQueue(raw_pkt) orelse return false;
+            if (!self.audio.push(.{ .pkt = cloned, .track_index = track_index })) {
                 freeRawPacket(cloned);
                 return false;
             }
@@ -114,12 +127,13 @@ pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usiz
             if (v_peek == null and a_peek == null) return null;
 
             const pick_video = if (v_peek != null and a_peek != null)
-                c.av_compare_ts(effectiveDts(v_peek.?), video_tb, effectiveDts(a_peek.?), audio_tb) <= 0
+                c.av_compare_ts(effectiveDts(v_peek.?), video_tb, effectiveDts(a_peek.?.pkt), audio_tb) <= 0
             else
                 v_peek != null;
 
             if (pick_video) return .{ .kind = .video, .pkt = self.video.pop().? };
-            return .{ .kind = .audio, .pkt = self.audio.pop().? };
+            const entry = self.audio.pop().?;
+            return .{ .kind = .audio, .pkt = entry.pkt, .track_index = entry.track_index };
         }
 
         /// Free every queued packet and return how many were discarded. Consumer side only.
@@ -129,8 +143,8 @@ pub fn PacketQueue(comptime video_capacity: usize, comptime audio_capacity: usiz
                 freeRawPacket(pkt);
                 discarded += 1;
             }
-            while (self.audio.pop()) |pkt| {
-                freeRawPacket(pkt);
+            while (self.audio.pop()) |entry| {
+                freeRawPacket(entry.pkt);
                 discarded += 1;
             }
             return discarded;
