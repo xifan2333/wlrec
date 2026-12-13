@@ -93,7 +93,7 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
 
     const config = record.engine.RecordConfig{
         .output_paths = rec_opts.outputs(),
-        .source_output = rec_opts.source_output,
+        .source = rec_opts.source,
         .device_path = dev_z.ptr,
         .fps = rec_opts.fps,
         .qp = rec_opts.qp,

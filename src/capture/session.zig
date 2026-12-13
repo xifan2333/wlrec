@@ -177,7 +177,6 @@ pub fn isSupportedDmabufVersion(ver: u32) bool {
 
 pub const SessionOptions = struct {
     target: toplevel_mod.CaptureTarget = .default_output,
-    output_name: ?[]const u8 = null,
     paint_cursors: bool = true,
 };
 
@@ -325,10 +324,7 @@ pub const CopyCaptureSession = struct {
         self.* = .{ .allocator = allocator };
         errdefer self.deinit();
 
-        const target: toplevel_mod.CaptureTarget = if (options.output_name) |name|
-            .{ .output = name }
-        else
-            options.target;
+        const target = options.target;
 
         const dpy = c.wl_display_connect(wayland_display) orelse return CaptureError.DisplayConnectFailed;
         self.display = dpy;
@@ -873,7 +869,7 @@ test "sessionOptionsBitmask maps paint_cursors to protocol PAINT_CURSORS bit" {
     try std.testing.expectEqual(@as(u32, 0), sessionOptionsBitmask(false));
     const defaults = SessionOptions{};
     try std.testing.expect(defaults.paint_cursors);
-    try std.testing.expect(defaults.output_name == null);
+    try std.testing.expectEqual(toplevel_mod.CaptureTarget.default_output, defaults.target);
 }
 
 test "cursor session trampolines forward enter, move, hotspot, leave and respect seat capability" {

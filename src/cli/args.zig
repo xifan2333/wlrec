@@ -1,5 +1,6 @@
 const std = @import("std");
 const common = @import("../common/lib.zig");
+const capture = @import("../capture/lib.zig");
 const audio = @import("../audio/lib.zig");
 
 pub const Subcommand = enum {
@@ -18,7 +19,7 @@ const default_outputs = [_][]const u8{"output.h264"};
 pub const RecordOptions = struct {
     output_paths: [max_output_targets][]const u8 = @splat(""),
     output_count: usize = 0,
-    source_output: ?[]const u8 = null,
+    source: capture.CaptureTarget = .default_output,
     fps: u32 = 60,
     qp: u8 = 23,
     qp_explicit: bool = false,
@@ -70,11 +71,19 @@ fn setOutput(opts: *RecordOptions, val: []const u8) CliError!void {
 }
 
 fn setSource(opts: *RecordOptions, val: []const u8) CliError!void {
-    const prefix = "output:";
-    if (!std.mem.startsWith(u8, val, prefix)) return error.InvalidCaptureSource;
-    const name = val[prefix.len..];
-    if (name.len == 0) return error.InvalidCaptureSource;
-    opts.source_output = name;
+    if (std.mem.startsWith(u8, val, "output:")) {
+        const name = val["output:".len..];
+        if (name.len == 0) return error.InvalidCaptureSource;
+        opts.source = .{ .output = name };
+        return;
+    }
+    if (std.mem.startsWith(u8, val, "window:")) {
+        const id = val["window:".len..];
+        if (id.len == 0) return error.InvalidCaptureSource;
+        opts.source = .{ .window = id };
+        return;
+    }
+    return error.InvalidCaptureSource;
 }
 
 fn setQp(opts: *RecordOptions, val: []const u8) CliError!void {
@@ -257,7 +266,7 @@ pub fn printUsage(writer: anytype) !void {
         \\
         \\Record Options:
         \\  -o, --output <path>    Output file (.mp4/.mkv/.flv/.h264) or rtmp:// URL; repeatable (default: output.h264)
-        \\  --source <spec>        Capture source: output:<name> (see `wlrec source list`; default: first output)
+        \\  --source <spec>        Capture source: output:<name> or window:<id> (see `wlrec source list`)
         \\  -f, --fps <num>        Capture framerate (default: 60)
         \\  -q, --qp <num>          H.264 CQP quantization parameter (default: 23; forces CQP even with rtmp targets)
         \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
@@ -426,13 +435,20 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
 
     const src_args = [_][]const u8{ "wlrec", "record", "--source=output:DP-1" };
     const src_opts = try parseFromSlice(&src_args);
-    try std.testing.expectEqualStrings("DP-1", src_opts.record.source_output.?);
+    try std.testing.expectEqualStrings("DP-1", src_opts.record.source.output);
+
+    const win_args = [_][]const u8{ "wlrec", "record", "--source", "window:a2230f38" };
+    const win_opts = try parseFromSlice(&win_args);
+    try std.testing.expectEqualStrings("a2230f38", win_opts.record.source.window);
 
     const bad_src = [_][]const u8{ "wlrec", "record", "--source", "DP-1" };
     try std.testing.expectError(error.InvalidCaptureSource, parseFromSlice(&bad_src));
 
     const empty_src = [_][]const u8{ "wlrec", "record", "--source", "output:" };
     try std.testing.expectError(error.InvalidCaptureSource, parseFromSlice(&empty_src));
+
+    const empty_win = [_][]const u8{ "wlrec", "record", "--source", "window:" };
+    try std.testing.expectError(error.InvalidCaptureSource, parseFromSlice(&empty_win));
 
     const trk_args = [_][]const u8{ "wlrec", "record", "--no-cursor", "--track", "/tmp/cursor.jsonl" };
     const trk_opts = try parseFromSlice(&trk_args);

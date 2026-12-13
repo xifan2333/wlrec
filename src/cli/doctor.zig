@@ -54,9 +54,9 @@ fn writeWaylandText(wl: *const capture.WaylandCapabilities, writer: anytype) !vo
     try writeProbeLine(
         writer,
         "ext_foreign_toplevel_list_v1:              ",
-        wl.toplevel_list_ok,
+        wl.windowCaptureOk(),
         "WARN",
-        "Optional: window capture requires ext-foreign-toplevel-list-v1.",
+        "Optional: window capture requires ext-foreign-toplevel-list-v1 and ext-foreign-toplevel-image-capture-source-manager-v1.",
     );
 }
 
@@ -141,7 +141,7 @@ pub fn writeJson(result: *const DoctorResult, device_path: []const u8, writer: a
             result.wayland.copy_capture_ok,
             result.wayland.source_mgr_ok,
             result.wayland.dmabuf_ok,
-            result.wayland.toplevel_list_ok,
+            result.wayland.windowCaptureOk(),
             result.vaapi.available,
         },
     );
