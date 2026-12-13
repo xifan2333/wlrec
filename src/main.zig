@@ -38,6 +38,9 @@ fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, device_path: []const
         try printStringList(audio_srcs, stdout);
         try stdout.print(" @ {} bps", .{rec_opts.audio_bitrate});
     }
+    if (rec_opts.telemetry_path) |tpath| {
+        try stdout.print(", telemetry: {s}", .{tpath});
+    }
     try stdout.writeAll(")...\n");
     try stdout.flush();
 }
@@ -60,6 +63,9 @@ fn printRecordSummary(
             stats.audio_frames_captured,
             stats.audio_frames_encoded,
         });
+    }
+    if (rec_opts.telemetry_path != null) {
+        try stdout.print(", telemetry: {} events", .{stats.telemetry_events});
     }
     if (stats.packets_dropped > 0 or stats.reconnects > 0 or stats.outputs_failed > 0 or
         stats.audio_packets_dropped > 0 or stats.audio_frames_dropped > 0)
@@ -95,6 +101,7 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
         .bitrate = rec_opts.bitrate,
         .audio_sources = rec_opts.audioSources(),
         .audio_bitrate = rec_opts.audio_bitrate,
+        .telemetry_path = rec_opts.telemetry_path,
         .duration_secs = rec_opts.duration_secs,
         .stop_fd = sig_guard.fd,
     };

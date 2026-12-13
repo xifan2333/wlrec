@@ -4,6 +4,7 @@ const capture = @import("../capture/lib.zig");
 const encode = @import("../encode/lib.zig");
 const audio = @import("../audio/lib.zig");
 const mux = @import("../mux/lib.zig");
+const telemetry = @import("../telemetry/lib.zig");
 
 pub const RecordError = error{
     WaylandConnectFailed,
@@ -14,6 +15,7 @@ pub const RecordError = error{
     FilterInitFailed,
     EncoderInitFailed,
     AudioInitFailed,
+    TelemetryInitFailed,
     CaptureFailed,
     EncodeFailed,
     UnsupportedTarget,
@@ -31,6 +33,7 @@ pub const RecordConfig = struct {
     bitrate: ?u32 = null,
     audio_sources: []const []const u8 = &.{},
     audio_bitrate: u32 = audio.default_bitrate_bps,
+    telemetry_path: ?[]const u8 = null,
     max_frames: ?u64 = null,
     duration_secs: u64 = 0,
     stop_fd: ?std.posix.fd_t = null,
@@ -51,6 +54,7 @@ pub const RecordStats = struct {
     audio_frames_encoded: u64 = 0,
     audio_frames_dropped: u64 = 0,
     audio_packets_dropped: u64 = 0,
+    telemetry_events: u64 = 0,
 };
 
 pub const SurfaceSlot = struct {
@@ -302,6 +306,8 @@ const HwVideoPipeline = struct {
     encoder: *encode.VaapiEncoder,
     sink: *mux.MuxFanout,
     maybe_audio: ?*audio.AudioPipeline,
+    maybe_telemetry: ?*telemetry.TelemetryWriter,
+    fps: u32,
     stop_fd: ?std.posix.fd_t,
     deadline_ms: ?u64,
     stats: *RecordStats,
@@ -327,6 +333,7 @@ const HwVideoPipeline = struct {
     fn rebind(self: *HwVideoPipeline) !void {
         try rebindDeviceAndSlots(self.session, self.device, self.slots, self.stop_fd, self.deadline_ms);
         self.reinitFilter() catch return error.FilterInitFailed;
+        if (self.maybe_telemetry) |tw| tw.setDimensions(self.session.width, self.session.height, self.fps);
     }
 
     fn encodeSlot(self: *HwVideoPipeline, slot_idx: usize, pts_ms: i64) !void {
@@ -407,6 +414,46 @@ fn driveSession(
     try pipeline.flush();
 }
 
+fn mapCursorKind(kind: capture.CursorEventKind) telemetry.CursorEventKind {
+    return switch (kind) {
+        .enter => .enter,
+        .leave => .leave,
+        .move => .move,
+        .hotspot => .hotspot,
+    };
+}
+
+fn onCursorTelemetry(ctx: ?*anyopaque, ev: capture.CursorEvent) void {
+    const tw: *telemetry.TelemetryWriter = @ptrCast(@alignCast(ctx));
+    tw.recordCursor(.{
+        .kind = mapCursorKind(ev.kind),
+        .time_ns = ev.time_ns,
+        .x = ev.x,
+        .y = ev.y,
+    });
+}
+
+fn initTelemetryIfEnabled(allocator: std.mem.Allocator, config: RecordConfig) !?telemetry.TelemetryWriter {
+    const path = config.telemetry_path orelse return null;
+    return telemetry.TelemetryWriter.init(allocator, path) catch |err| switch (err) {
+        telemetry.TelemetryError.OutOfMemory => error.OutOfMemory,
+        else => error.TelemetryInitFailed,
+    };
+}
+
+fn attachTelemetryToSession(
+    session: *capture.CopyCaptureSession,
+    maybe_telemetry: *?telemetry.TelemetryWriter,
+    fps: u32,
+) ?*telemetry.TelemetryWriter {
+    const tw = if (maybe_telemetry.*) |*writer| writer else return null;
+    tw.setDimensions(session.width, session.height, fps);
+    if (!session.attachCursorSink(.{ .ctx = tw, .on_event = onCursorTelemetry })) {
+        std.log.warn("telemetry: compositor seat exposes no pointer; cursor trajectory unavailable", .{});
+    }
+    return tw;
+}
+
 fn runSessionPipeline(
     session: *capture.CopyCaptureSession,
     device: *encode.VaapiDevice,
@@ -416,6 +463,7 @@ fn runSessionPipeline(
     clock: *common.VfrClock,
     sink: *mux.MuxFanout,
     maybe_audio: ?*audio.AudioPipeline,
+    maybe_telemetry: ?*telemetry.TelemetryWriter,
     stats: *RecordStats,
 ) !void {
     const init_res = initFirstFrame(
@@ -439,9 +487,11 @@ fn runSessionPipeline(
     const audio_ctx = if (maybe_audio) |ap| ap.codecContext() else null;
     sink.openStreams(encoder.codec_ctx, audio_ctx) catch |err| return mapMuxError(err);
 
-    if (maybe_audio) |ap| {
-        if (clock.start_ns) |ns| ap.setSessionStartNs(ns);
+    if (clock.start_ns) |ns| {
+        if (maybe_audio) |ap| ap.setSessionStartNs(ns);
+        if (maybe_telemetry) |tw| tw.setOriginNs(ns);
     }
+    if (maybe_telemetry) |tw| tw.setDimensions(session.width, session.height, config.fps);
 
     {
         var first_out = init_res.first_out;
@@ -458,6 +508,8 @@ fn runSessionPipeline(
         .encoder = &encoder,
         .sink = sink,
         .maybe_audio = maybe_audio,
+        .maybe_telemetry = maybe_telemetry,
+        .fps = config.fps,
         .stop_fd = config.stop_fd,
         .deadline_ms = deadline_ms,
         .stats = stats,
@@ -478,12 +530,17 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
     const maybe_audio = try initAudioPipelineIfEnabled(allocator, config, &sink);
     defer if (maybe_audio) |ap| ap.deinit();
 
+    var maybe_telemetry = try initTelemetryIfEnabled(allocator, config);
+    defer if (maybe_telemetry) |*tw| tw.deinit();
+
     var session: capture.CopyCaptureSession = .{};
     session.initWithOutput(allocator, null, config.source_output) catch |err| {
         if (err == capture.CaptureError.OutOfMemory) return error.OutOfMemory;
         return error.WaylandConnectFailed;
     };
     defer session.deinit();
+
+    const telemetry_ptr = attachTelemetryToSession(&session, &maybe_telemetry, config.fps);
 
     var device = encode.VaapiDevice.init(
         allocator,
@@ -511,8 +568,15 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
         &clock,
         &sink,
         maybe_audio,
+        telemetry_ptr,
         &stats,
     );
+
+    if (telemetry_ptr) |tw| {
+        session.detachCursorSink();
+        tw.finish(common.clock.monotonicNs());
+        stats.telemetry_events = tw.events_written;
+    }
 
     return stats;
 }
@@ -677,4 +741,23 @@ test "driveSession flushes on graceful Interrupted/rebind-Interrupted and aborts
     var fake_fatal = FakeVideoPipeline{ .steps = &fatal_steps };
     try std.testing.expectError(error.CaptureFailed, driveSession(&fake_fatal, &clock, &cfg, null, &stats));
     try std.testing.expectEqual(@as(usize, 0), fake_fatal.flushes);
+}
+
+test "onCursorTelemetry bridges capture cursor events into TelemetryWriter" {
+    const path = "/tmp/wlrec-engine-cursor-bridge-test.jsonl";
+    defer _ = std.os.linux.unlink(path);
+
+    var tw = try telemetry.TelemetryWriter.init(std.testing.allocator, path);
+    defer tw.deinit();
+    tw.setOriginNs(1_000_000_000);
+    tw.setDimensions(1920, 1080, 60);
+
+    onCursorTelemetry(&tw, .{ .kind = .enter, .time_ns = 1_005_000_000 });
+    onCursorTelemetry(&tw, .{ .kind = .move, .time_ns = 1_010_000_000, .x = 960, .y = 540 });
+    onCursorTelemetry(&tw, .{ .kind = .hotspot, .time_ns = 1_012_000_000, .x = 3, .y = 5 });
+    onCursorTelemetry(&tw, .{ .kind = .leave, .time_ns = 1_020_000_000 });
+    tw.finish(1_025_000_000);
+
+    try std.testing.expect(!tw.write_failed);
+    try std.testing.expectEqual(@as(u64, 4), tw.events_written);
 }
