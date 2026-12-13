@@ -169,6 +169,15 @@ pub fn isSupportedDmabufVersion(ver: u32) bool {
     return ver >= 2;
 }
 
+pub const SessionOptions = struct {
+    output_name: ?[]const u8 = null,
+    paint_cursors: bool = true,
+};
+
+pub fn sessionOptionsBitmask(paint_cursors: bool) u32 {
+    return if (paint_cursors) c.EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS else 0;
+}
+
 /// Active Wayland zero-copy screen capture session.
 pub const CopyCaptureSession = struct {
     allocator: ?std.mem.Allocator = null,
@@ -212,9 +221,19 @@ pub const CopyCaptureSession = struct {
         return @intCast(@min(dl - now, @as(u64, std.math.maxInt(i32))));
     }
 
-    /// Initialize the capture session on the default Wayland output.
+    /// Initialize the capture session on the default Wayland output with default options.
     pub fn init(self: *CopyCaptureSession, allocator: std.mem.Allocator, wayland_display: ?[*:0]const u8) CaptureError!void {
-        return self.initWithOutput(allocator, wayland_display, null);
+        return self.initWithOptions(allocator, wayland_display, .{});
+    }
+
+    /// Initialize the capture session on an optional named output with default options.
+    pub fn initWithOutput(
+        self: *CopyCaptureSession,
+        allocator: std.mem.Allocator,
+        wayland_display: ?[*:0]const u8,
+        target_output_name: ?[]const u8,
+    ) CaptureError!void {
+        return self.initWithOptions(allocator, wayland_display, .{ .output_name = target_output_name });
     }
 
     fn pickOutput(outputs: *OutputEnumState, target_name: ?[]const u8) CaptureError!*c.wl_output {
@@ -237,13 +256,14 @@ pub const CopyCaptureSession = struct {
         return matched orelse if (target_name != null) CaptureError.SourceCreationFailed else CaptureError.MissingGlobals;
     }
 
-    fn startCaptureSession(self: *CopyCaptureSession, dpy: *c.wl_display) CaptureError!void {
+    fn startCaptureSession(self: *CopyCaptureSession, dpy: *c.wl_display, paint_cursors: bool) CaptureError!void {
         const src = c.ext_output_image_capture_source_manager_v1_create_source(self.source_mgr.?, self.output.?) orelse {
             return CaptureError.SourceCreationFailed;
         };
         self.source = src;
 
-        const sess = c.ext_image_copy_capture_manager_v1_create_session(self.capture_mgr.?, src, 0) orelse {
+        const flags = sessionOptionsBitmask(paint_cursors);
+        const sess = c.ext_image_copy_capture_manager_v1_create_session(self.capture_mgr.?, src, flags) orelse {
             return CaptureError.SessionCreationFailed;
         };
         self.session = sess;
@@ -258,13 +278,12 @@ pub const CopyCaptureSession = struct {
         if (self.constraint_alloc_failed) return CaptureError.OutOfMemory;
     }
 
-    /// Initialize the capture session in caller-owned storage, optionally selecting a named output
-    /// in a single `wl_registry` discovery pass.
-    pub fn initWithOutput(
+    /// Initialize the capture session in caller-owned storage in a single `wl_registry` pass.
+    pub fn initWithOptions(
         self: *CopyCaptureSession,
         allocator: std.mem.Allocator,
         wayland_display: ?[*:0]const u8,
-        target_output_name: ?[]const u8,
+        options: SessionOptions,
     ) CaptureError!void {
         self.* = .{ .allocator = allocator };
         errdefer self.deinit();
@@ -282,17 +301,17 @@ pub const CopyCaptureSession = struct {
 
         _ = c.wl_registry_add_listener(reg, &registry_listener, &bind_ctx);
         if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
-        if (target_output_name != null and c.wl_display_roundtrip(dpy) < 0) {
+        if (options.output_name != null and c.wl_display_roundtrip(dpy) < 0) {
             return CaptureError.DispatchFailed;
         }
 
-        self.output = try pickOutput(&bind_ctx.outputs, target_output_name);
+        self.output = try pickOutput(&bind_ctx.outputs, options.output_name);
 
         if (self.capture_mgr == null or self.source_mgr == null or self.dmabuf == null) {
             return CaptureError.MissingGlobals;
         }
 
-        try self.startCaptureSession(dpy);
+        try self.startCaptureSession(dpy, options.paint_cursors);
     }
 
     /// Import an exported DRM DMA-BUF surface into a Wayland `wl_buffer` using this session's dmabuf global.
@@ -782,6 +801,14 @@ const frame_listener = c.ext_image_copy_capture_frame_v1_listener{
     .ready = frameReady,
     .failed = frameFailed,
 };
+
+test "sessionOptionsBitmask maps paint_cursors to protocol PAINT_CURSORS bit" {
+    try std.testing.expectEqual(@as(u32, c.EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS), sessionOptionsBitmask(true));
+    try std.testing.expectEqual(@as(u32, 0), sessionOptionsBitmask(false));
+    const defaults = SessionOptions{};
+    try std.testing.expect(defaults.paint_cursors);
+    try std.testing.expect(defaults.output_name == null);
+}
 
 test "cursor session trampolines forward enter, move, hotspot, leave and respect seat capability" {
     const Log = struct {

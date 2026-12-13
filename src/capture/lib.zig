@@ -4,6 +4,7 @@ pub const session = @import("session.zig");
 pub const DmabufBuffer = dmabuf.DmabufBuffer;
 pub const DmaPlane = dmabuf.DmaPlane;
 pub const CopyCaptureSession = session.CopyCaptureSession;
+pub const SessionOptions = session.SessionOptions;
 pub const CursorEventKind = session.CursorEventKind;
 pub const CursorEvent = session.CursorEvent;
 pub const CursorSink = session.CursorSink;
