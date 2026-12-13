@@ -33,7 +33,8 @@ pub const RecordConfig = struct {
     bitrate: ?u32 = null,
     audio_sources: []const []const u8 = &.{},
     audio_bitrate: u32 = audio.default_bitrate_bps,
-    telemetry_path: ?[]const u8 = null,
+    paint_cursors: bool = true,
+    track_path: ?[]const u8 = null,
     max_frames: ?u64 = null,
     duration_secs: u64 = 0,
     stop_fd: ?std.posix.fd_t = null,
@@ -434,7 +435,7 @@ fn onCursorTelemetry(ctx: ?*anyopaque, ev: capture.CursorEvent) void {
 }
 
 fn initTelemetryIfEnabled(allocator: std.mem.Allocator, config: RecordConfig) !?telemetry.TelemetryWriter {
-    const path = config.telemetry_path orelse return null;
+    const path = config.track_path orelse return null;
     return telemetry.TelemetryWriter.init(allocator, path) catch |err| switch (err) {
         telemetry.TelemetryError.OutOfMemory => error.OutOfMemory,
         else => error.TelemetryInitFailed,
@@ -545,7 +546,10 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
     defer if (maybe_telemetry) |*tw| tw.deinit();
 
     var session: capture.CopyCaptureSession = .{};
-    session.initWithOutput(allocator, null, config.source_output) catch |err| {
+    session.initWithOptions(allocator, null, .{
+        .output_name = config.source_output,
+        .paint_cursors = config.paint_cursors,
+    }) catch |err| {
         if (err == capture.CaptureError.OutOfMemory) return error.OutOfMemory;
         return error.WaylandConnectFailed;
     };

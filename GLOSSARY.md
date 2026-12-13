@@ -71,7 +71,7 @@ Unified packet output boundary supporting local container files (`.mp4`, `.mkv`,
 
 ### TelemetryEvent
 
-One JSONL record written to the sidecar stream (`--telemetry`), normalized to capture-source
+One JSONL record written to the sidecar stream (`--track`), normalized to capture-source
 coordinates `[0.0, 1.0]` with `t_ms` (millisecond offset) aligned to `VfrClock` zero:
 - Kinds (protocol-native via `ext_image_copy_capture_cursor_session_v1`): `meta`, `enter`, `leave`,
   `move` (`x`/`y` normalized + `px`/`py` buffer pixels), `hotspot` (`hx`/`hy`), `stop`.
