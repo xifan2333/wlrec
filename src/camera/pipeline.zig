@@ -140,6 +140,16 @@ const SwToVaapiFilter = struct {
         return ctx;
     }
 
+    fn applyOptionalColorParams(par: anytype, colorspace: c.enum_AVColorSpace, color_range: c.enum_AVColorRange) void {
+        const Par = @typeInfo(@TypeOf(par)).pointer.child;
+        if (comptime @hasField(Par, "color_space")) {
+            par.*.color_space = colorspace;
+        }
+        if (comptime @hasField(Par, "color_range")) {
+            par.*.color_range = color_range;
+        }
+    }
+
     fn createSrcFilter(
         graph: *c.AVFilterGraph,
         sample_frame: *const c.AVFrame,
@@ -152,8 +162,7 @@ const SwToVaapiFilter = struct {
         par.*.format = sample_frame.*.format;
         par.*.width = sample_frame.*.width;
         par.*.height = sample_frame.*.height;
-        par.*.color_space = sample_frame.*.colorspace;
-        par.*.color_range = sample_frame.*.color_range;
+        applyOptionalColorParams(par, sample_frame.*.colorspace, sample_frame.*.color_range);
         par.*.time_base = c.AVRational{ .num = 1, .den = 1000 };
         par.*.sample_aspect_ratio = c.AVRational{ .num = 1, .den = 1 };
         if (c.av_buffersrc_parameters_set(ctx, par) < 0) return CameraPipelineError.FilterInitFailed;
@@ -562,4 +571,24 @@ test "CameraPipeline rejects RTMP targets, unsupported extensions, and missing d
             .output_path = "/tmp/wlrec-cam-unit-test.mp4",
         }),
     );
+}
+
+test "applyOptionalColorParams compiles for FFmpeg 6.1 and populates FFmpeg 7+ structs" {
+    const Ffmpeg6Params = struct {
+        width: c_int = 1280,
+    };
+    const Ffmpeg7Params = struct {
+        width: c_int = 1280,
+        color_space: c.enum_AVColorSpace = c.AVCOL_SPC_UNSPECIFIED,
+        color_range: c.enum_AVColorRange = c.AVCOL_RANGE_UNSPECIFIED,
+    };
+
+    var p6 = Ffmpeg6Params{};
+    SwToVaapiFilter.applyOptionalColorParams(&p6, c.AVCOL_SPC_BT470BG, c.AVCOL_RANGE_JPEG);
+    try std.testing.expectEqual(@as(c_int, 1280), p6.width);
+
+    var p7 = Ffmpeg7Params{};
+    SwToVaapiFilter.applyOptionalColorParams(&p7, c.AVCOL_SPC_BT470BG, c.AVCOL_RANGE_JPEG);
+    try std.testing.expectEqual(@as(c.enum_AVColorSpace, c.AVCOL_SPC_BT470BG), p7.color_space);
+    try std.testing.expectEqual(@as(c.enum_AVColorRange, c.AVCOL_RANGE_JPEG), p7.color_range);
 }
