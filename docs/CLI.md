@@ -68,6 +68,11 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Do not expose FFmpeg-internal encoder names such as `h264_vaapi` as primary CLI values.
 - Advanced FFmpeg parameters use dedicated passthrough flags (e.g., `--video-opt key=value`, `--audio-opt key=value`, `--mux-opt key=value`).
 
+### Telemetry Sidecar (`--telemetry`)
+- `--telemetry <path>` writes a JSONL sidecar of protocol-native cursor trajectory events from `ext_image_copy_capture_cursor_session_v1` (zero extra permissions; no `evdev`/`libinput`).
+- Omitting `--telemetry` disables the cursor session with zero runtime overhead.
+- Event kinds: `meta` (`version`, `width`, `height`, `fps`), `enter`, `leave`, `move` (normalized `x`/`y` + buffer pixel `px`/`py`), `hotspot` (`hx`/`hy`), and trailing `stop`; all timestamps (`t_ms`) are milliseconds anchored to `VfrClock` zero.
+
 ### Runtime Control (Signals)
 - `SIGINT` / `SIGTERM` — Graceful stop, flush queues, write trailers.
 - `SIGUSR1` — Save replay buffer (when replay mode is implemented).

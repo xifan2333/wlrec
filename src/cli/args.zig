@@ -27,6 +27,7 @@ pub const RecordOptions = struct {
     audio_source_count: usize = 0,
     audio_bitrate: u32 = audio.default_bitrate_bps,
     duration_secs: u64 = 0,
+    telemetry_path: ?[]const u8 = null,
 
     pub fn outputs(self: *const RecordOptions) []const []const u8 {
         if (self.output_count == 0) return &default_outputs;
@@ -95,6 +96,11 @@ fn setDuration(opts: *RecordOptions, val: []const u8) CliError!void {
     opts.duration_secs = std.fmt.parseInt(u64, val, 10) catch return error.InvalidNumber;
 }
 
+fn setTelemetry(opts: *RecordOptions, val: []const u8) CliError!void {
+    if (val.len == 0) return error.MissingOptionValue;
+    opts.telemetry_path = val;
+}
+
 fn setAudio(opts: *RecordOptions, val: []const u8) CliError!void {
     const valid = common.validateAudioSource(val) catch return error.InvalidAudioSource;
     if (opts.audio_source_count >= common.max_audio_sources) return error.TooManyAudioSources;
@@ -121,6 +127,7 @@ const flag_map = std.StaticStringMap(FlagHandler).initComptime(.{
     .{ "-f", setFps },
     .{ "--fps", setFps },
     .{ "--duration", setDuration },
+    .{ "--telemetry", setTelemetry },
     .{ "--audio", setAudio },
     .{ "--audio-bitrate", setAudioBitrate },
 });
@@ -251,6 +258,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  --audio <source>        PulseAudio/PipeWire audio source name; repeatable up to 2 (omit for no audio)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
         \\  --duration <seconds>    Recording duration limit in seconds (0 = unlimited)
+        \\  --telemetry <path>      Write protocol-native cursor trajectory JSONL sidecar
         \\
     );
 }
@@ -424,4 +432,15 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
 
     const empty_src = [_][]const u8{ "wlrec", "record", "--source", "output:" };
     try std.testing.expectError(error.InvalidCaptureSource, parseFromSlice(&empty_src));
+
+    const tel_args = [_][]const u8{ "wlrec", "record", "--telemetry", "/tmp/cursor.jsonl" };
+    const tel_opts = try parseFromSlice(&tel_args);
+    try std.testing.expectEqualStrings("/tmp/cursor.jsonl", tel_opts.record.telemetry_path.?);
+
+    const tel_eq = [_][]const u8{ "wlrec", "record", "--telemetry=/tmp/c2.jsonl" };
+    const tel_eq_opts = try parseFromSlice(&tel_eq);
+    try std.testing.expectEqualStrings("/tmp/c2.jsonl", tel_eq_opts.record.telemetry_path.?);
+
+    const tel_empty = [_][]const u8{ "wlrec", "record", "--telemetry=" };
+    try std.testing.expectError(error.MissingOptionValue, parseFromSlice(&tel_empty));
 }

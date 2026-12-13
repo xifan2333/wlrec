@@ -130,6 +130,27 @@ pub const WaylandCapabilities = struct {
     toplevel_list_ok: bool = false,
 };
 
+pub const CursorEventKind = enum {
+    enter,
+    leave,
+    move,
+    hotspot,
+};
+
+/// Protocol-native cursor trajectory event emitted by `ext_image_copy_capture_cursor_session_v1`.
+pub const CursorEvent = struct {
+    kind: CursorEventKind,
+    time_ns: u64,
+    x: i32 = 0,
+    y: i32 = 0,
+};
+
+/// Non-owning callback sink receiving cursor events on the capture dispatch thread.
+pub const CursorSink = struct {
+    ctx: ?*anyopaque = null,
+    on_event: *const fn (ctx: ?*anyopaque, event: CursorEvent) void,
+};
+
 const supported_drm_formats = [_]u32{
     c.DRM_FORMAT_ARGB8888,
     c.DRM_FORMAT_XRGB8888,
@@ -156,9 +177,15 @@ pub const CopyCaptureSession = struct {
     capture_mgr: ?*c.ext_image_copy_capture_manager_v1 = null,
     source_mgr: ?*c.ext_output_image_capture_source_manager_v1 = null,
     dmabuf: ?*c.zwp_linux_dmabuf_v1 = null,
+    seat: ?*c.wl_seat = null,
+    pointer: ?*c.wl_pointer = null,
+    seat_capabilities_seen: bool = false,
+    seat_has_pointer: bool = false,
 
     source: ?*c.ext_image_capture_source_v1 = null,
     session: ?*c.ext_image_copy_capture_session_v1 = null,
+    cursor_session: ?*c.ext_image_copy_capture_cursor_session_v1 = null,
+    cursor_sink: ?CursorSink = null,
 
     width: u32 = 0,
     height: u32 = 0,
@@ -278,9 +305,56 @@ pub const CopyCaptureSession = struct {
         return dmabuf_mod.DmabufBuffer.import(dmabuf, self.width, self.height, drm_format, planes);
     }
 
+    /// Attach an optional `ext_image_copy_capture_cursor_session_v1` to emit protocol-native
+    /// cursor trajectory events. Returns `true` when the seat exposes a pointer and the cursor
+    /// session is created; returns `false` (non-fatal) otherwise.
+    pub fn attachCursorSink(self: *CopyCaptureSession, sink: CursorSink) bool {
+        const dpy = self.display orelse return false;
+        const seat = self.seat orelse return false;
+        const mgr = self.capture_mgr orelse return false;
+        const src = self.source orelse return false;
+
+        self.detachCursorSink();
+        if (!self.seat_capabilities_seen) {
+            if (c.wl_display_roundtrip(dpy) < 0) return false;
+        }
+        if (!self.seat_has_pointer) return false;
+
+        const ptr = c.wl_seat_get_pointer(seat) orelse return false;
+        const cs = c.ext_image_copy_capture_manager_v1_create_pointer_cursor_session(mgr, src, ptr) orelse {
+            c.wl_pointer_destroy(ptr);
+            return false;
+        };
+
+        self.pointer = ptr;
+        self.cursor_session = cs;
+        self.cursor_sink = sink;
+        _ = c.ext_image_copy_capture_cursor_session_v1_add_listener(cs, &cursor_session_listener, self);
+        _ = c.wl_display_flush(dpy);
+        return true;
+    }
+
+    pub fn detachCursorSink(self: *CopyCaptureSession) void {
+        self.cursor_sink = null;
+        if (self.cursor_session) |cs| {
+            c.ext_image_copy_capture_cursor_session_v1_destroy(cs);
+            self.cursor_session = null;
+        }
+        if (self.pointer) |ptr| {
+            c.wl_pointer_destroy(ptr);
+            self.pointer = null;
+        }
+    }
+
+    fn emitCursorEvent(self: *const CopyCaptureSession, ev: CursorEvent) void {
+        if (self.cursor_sink) |sink| sink.on_event(sink.ctx, ev);
+    }
+
     pub fn deinit(self: *CopyCaptureSession) void {
+        self.detachCursorSink();
         if (self.session) |s| c.ext_image_copy_capture_session_v1_destroy(s);
         if (self.source) |src| c.ext_image_capture_source_v1_destroy(src);
+        if (self.seat) |st| c.wl_seat_destroy(st);
         if (self.dmabuf) |d| c.zwp_linux_dmabuf_v1_destroy(d);
         if (self.source_mgr) |sm| c.ext_output_image_capture_source_manager_v1_destroy(sm);
         if (self.capture_mgr) |cm| c.ext_image_copy_capture_manager_v1_destroy(cm);
@@ -490,7 +564,64 @@ fn registryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface: [*c
         }
         return;
     }
+    if (std.mem.eql(u8, span, "wl_seat") and self.seat == null) {
+        if (c.wl_registry_bind(reg, name, &c.wl_seat_interface, 1)) |raw_seat| {
+            const seat: *c.wl_seat = @ptrCast(raw_seat);
+            self.seat = seat;
+            _ = c.wl_seat_add_listener(seat, &seat_listener, self);
+        }
+        return;
+    }
 }
+
+fn seatCapabilities(data: ?*anyopaque, seat: ?*c.wl_seat, caps: u32) callconv(.c) void {
+    _ = seat;
+    const self: *CopyCaptureSession = @ptrCast(@alignCast(data));
+    self.seat_capabilities_seen = true;
+    self.seat_has_pointer = (caps & c.WL_SEAT_CAPABILITY_POINTER) != 0;
+}
+
+fn seatName(data: ?*anyopaque, seat: ?*c.wl_seat, name: [*c]const u8) callconv(.c) void {
+    _ = data;
+    _ = seat;
+    _ = name;
+}
+
+const seat_listener = c.wl_seat_listener{
+    .capabilities = seatCapabilities,
+    .name = seatName,
+};
+
+fn cursorEnter(data: ?*anyopaque, cs: ?*c.ext_image_copy_capture_cursor_session_v1) callconv(.c) void {
+    _ = cs;
+    const self: *CopyCaptureSession = @ptrCast(@alignCast(data));
+    self.emitCursorEvent(.{ .kind = .enter, .time_ns = common.clock.monotonicNs() });
+}
+
+fn cursorLeave(data: ?*anyopaque, cs: ?*c.ext_image_copy_capture_cursor_session_v1) callconv(.c) void {
+    _ = cs;
+    const self: *CopyCaptureSession = @ptrCast(@alignCast(data));
+    self.emitCursorEvent(.{ .kind = .leave, .time_ns = common.clock.monotonicNs() });
+}
+
+fn cursorPosition(data: ?*anyopaque, cs: ?*c.ext_image_copy_capture_cursor_session_v1, x: i32, y: i32) callconv(.c) void {
+    _ = cs;
+    const self: *CopyCaptureSession = @ptrCast(@alignCast(data));
+    self.emitCursorEvent(.{ .kind = .move, .time_ns = common.clock.monotonicNs(), .x = x, .y = y });
+}
+
+fn cursorHotspot(data: ?*anyopaque, cs: ?*c.ext_image_copy_capture_cursor_session_v1, x: i32, y: i32) callconv(.c) void {
+    _ = cs;
+    const self: *CopyCaptureSession = @ptrCast(@alignCast(data));
+    self.emitCursorEvent(.{ .kind = .hotspot, .time_ns = common.clock.monotonicNs(), .x = x, .y = y });
+}
+
+const cursor_session_listener = c.ext_image_copy_capture_cursor_session_v1_listener{
+    .enter = cursorEnter,
+    .leave = cursorLeave,
+    .position = cursorPosition,
+    .hotspot = cursorHotspot,
+};
 
 fn registryGlobalRemove(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32) callconv(.c) void {
     _ = data;
@@ -651,6 +782,48 @@ const frame_listener = c.ext_image_copy_capture_frame_v1_listener{
     .ready = frameReady,
     .failed = frameFailed,
 };
+
+test "cursor session trampolines forward enter, move, hotspot, leave and respect seat capability" {
+    const Log = struct {
+        events: [4]CursorEvent = undefined,
+        count: usize = 0,
+        fn onEvent(ctx: ?*anyopaque, ev: CursorEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.events[self.count] = ev;
+            self.count += 1;
+        }
+    };
+
+    var sess = CopyCaptureSession{};
+    // Safe no-op without attached sink
+    cursorEnter(&sess, null);
+    cursorPosition(&sess, null, 10, 20);
+    try std.testing.expect(!sess.attachCursorSink(.{ .ctx = null, .on_event = Log.onEvent }));
+
+    seatCapabilities(&sess, null, c.WL_SEAT_CAPABILITY_KEYBOARD);
+    try std.testing.expect(sess.seat_capabilities_seen);
+    try std.testing.expect(!sess.seat_has_pointer);
+    seatCapabilities(&sess, null, c.WL_SEAT_CAPABILITY_POINTER);
+    try std.testing.expect(sess.seat_has_pointer);
+
+    var log = Log{};
+    sess.cursor_sink = .{ .ctx = &log, .on_event = Log.onEvent };
+    cursorEnter(&sess, null);
+    cursorPosition(&sess, null, 640, 360);
+    cursorHotspot(&sess, null, 4, 8);
+    cursorLeave(&sess, null);
+
+    try std.testing.expectEqual(@as(usize, 4), log.count);
+    try std.testing.expectEqual(CursorEventKind.enter, log.events[0].kind);
+    try std.testing.expectEqual(CursorEventKind.move, log.events[1].kind);
+    try std.testing.expectEqual(@as(i32, 640), log.events[1].x);
+    try std.testing.expectEqual(@as(i32, 360), log.events[1].y);
+    try std.testing.expect(log.events[1].time_ns > 0);
+    try std.testing.expectEqual(CursorEventKind.hotspot, log.events[2].kind);
+    try std.testing.expectEqual(@as(i32, 4), log.events[2].x);
+    try std.testing.expectEqual(@as(i32, 8), log.events[2].y);
+    try std.testing.expectEqual(CursorEventKind.leave, log.events[3].kind);
+}
 
 test "probeRegistryGlobal classifies capture, dmabuf, and toplevel globals" {
     var caps = WaylandCapabilities{};
