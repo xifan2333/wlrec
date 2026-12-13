@@ -28,7 +28,7 @@ pub const RecordOptions = struct {
     audio_bitrate: u32 = audio.default_bitrate_bps,
     duration_secs: u64 = 0,
     paint_cursors: bool = true,
-    telemetry_path: ?[]const u8 = null,
+    track_path: ?[]const u8 = null,
 
     pub fn outputs(self: *const RecordOptions) []const []const u8 {
         if (self.output_count == 0) return &default_outputs;
@@ -99,7 +99,7 @@ fn setDuration(opts: *RecordOptions, val: []const u8) CliError!void {
 
 fn setTrack(opts: *RecordOptions, val: []const u8) CliError!void {
     if (val.len == 0) return error.MissingOptionValue;
-    opts.telemetry_path = val;
+    opts.track_path = val;
 }
 
 fn setAudio(opts: *RecordOptions, val: []const u8) CliError!void {
@@ -443,12 +443,12 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
     const trk_args = [_][]const u8{ "wlrec", "record", "--no-cursor", "--track", "/tmp/cursor.jsonl" };
     const trk_opts = try parseFromSlice(&trk_args);
     try std.testing.expectEqual(false, trk_opts.record.paint_cursors);
-    try std.testing.expectEqualStrings("/tmp/cursor.jsonl", trk_opts.record.telemetry_path.?);
+    try std.testing.expectEqualStrings("/tmp/cursor.jsonl", trk_opts.record.track_path.?);
 
     const trk_eq = [_][]const u8{ "wlrec", "record", "--track=/tmp/c2.jsonl" };
     const trk_eq_opts = try parseFromSlice(&trk_eq);
     try std.testing.expectEqual(true, trk_eq_opts.record.paint_cursors);
-    try std.testing.expectEqualStrings("/tmp/c2.jsonl", trk_eq_opts.record.telemetry_path.?);
+    try std.testing.expectEqualStrings("/tmp/c2.jsonl", trk_eq_opts.record.track_path.?);
 
     const trk_empty = [_][]const u8{ "wlrec", "record", "--track=" };
     try std.testing.expectError(error.MissingOptionValue, parseFromSlice(&trk_empty));

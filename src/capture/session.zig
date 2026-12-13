@@ -226,16 +226,6 @@ pub const CopyCaptureSession = struct {
         return self.initWithOptions(allocator, wayland_display, .{});
     }
 
-    /// Initialize the capture session on an optional named output with default options.
-    pub fn initWithOutput(
-        self: *CopyCaptureSession,
-        allocator: std.mem.Allocator,
-        wayland_display: ?[*:0]const u8,
-        target_output_name: ?[]const u8,
-    ) CaptureError!void {
-        return self.initWithOptions(allocator, wayland_display, .{ .output_name = target_output_name });
-    }
-
     fn pickOutput(outputs: *OutputEnumState, target_name: ?[]const u8) CaptureError!*c.wl_output {
         var matched: ?*c.wl_output = null;
         for (outputs.slots[0..outputs.count]) |*slot| {
