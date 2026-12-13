@@ -66,6 +66,7 @@ Relative paths under `sources` resolve against the directory containing `project
 Both `studio/` and `renderer/` evaluate every frame purely as a function of output timestamp `t_out_ms`:
 
 ### 3.1 Output-to-Source Time Mapping (`clips`)
+- Every clip must satisfy `end_ms > start_ms` (invalid/empty clips are rejected at load time).
 - If `clips` is omitted or empty, treat it as a single clip `[{ start_ms: 0, end_ms: source_duration_ms }]`.
 - Total output duration is `sum(clip.end_ms - clip.start_ms)`.
 - Walk clips in order accumulating `acc`: the clip where `t_out_ms < acc + len` maps to `t_src_ms = clip.start_ms + (t_out_ms - acc)`.
@@ -77,16 +78,19 @@ Both `studio/` and `renderer/` evaluate every frame purely as a function of outp
 
 ### 3.3 Smoothed Cursor (`u_cursor`)
 - Parse `move` (`t_ms`, `x`, `y`), `enter`, and `leave` events from `sources.track`.
-- Sample piecewise-constant raw position and visibility at `t_src_ms`.
-- When `cursor.smooth_ms > 0`, apply causal exponential smoothing over ordered move samples: `alpha = 1 - exp(-dt_ms / smooth_ms)`.
+- Track visibility from `enter`/`leave` events up to `t_src_ms` (initial `move` implies visible if no prior `enter` was seen).
+- When `cursor.smooth_ms > 0`: walk ordered `move` samples with `t_ms <= t_src_ms`, updating `pos += (sample - pos) * (1 - exp(-dt_ms / smooth_ms))`, then apply one **final settle step** over `dt_tail = max(0, t_src_ms - last_move.t_ms)` toward `last_move` so stationary cursors settle smoothly despite deduplicated telemetry events.
+- When `cursor.smooth_ms == 0`, use the latest raw `move` sample at or before `t_src_ms`.
 - When `!cursor.enabled`, no track is loaded, or cursor is outside (`leave`), pass `u_cursor = (0, 0, 0)` (`radius_px <= 0` disables drawing).
 
-### 3.4 Zoom Evaluation (`u_zoom`)
-- Zoom intervals are anchored in **source milliseconds** (`t_src_ms`) so trimming earlier clips does not desync later zooms.
-- For each zoom with `start_ms <= t_src_ms <= end_ms` and effective `tr = min(transition_ms, (end_ms - start_ms) / 2)`:
-  - Compute normalized ramp `p` (`0..1`) over `[start_ms, start_ms + tr]` (ease in) and `[end_ms - tr, end_ms]` (ease out), `1.0` in between.
+### 3.4 Zoom Evaluation (`u_zoom` `vec3(scale, cx, cy)`)
+- Every zoom interval must satisfy `end_ms > start_ms`. Zooms are anchored in **source milliseconds** (`t_src_ms`) so trimming earlier clips does not desync later zooms.
+- For each active zoom with `start_ms <= t_src_ms <= end_ms` and effective `tr = min(transition_ms, (end_ms - start_ms) / 2)`:
+  - If `tr <= 0`, `p = 1.0`.
+  - Otherwise `p = clamp((t_src_ms - start_ms) / tr, 0, 1)` on entry and `p = clamp((end_ms - t_src_ms) / tr, 0, 1)` on exit (`min` of both ramps).
   - Ease with cubic smoothstep `e = p * p * (3 - 2 * p)`.
-  - Effective scale `1 + (zoom.scale - 1) * e`.
+  - Effective scale `s = 1 + (zoom.scale - 1) * e`.
+- If multiple zooms overlap at `t_src_ms`, the zoom with the **largest effective scale `s`** wins (tie-broken by the later array index).
 - Focus point `(cx, cy)` uses `(zoom.x, zoom.y)` when both are non-null, otherwise follows the smoothed cursor position (falling back to `(0.5, 0.5)` when unavailable).
 
 ---
