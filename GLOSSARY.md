@@ -72,14 +72,16 @@ Unified packet output boundary supporting local container files (`.mp4`, `.mkv`,
 ### TelemetryEvent
 
 One JSONL record written to the sidecar stream (`--telemetry`), normalized to capture-source
-coordinates `[0.0, 1.0]` with `t_ms` aligned to `VfrClock` zero:
-- Kinds: `move`, `down`, `up`, `scroll`, `key`, `stop`
+coordinates `[0.0, 1.0]` with `t_ms` (millisecond offset) aligned to `VfrClock` zero:
+- Kinds (protocol-native via `ext_image_copy_capture_cursor_session_v1`): `meta`, `enter`, `leave`,
+  `move` (`x`/`y` normalized + `px`/`py` buffer pixels), `hotspot` (`hx`/`hy`), `stop`.
 - Used downstream for Recorderly-style automated zoom, keyframe, and cursor-follow post-editing.
 
-### PointerSource
+### CursorSink
 
-Independent pointer/input collector (compositor seat/cursor or `libinput`) feeding `TelemetryEvent`
-records through a bounded lock-free queue without touching the video capture or VAAPI hot path.
+Non-owning callback boundary on `CopyCaptureSession` receiving `ext_image_copy_capture_cursor_session_v1`
+events on the existing Wayland dispatch loop without extra privileges or touching the DMA-BUF / VAAPI
+video hot path.
 
 ---
 
