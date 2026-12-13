@@ -60,7 +60,9 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Discovery is provided by `wlrec audio list` (human-readable table by default, structured with `--json`).
 
 ### Capture Source Selection (`--source`)
-- `--source <spec>` selects what to capture using explicit identifiers (e.g., `output:<name>`, `window:<id>`), discovered via `wlrec source list`.
+- `--source <spec>` selects what to capture using explicit identifiers discovered via `wlrec source list [--json]`:
+  - `output:<name>` — capture a named Wayland output (via `ext-output-image-capture-source-manager-v1`).
+  - `window:<id>` — capture a single foreign toplevel window by its 32-char identifier (via `ext-foreign-toplevel-list-v1` + `ext-foreign-toplevel-image-capture-source-manager-v1`).
 - Omitting `--source` captures the default output.
 
 ### Video Codecs (`--codec`)
