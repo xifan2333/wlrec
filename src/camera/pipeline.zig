@@ -13,10 +13,14 @@ pub const CameraPipelineError = error{
     VaapiDeviceInitFailed,
     DecoderInitFailed,
     FilterInitFailed,
+    FilterProcessFailed,
     EncoderInitFailed,
+    EncodeDrainFailed,
     MuxInitFailed,
     ThreadSpawnFailed,
 } || v4l2.V4l2Error || common.EventFdError || common.RateControlError;
+
+const StageInitError = CameraPipelineError || encode.EncoderError || mux.MuxError;
 
 pub const CameraTrackSpec = struct {
     device: []const u8,
@@ -130,7 +134,7 @@ const SwToVaapiFilter = struct {
         const flt = c.avfilter_get_by_name(filter_name) orelse return CameraPipelineError.FilterInitFailed;
         const ctx = c.avfilter_graph_alloc_filter(graph, flt, inst_name) orelse return CameraPipelineError.FilterInitFailed;
         if (hw_dev) |dev| {
-            ctx.*.hw_device_ctx = c.av_buffer_ref(dev);
+            ctx.*.hw_device_ctx = c.av_buffer_ref(dev) orelse return CameraPipelineError.OutOfMemory;
         }
         if (c.avfilter_init_str(ctx, args) < 0) return CameraPipelineError.FilterInitFailed;
         return ctx;
@@ -204,13 +208,13 @@ const SwToVaapiFilter = struct {
     fn upload(self: *SwToVaapiFilter, sw_frame: *c.AVFrame, pts_ms: i64) CameraPipelineError!encode.FilteredFrame {
         sw_frame.*.pts = pts_ms;
         if (c.av_buffersrc_add_frame_flags(self.in_ctx, sw_frame, c.AV_BUFFERSRC_FLAG_KEEP_REF) < 0) {
-            return CameraPipelineError.FilterInitFailed;
+            return CameraPipelineError.FilterProcessFailed;
         }
         var out_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return CameraPipelineError.OutOfMemory;
         errdefer c.av_frame_free(&out_frame);
 
         if (c.av_buffersink_get_frame(self.out_ctx, out_frame.?) < 0) {
-            return CameraPipelineError.FilterInitFailed;
+            return CameraPipelineError.FilterProcessFailed;
         }
         return .{ .raw_frame = out_frame.? };
     }
@@ -372,7 +376,7 @@ pub const CameraPipeline = struct {
         self: *CameraPipeline,
         sw_frame: *c.AVFrame,
         pts_ms: i64,
-    ) anyerror!EncodeStage {
+    ) StageInitError!EncodeStage {
         var filter = try SwToVaapiFilter.init(self.hw_device_ctx, sw_frame);
         errdefer filter.deinit();
 
@@ -393,7 +397,7 @@ pub const CameraPipeline = struct {
 
         try self.sink.openStreams(encoder.codec_ctx, null);
         try encoder.sendFrame(&first_hw);
-        if (!self.drainEncoder(&encoder)) return CameraPipelineError.MuxInitFailed;
+        if (!self.drainEncoder(&encoder)) return CameraPipelineError.EncodeDrainFailed;
 
         return .{ .filter = filter, .encoder = encoder };
     }
