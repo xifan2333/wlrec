@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config wayland-protocols libwayland-dev libwayland-bin \
             libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev \
-            libpulse-dev libdrm-dev libva-dev ffmpeg
+            libpulse-dev libdrm-dev libva-dev libgbm-dev libegl-dev libgles-dev ffmpeg
 
       - uses: jdx/mise-action@v3
 
@@ -63,6 +63,9 @@ jobs:
           else
             echo "No build.zig yet; skipping zig fmt"
           fi
+          if [ -f renderer/build.zig ]; then
+            zig fmt --check renderer/build.zig renderer/src
+          fi
 
       - name: Build and run unit tests
         run: |
@@ -71,4 +74,7 @@ jobs:
             zig build test
           else
             echo "No build.zig yet; skipping zig build/test"
+          fi
+          if [ -f renderer/build.zig ]; then
+            (cd renderer && zig build && zig build test)
           fi
