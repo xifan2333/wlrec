@@ -10,6 +10,7 @@ pub const V4l2Capture = v4l2.V4l2Capture;
 pub const listCameras = v4l2.listCameras;
 
 pub const CameraPipelineError = pipeline.CameraPipelineError;
+pub const CameraTrackSpec = pipeline.CameraTrackSpec;
 pub const CameraConfig = pipeline.CameraConfig;
 pub const CameraStats = pipeline.CameraStats;
 pub const CameraTimestampAligner = pipeline.CameraTimestampAligner;

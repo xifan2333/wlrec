@@ -37,8 +37,7 @@ pub const RecordConfig = struct {
     audio_bitrate: u32 = audio.default_bitrate_bps,
     paint_cursors: bool = true,
     track_path: ?[]const u8 = null,
-    camera_device: ?[]const u8 = null,
-    camera_output: ?[]const u8 = null,
+    camera: ?camera.CameraTrackSpec = null,
     max_frames: ?u64 = null,
     duration_secs: u64 = 0,
     stop_fd: ?std.posix.fd_t = null,
@@ -178,12 +177,10 @@ fn initCameraPipelineIfEnabled(
     allocator: std.mem.Allocator,
     config: RecordConfig,
 ) !?*camera.CameraPipeline {
-    if (config.camera_device == null and config.camera_output == null) return null;
-    const dev = config.camera_device orelse return error.CameraInitFailed;
-    const out = config.camera_output orelse return error.CameraInitFailed;
+    const cam = config.camera orelse return null;
     const cp = camera.CameraPipeline.init(allocator, .{
-        .device_path = dev,
-        .output_path = out,
+        .device_path = cam.device,
+        .output_path = cam.output,
         .drm_device_path = config.device_path,
         .rate_control = common.RateControlProfile.cqp(config.qp),
     }) catch |err| return mapCameraError(err);
@@ -732,18 +729,13 @@ test "RecordStats default values and rate control selection" {
 
     try std.testing.expect(try initCameraPipelineIfEnabled(std.testing.allocator, .{ .output_paths = &.{"out.mp4"} }) == null);
     try std.testing.expectError(
-        RecordError.CameraInitFailed,
-        initCameraPipelineIfEnabled(std.testing.allocator, .{
-            .output_paths = &.{"out.mp4"},
-            .camera_device = "/dev/video0",
-        }),
-    );
-    try std.testing.expectError(
         RecordError.UnsupportedTarget,
         initCameraPipelineIfEnabled(std.testing.allocator, .{
             .output_paths = &.{"out.mp4"},
-            .camera_device = "/dev/video_wlrec_nonexistent",
-            .camera_output = "rtmp://127.0.0.1/live/cam",
+            .camera = .{
+                .device = "/dev/video_wlrec_nonexistent",
+                .output = "rtmp://127.0.0.1/live/cam",
+            },
         }),
     );
 

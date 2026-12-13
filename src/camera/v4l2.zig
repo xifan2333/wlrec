@@ -471,23 +471,27 @@ pub const V4l2Capture = struct {
         @memcpy(path_buf[0..device_path.len], device_path);
         path_buf[device_path.len] = 0;
 
-        const fd = try openVideoDevice(path_buf[0..device_path.len :0]);
-        errdefer _ = c.close(fd);
+        var raw_fd = try openVideoDevice(path_buf[0..device_path.len :0]);
+        errdefer if (raw_fd >= 0) {
+            _ = c.close(raw_fd);
+        };
 
         var cap: c.v4l2_capability = std.mem.zeroes(c.v4l2_capability);
-        if (xioctl(fd, @intCast(c.VIDIOC_QUERYCAP), &cap) != .SUCCESS) return V4l2Error.NotCaptureDevice;
+        if (xioctl(raw_fd, @intCast(c.VIDIOC_QUERYCAP), &cap) != .SUCCESS) return V4l2Error.NotCaptureDevice;
         if (!isCaptureCapabilities(effectiveCapabilities(&cap))) return V4l2Error.NotCaptureDevice;
 
-        const preferred = negotiatePreferredMode(fd) orelse return V4l2Error.UnsupportedFormat;
-        const actual = try applyFormat(fd, preferred);
+        const preferred = negotiatePreferredMode(raw_fd) orelse return V4l2Error.UnsupportedFormat;
+        const actual = try applyFormat(raw_fd, preferred);
 
         var self = V4l2Capture{
-            .fd = fd,
+            .fd = raw_fd,
             .pixel_format = actual.pixel_format,
             .width = actual.width,
             .height = actual.height,
             .fps = actual.fps,
         };
+        // Ownership transferred to `self`; disarm raw fd cleanup to prevent double-close.
+        raw_fd = -1;
         errdefer self.deinit();
 
         try self.mapAndQueueBuffers();

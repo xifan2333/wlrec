@@ -2,6 +2,7 @@ const std = @import("std");
 const common = @import("../common/lib.zig");
 const capture = @import("../capture/lib.zig");
 const audio = @import("../audio/lib.zig");
+const camera = @import("../camera/lib.zig");
 
 pub const Subcommand = enum {
     doctor,
@@ -41,6 +42,12 @@ pub const RecordOptions = struct {
 
     pub fn audioSources(self: *const RecordOptions) []const []const u8 {
         return self.audio_sources[0..self.audio_source_count];
+    }
+
+    pub fn cameraTrack(self: *const RecordOptions) ?camera.CameraTrackSpec {
+        const dev = self.camera_device orelse return null;
+        const out = self.camera_output orelse return null;
+        return .{ .device = dev, .output = out };
     }
 };
 
@@ -250,20 +257,46 @@ fn parseRecordCommand(rest: []const []const u8) !CliOptions {
     return opts;
 }
 
+const CommandHandler = *const fn ([]const []const u8) CliError!CliOptions;
+
+fn parseHelpCommand(_: []const []const u8) CliError!CliOptions {
+    return .{ .subcommand = .help };
+}
+
+fn parseVersionCommand(_: []const []const u8) CliError!CliOptions {
+    return .{ .subcommand = .version };
+}
+
+fn parseAudioCommand(rest: []const []const u8) CliError!CliOptions {
+    return parseListResourceCommand(.audio_list, rest);
+}
+
+fn parseCameraCommand(rest: []const []const u8) CliError!CliOptions {
+    return parseListResourceCommand(.camera_list, rest);
+}
+
+fn parseSourceCommand(rest: []const []const u8) CliError!CliOptions {
+    return parseListResourceCommand(.source_list, rest);
+}
+
+const command_map = std.StaticStringMap(CommandHandler).initComptime(.{
+    .{ "-h", parseHelpCommand },
+    .{ "--help", parseHelpCommand },
+    .{ "help", parseHelpCommand },
+    .{ "-v", parseVersionCommand },
+    .{ "--version", parseVersionCommand },
+    .{ "version", parseVersionCommand },
+    .{ "doctor", parseDoctorCommand },
+    .{ "audio", parseAudioCommand },
+    .{ "camera", parseCameraCommand },
+    .{ "source", parseSourceCommand },
+    .{ "record", parseRecordCommand },
+});
+
 pub fn parseFromSlice(args: []const []const u8) !CliOptions {
     if (args.len <= 1) return CliOptions{ .subcommand = .help };
-
-    const first = args[1];
-    if (isHelpFlag(first) or std.mem.eql(u8, first, "help")) return CliOptions{ .subcommand = .help };
-    if (std.mem.eql(u8, first, "-v") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "version")) {
-        return CliOptions{ .subcommand = .version };
-    }
-    if (std.mem.eql(u8, first, "doctor")) return parseDoctorCommand(args[2..]);
-    if (std.mem.eql(u8, first, "audio")) return parseListResourceCommand(.audio_list, args[2..]);
-    if (std.mem.eql(u8, first, "camera")) return parseListResourceCommand(.camera_list, args[2..]);
-    if (std.mem.eql(u8, first, "source")) return parseListResourceCommand(.source_list, args[2..]);
-    if (std.mem.eql(u8, first, "record")) return parseRecordCommand(args[2..]);
-    return error.UnknownSubcommand;
+    const handler = command_map.get(args[1]) orelse return error.UnknownSubcommand;
+    return handler(args[2..]);
 }
 
 pub fn printUsage(writer: anytype) !void {

@@ -24,8 +24,8 @@ fn printRecordOptionalBanner(rec_opts: cli.args.RecordOptions, stdout: anytype) 
         try printStringList(audio_srcs, stdout);
         try stdout.print(" @ {} bps", .{rec_opts.audio_bitrate});
     }
-    if (rec_opts.camera_device) |cdev| {
-        try stdout.print(", camera: {s} -> {s}", .{ cdev, rec_opts.camera_output orelse "" });
+    if (rec_opts.cameraTrack()) |cam| {
+        try stdout.print(", camera: {s} -> {s}", .{ cam.device, cam.output });
     }
     if (rec_opts.track_path) |tpath| {
         try stdout.print(", track: {s}", .{tpath});
@@ -54,7 +54,7 @@ fn printRecordStartBanner(rec_opts: cli.args.RecordOptions, device_path: []const
 }
 
 fn printCameraSummary(rec_opts: cli.args.RecordOptions, stats: record.engine.RecordStats, stdout: anytype) !void {
-    if (rec_opts.camera_device == null) return;
+    if (rec_opts.cameraTrack() == null) return;
     try stdout.print(", camera: {} frames captured, {} encoded", .{
         stats.camera_frames_captured,
         stats.camera_frames_encoded,
@@ -131,8 +131,7 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
         .audio_bitrate = rec_opts.audio_bitrate,
         .paint_cursors = rec_opts.paint_cursors,
         .track_path = rec_opts.track_path,
-        .camera_device = rec_opts.camera_device,
-        .camera_output = rec_opts.camera_output,
+        .camera = rec_opts.cameraTrack(),
         .duration_secs = rec_opts.duration_secs,
         .stop_fd = sig_guard.fd,
     };

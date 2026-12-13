@@ -18,6 +18,11 @@ pub const CameraPipelineError = error{
     ThreadSpawnFailed,
 } || v4l2.V4l2Error || common.EventFdError || common.RateControlError;
 
+pub const CameraTrackSpec = struct {
+    device: []const u8,
+    output: []const u8,
+};
+
 pub const CameraConfig = struct {
     device_path: []const u8,
     output_path: []const u8,
@@ -367,44 +372,28 @@ pub const CameraPipeline = struct {
         self: *CameraPipeline,
         sw_frame: *c.AVFrame,
         pts_ms: i64,
-    ) ?EncodeStage {
-        var filter = SwToVaapiFilter.init(self.hw_device_ctx, sw_frame) catch |err| {
-            std.log.warn("camera: filter init failed: {s}", .{@errorName(err)});
-            return null;
-        };
+    ) anyerror!EncodeStage {
+        var filter = try SwToVaapiFilter.init(self.hw_device_ctx, sw_frame);
         errdefer filter.deinit();
 
-        var first_hw = filter.upload(sw_frame, pts_ms) catch |err| {
-            std.log.warn("camera: initial hwupload failed: {s}", .{@errorName(err)});
-            return null;
-        };
+        var first_hw = try filter.upload(sw_frame, pts_ms);
         defer first_hw.deinit();
 
         const width: u32 = @intCast(sw_frame.*.width);
         const height: u32 = @intCast(sw_frame.*.height);
-        var encoder = encode.VaapiEncoder.initFromFilteredFrame(
+        var encoder = try encode.VaapiEncoder.initFromFilteredFrame(
             width,
             height,
             &first_hw,
             self.rate_control,
             self.capture.fps,
             self.sink.needsGlobalHeader(),
-        ) catch |err| {
-            std.log.warn("camera: VAAPI encoder init failed: {s}", .{@errorName(err)});
-            return null;
-        };
+        );
         errdefer encoder.deinit();
 
-        self.sink.openStreams(encoder.codec_ctx, null) catch |err| {
-            std.log.warn("camera: mux open failed: {s}", .{@errorName(err)});
-            return null;
-        };
-
-        encoder.sendFrame(&first_hw) catch |err| {
-            std.log.warn("camera: encoder send failed: {s}", .{@errorName(err)});
-            return null;
-        };
-        if (!self.drainEncoder(&encoder)) return null;
+        try self.sink.openStreams(encoder.codec_ctx, null);
+        try encoder.sendFrame(&first_hw);
+        if (!self.drainEncoder(&encoder)) return CameraPipelineError.MuxInitFailed;
 
         return .{ .filter = filter, .encoder = encoder };
     }
@@ -433,7 +422,10 @@ pub const CameraPipeline = struct {
             return self.drainEncoder(&stage.encoder);
         }
 
-        stage_slot.* = self.initStageAndFirstFrame(sw_frame, pts_ms) orelse return false;
+        stage_slot.* = self.initStageAndFirstFrame(sw_frame, pts_ms) catch |err| {
+            std.log.warn("camera: encode stage init failed: {s}", .{@errorName(err)});
+            return false;
+        };
         return true;
     }
 
