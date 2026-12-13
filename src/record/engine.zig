@@ -443,15 +443,15 @@ fn initTelemetryIfEnabled(allocator: std.mem.Allocator, config: RecordConfig) !?
 
 fn attachTelemetryToSession(
     session: *capture.CopyCaptureSession,
-    maybe_telemetry: *?telemetry.TelemetryWriter,
+    tw: *telemetry.TelemetryWriter,
+    origin_ns: ?u64,
     fps: u32,
-) ?*telemetry.TelemetryWriter {
-    const tw = if (maybe_telemetry.*) |*writer| writer else return null;
+) void {
+    if (origin_ns) |ns| tw.setOriginNs(ns);
     tw.setDimensions(session.width, session.height, fps);
     if (!session.attachCursorSink(.{ .ctx = tw, .on_event = onCursorTelemetry })) {
         std.log.warn("telemetry: compositor seat exposes no pointer; cursor trajectory unavailable", .{});
     }
-    return tw;
 }
 
 fn runSessionPipeline(
@@ -489,9 +489,9 @@ fn runSessionPipeline(
 
     if (clock.start_ns) |ns| {
         if (maybe_audio) |ap| ap.setSessionStartNs(ns);
-        if (maybe_telemetry) |tw| tw.setOriginNs(ns);
     }
-    if (maybe_telemetry) |tw| tw.setDimensions(session.width, session.height, config.fps);
+    // Anchor telemetry origin to VfrClock start before attaching cursor session so t_ms is strictly monotonic.
+    if (maybe_telemetry) |tw| attachTelemetryToSession(session, tw, clock.start_ns, config.fps);
 
     {
         var first_out = init_res.first_out;
@@ -517,6 +517,17 @@ fn runSessionPipeline(
     try driveSession(&pipeline, clock, &config, deadline_ms, stats);
 }
 
+fn finishTelemetry(
+    session: *capture.CopyCaptureSession,
+    maybe_telemetry: *?telemetry.TelemetryWriter,
+    stats: *RecordStats,
+) void {
+    const tw = if (maybe_telemetry.*) |*writer| writer else return;
+    session.detachCursorSink();
+    tw.finish(common.clock.monotonicNs());
+    stats.telemetry_events = tw.events_written;
+}
+
 /// Run end-to-end zero-copy screen recording session.
 pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordStats {
     var stats = RecordStats{};
@@ -539,8 +550,6 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
         return error.WaylandConnectFailed;
     };
     defer session.deinit();
-
-    const telemetry_ptr = attachTelemetryToSession(&session, &maybe_telemetry, config.fps);
 
     var device = encode.VaapiDevice.init(
         allocator,
@@ -568,15 +577,10 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
         &clock,
         &sink,
         maybe_audio,
-        telemetry_ptr,
+        if (maybe_telemetry) |*tw| tw else null,
         &stats,
     );
-
-    if (telemetry_ptr) |tw| {
-        session.detachCursorSink();
-        tw.finish(common.clock.monotonicNs());
-        stats.telemetry_events = tw.events_written;
-    }
+    finishTelemetry(&session, &maybe_telemetry, &stats);
 
     return stats;
 }

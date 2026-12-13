@@ -84,6 +84,11 @@ fn writeAllFd(fd: std.posix.fd_t, data: []const u8) bool {
     return true;
 }
 
+const Point = struct {
+    x: i32,
+    y: i32,
+};
+
 /// Exclusive OwningHandle for writing normalized JSONL cursor telemetry records to a sidecar file.
 pub const TelemetryWriter = struct {
     fd: std.posix.fd_t = -1,
@@ -93,6 +98,8 @@ pub const TelemetryWriter = struct {
     events_written: u64 = 0,
     write_failed: bool = false,
     finished: bool = false,
+    last_move: ?Point = null,
+    last_hotspot: ?Point = null,
     buf_len: usize = 0,
     buf: [4096]u8 = undefined,
 
@@ -135,9 +142,36 @@ pub const TelemetryWriter = struct {
         self.appendBytes(fbs.buffered());
     }
 
+    fn isDuplicateCursorEvent(self: *TelemetryWriter, ev: RawCursorEvent) bool {
+        const pt = Point{ .x = ev.x, .y = ev.y };
+        switch (ev.kind) {
+            .enter => return false,
+            .leave => {
+                self.last_move = null;
+                self.last_hotspot = null;
+                return false;
+            },
+            .move => {
+                if (self.last_move) |prev| {
+                    if (prev.x == pt.x and prev.y == pt.y) return true;
+                }
+                self.last_move = pt;
+                return false;
+            },
+            .hotspot => {
+                if (self.last_hotspot) |prev| {
+                    if (prev.x == pt.x and prev.y == pt.y) return true;
+                }
+                self.last_hotspot = pt;
+                return false;
+            },
+        }
+    }
+
     /// Format and buffer one protocol cursor event without blocking or aborting the recording loop.
     pub fn recordCursor(self: *TelemetryWriter, ev: RawCursorEvent) void {
         if (self.fd < 0 or self.write_failed) return;
+        if (self.isDuplicateCursorEvent(ev)) return;
         var line_buf: [256]u8 = undefined;
         var fbs = std.Io.Writer.fixed(&line_buf);
         formatCursorEvent(&fbs, ev, self.origin_ns, self.width, self.height) catch {
@@ -240,10 +274,16 @@ test "TelemetryWriter writes buffered JSONL sidecar to file and flushes on finis
         writer.setDimensions(1280, 720, 30); // duplicate dimensions should not emit a second meta line
         writer.recordCursor(.{ .kind = .enter, .time_ns = origin + 2_000_000 });
         writer.recordCursor(.{ .kind = .move, .time_ns = origin + 10_000_000, .x = 320, .y = 180 });
+        writer.recordCursor(.{ .kind = .move, .time_ns = origin + 11_000_000, .x = 320, .y = 180 }); // duplicate suppressed
+        writer.recordCursor(.{ .kind = .hotspot, .time_ns = origin + 12_000_000, .x = 3, .y = 1 });
+        writer.recordCursor(.{ .kind = .hotspot, .time_ns = origin + 13_000_000, .x = 3, .y = 1 }); // duplicate suppressed
+        writer.recordCursor(.{ .kind = .leave, .time_ns = origin + 15_000_000 });
+        writer.recordCursor(.{ .kind = .enter, .time_ns = origin + 18_000_000 });
+        writer.recordCursor(.{ .kind = .hotspot, .time_ns = origin + 19_000_000, .x = 3, .y = 1 }); // emitted again after leave
         writer.finish(origin + 25_000_000);
 
         try std.testing.expect(!writer.write_failed);
-        try std.testing.expectEqual(@as(u64, 2), writer.events_written);
+        try std.testing.expectEqual(@as(u64, 6), writer.events_written);
     }
 
     const rfd_rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
