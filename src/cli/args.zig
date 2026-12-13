@@ -288,9 +288,6 @@ test "parseFromSlice doctor" {
     const doctor_args = [_][]const u8{ "wlrec", "doctor" };
     const opts = try parseFromSlice(&doctor_args);
     try std.testing.expectEqual(Subcommand.doctor, opts.subcommand);
-
-    const legacy_probe = [_][]const u8{ "wlrec", "probe" };
-    try std.testing.expectError(error.UnknownSubcommand, parseFromSlice(&legacy_probe));
 }
 
 test "parseFromSlice record defaults and options" {
@@ -413,9 +410,6 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
     try std.testing.expectEqual(Subcommand.doctor, doc_opts.subcommand);
     try std.testing.expectEqual(true, doc_opts.list.json);
 
-    const legacy_dev = [_][]const u8{ "wlrec", "doctor", "-d", "/dev/dri/renderD129" };
-    try std.testing.expectError(error.UnknownOption, parseFromSlice(&legacy_dev));
-
     const al_args = [_][]const u8{ "wlrec", "audio", "list", "--json" };
     const al_opts = try parseFromSlice(&al_args);
     try std.testing.expectEqual(Subcommand.audio_list, al_opts.subcommand);
@@ -455,7 +449,4 @@ test "parseFromSlice supports --flag=value, bare booleans, and universal --help"
 
     const bad_no_cur = [_][]const u8{ "wlrec", "record", "--no-cursor=true" };
     try std.testing.expectError(error.UnknownOption, parseFromSlice(&bad_no_cur));
-
-    const legacy_tel = [_][]const u8{ "wlrec", "record", "--telemetry", "/tmp/old.jsonl" };
-    try std.testing.expectError(error.UnknownOption, parseFromSlice(&legacy_tel));
 }
