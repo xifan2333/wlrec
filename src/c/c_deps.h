@@ -26,6 +26,7 @@
 #include <libavutil/pixdesc.h>
 
 #include <drm/drm_fourcc.h>
+#include <linux/videodev2.h>
 #include <pulse/pulseaudio.h>
 #include <va/va.h>
 #include <va/va_drm.h>
@@ -35,6 +36,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>

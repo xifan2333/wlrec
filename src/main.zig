@@ -4,6 +4,7 @@ pub const common = @import("common/lib.zig");
 pub const capture = @import("capture/lib.zig");
 pub const encode = @import("encode/lib.zig");
 pub const audio = @import("audio/lib.zig");
+pub const camera = @import("camera/lib.zig");
 pub const mux = @import("mux/lib.zig");
 pub const telemetry = @import("telemetry/lib.zig");
 pub const record = @import("record/lib.zig");
