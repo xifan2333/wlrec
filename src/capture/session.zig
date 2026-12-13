@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 const dmabuf_mod = @import("dmabuf.zig");
+const toplevel_mod = @import("toplevel.zig");
 
 pub const CaptureError = error{
     OutOfMemory,
@@ -128,6 +129,11 @@ pub const WaylandCapabilities = struct {
     source_mgr_ok: bool = false,
     dmabuf_ok: bool = false,
     toplevel_list_ok: bool = false,
+    toplevel_source_mgr_ok: bool = false,
+
+    pub fn windowCaptureOk(self: *const WaylandCapabilities) bool {
+        return self.toplevel_list_ok and self.toplevel_source_mgr_ok;
+    }
 };
 
 pub const CursorEventKind = enum {
@@ -170,7 +176,7 @@ pub fn isSupportedDmabufVersion(ver: u32) bool {
 }
 
 pub const SessionOptions = struct {
-    output_name: ?[]const u8 = null,
+    target: toplevel_mod.CaptureTarget = .default_output,
     paint_cursors: bool = true,
 };
 
@@ -185,6 +191,8 @@ pub const CopyCaptureSession = struct {
     output: ?*c.wl_output = null,
     capture_mgr: ?*c.ext_image_copy_capture_manager_v1 = null,
     source_mgr: ?*c.ext_output_image_capture_source_manager_v1 = null,
+    toplevel_src_mgr: ?*c.ext_foreign_toplevel_image_capture_source_manager_v1 = null,
+    toplevel_handle: ?*c.ext_foreign_toplevel_handle_v1 = null,
     dmabuf: ?*c.zwp_linux_dmabuf_v1 = null,
     seat: ?*c.wl_seat = null,
     pointer: ?*c.wl_pointer = null,
@@ -246,10 +254,20 @@ pub const CopyCaptureSession = struct {
         return matched orelse if (target_name != null) CaptureError.SourceCreationFailed else CaptureError.MissingGlobals;
     }
 
+    fn createCaptureSource(self: *const CopyCaptureSession) CaptureError!*c.ext_image_capture_source_v1 {
+        if (self.toplevel_handle) |h| {
+            const mgr = self.toplevel_src_mgr orelse return CaptureError.MissingGlobals;
+            return c.ext_foreign_toplevel_image_capture_source_manager_v1_create_source(mgr, h) orelse
+                CaptureError.SourceCreationFailed;
+        }
+        const mgr = self.source_mgr orelse return CaptureError.MissingGlobals;
+        const out = self.output orelse return CaptureError.MissingGlobals;
+        return c.ext_output_image_capture_source_manager_v1_create_source(mgr, out) orelse
+            CaptureError.SourceCreationFailed;
+    }
+
     fn startCaptureSession(self: *CopyCaptureSession, dpy: *c.wl_display, paint_cursors: bool) CaptureError!void {
-        const src = c.ext_output_image_capture_source_manager_v1_create_source(self.source_mgr.?, self.output.?) orelse {
-            return CaptureError.SourceCreationFailed;
-        };
+        const src = try self.createCaptureSource();
         self.source = src;
 
         const flags = sessionOptionsBitmask(paint_cursors);
@@ -268,6 +286,34 @@ pub const CopyCaptureSession = struct {
         if (self.constraint_alloc_failed) return CaptureError.OutOfMemory;
     }
 
+    fn resolveCaptureTarget(
+        self: *CopyCaptureSession,
+        dpy: *c.wl_display,
+        bind_ctx: *RegistryBindCtx,
+        target: toplevel_mod.CaptureTarget,
+    ) CaptureError!void {
+        switch (target) {
+            .default_output => {
+                self.output = try pickOutput(&bind_ctx.outputs, null);
+                if (self.source_mgr == null) return CaptureError.MissingGlobals;
+            },
+            .output => |name| {
+                if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
+                self.output = try pickOutput(&bind_ctx.outputs, name);
+                if (self.source_mgr == null) return CaptureError.MissingGlobals;
+            },
+            .window => |window_id| {
+                if (bind_ctx.toplevels.list == null or self.toplevel_src_mgr == null) {
+                    return CaptureError.MissingGlobals;
+                }
+                if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
+                if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
+                self.toplevel_handle = bind_ctx.toplevels.takeMatching(window_id) orelse
+                    return CaptureError.SourceCreationFailed;
+            },
+        }
+    }
+
     /// Initialize the capture session in caller-owned storage in a single `wl_registry` pass.
     pub fn initWithOptions(
         self: *CopyCaptureSession,
@@ -278,29 +324,27 @@ pub const CopyCaptureSession = struct {
         self.* = .{ .allocator = allocator };
         errdefer self.deinit();
 
+        const target = options.target;
+
         const dpy = c.wl_display_connect(wayland_display) orelse return CaptureError.DisplayConnectFailed;
         self.display = dpy;
 
         const reg = c.wl_display_get_registry(dpy) orelse return CaptureError.RegistryFailed;
         defer c.wl_registry_destroy(reg);
 
-        var bind_ctx = RegistryBindCtx{ .session = self };
-        defer for (bind_ctx.outputs.slots[0..bind_ctx.outputs.count]) |slot| {
-            if (slot.proxy) |p| c.wl_output_destroy(p);
-        };
+        var bind_ctx = RegistryBindCtx{ .session = self, .want_window = (target == .window) };
+        defer {
+            for (bind_ctx.outputs.slots[0..bind_ctx.outputs.count]) |slot| {
+                if (slot.proxy) |p| c.wl_output_destroy(p);
+            }
+            bind_ctx.toplevels.deinitUnused();
+        }
 
         _ = c.wl_registry_add_listener(reg, &registry_listener, &bind_ctx);
         if (c.wl_display_roundtrip(dpy) < 0) return CaptureError.DispatchFailed;
-        if (options.output_name != null and c.wl_display_roundtrip(dpy) < 0) {
-            return CaptureError.DispatchFailed;
-        }
+        if (self.capture_mgr == null or self.dmabuf == null) return CaptureError.MissingGlobals;
 
-        self.output = try pickOutput(&bind_ctx.outputs, options.output_name);
-
-        if (self.capture_mgr == null or self.source_mgr == null or self.dmabuf == null) {
-            return CaptureError.MissingGlobals;
-        }
-
+        try self.resolveCaptureTarget(dpy, &bind_ctx, target);
         try self.startCaptureSession(dpy, options.paint_cursors);
     }
 
@@ -359,15 +403,21 @@ pub const CopyCaptureSession = struct {
         if (self.cursor_sink) |sink| sink.on_event(sink.ctx, ev);
     }
 
+    fn destroyTargetObjects(self: *CopyCaptureSession) void {
+        if (self.toplevel_handle) |h| c.ext_foreign_toplevel_handle_v1_destroy(h);
+        if (self.toplevel_src_mgr) |tm| c.ext_foreign_toplevel_image_capture_source_manager_v1_destroy(tm);
+        if (self.source_mgr) |sm| c.ext_output_image_capture_source_manager_v1_destroy(sm);
+        if (self.output) |o| c.wl_output_destroy(o);
+    }
+
     pub fn deinit(self: *CopyCaptureSession) void {
         self.detachCursorSink();
         if (self.session) |s| c.ext_image_copy_capture_session_v1_destroy(s);
         if (self.source) |src| c.ext_image_capture_source_v1_destroy(src);
+        self.destroyTargetObjects();
         if (self.seat) |st| c.wl_seat_destroy(st);
         if (self.dmabuf) |d| c.zwp_linux_dmabuf_v1_destroy(d);
-        if (self.source_mgr) |sm| c.ext_output_image_capture_source_manager_v1_destroy(sm);
         if (self.capture_mgr) |cm| c.ext_image_copy_capture_manager_v1_destroy(cm);
-        if (self.output) |o| c.wl_output_destroy(o);
         if (self.display) |d| c.wl_display_disconnect(d);
         if (self.allocator) |alloc| self.formats.deinit(alloc);
         self.* = .{};
@@ -546,8 +596,36 @@ pub const CopyCaptureSession = struct {
 
 const RegistryBindCtx = struct {
     session: *CopyCaptureSession,
+    want_window: bool = false,
     outputs: OutputEnumState = .{},
+    toplevels: toplevel_mod.ToplevelEnumState = .{},
 };
+
+fn bindTargetGlobal(bind_ctx: *RegistryBindCtx, reg: ?*c.wl_registry, name: u32, span: []const u8, ver: u32) bool {
+    const self = bind_ctx.session;
+    if (!bind_ctx.want_window and std.mem.eql(u8, span, "wl_output")) {
+        bindOutputSlot(&bind_ctx.outputs, reg, name, ver);
+        return true;
+    }
+    if (std.mem.eql(u8, span, "ext_output_image_capture_source_manager_v1")) {
+        self.source_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.ext_output_image_capture_source_manager_v1_interface, 1));
+        return true;
+    }
+    if (bind_ctx.want_window and std.mem.eql(u8, span, "ext_foreign_toplevel_list_v1")) {
+        toplevel_mod.bindToplevelList(&bind_ctx.toplevels, reg, name);
+        return true;
+    }
+    if (bind_ctx.want_window and std.mem.eql(u8, span, "ext_foreign_toplevel_image_capture_source_manager_v1")) {
+        self.toplevel_src_mgr = @ptrCast(c.wl_registry_bind(
+            reg,
+            name,
+            &c.ext_foreign_toplevel_image_capture_source_manager_v1_interface,
+            1,
+        ));
+        return true;
+    }
+    return false;
+}
 
 // C Trampolines
 fn registryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface: [*c]const u8, ver: u32) callconv(.c) void {
@@ -555,16 +633,9 @@ fn registryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface: [*c
     const self = bind_ctx.session;
     const span = std.mem.span(iface);
 
-    if (std.mem.eql(u8, span, "wl_output")) {
-        bindOutputSlot(&bind_ctx.outputs, reg, name, ver);
-        return;
-    }
+    if (bindTargetGlobal(bind_ctx, reg, name, span, ver)) return;
     if (std.mem.eql(u8, span, "ext_image_copy_capture_manager_v1")) {
         self.capture_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.ext_image_copy_capture_manager_v1_interface, 1));
-        return;
-    }
-    if (std.mem.eql(u8, span, "ext_output_image_capture_source_manager_v1")) {
-        self.source_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.ext_output_image_capture_source_manager_v1_interface, 1));
         return;
     }
     if (std.mem.eql(u8, span, "zwp_linux_dmabuf_v1")) {
@@ -652,6 +723,7 @@ fn probeRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface
     if (std.mem.eql(u8, span, "ext_output_image_capture_source_manager_v1")) caps.source_mgr_ok = true;
     if (std.mem.eql(u8, span, "zwp_linux_dmabuf_v1") and isSupportedDmabufVersion(ver)) caps.dmabuf_ok = true;
     if (std.mem.eql(u8, span, "ext_foreign_toplevel_list_v1")) caps.toplevel_list_ok = true;
+    if (std.mem.eql(u8, span, "ext_foreign_toplevel_image_capture_source_manager_v1")) caps.toplevel_source_mgr_ok = true;
 }
 
 const probe_registry_listener = c.wl_registry_listener{
@@ -797,7 +869,7 @@ test "sessionOptionsBitmask maps paint_cursors to protocol PAINT_CURSORS bit" {
     try std.testing.expectEqual(@as(u32, 0), sessionOptionsBitmask(false));
     const defaults = SessionOptions{};
     try std.testing.expect(defaults.paint_cursors);
-    try std.testing.expect(defaults.output_name == null);
+    try std.testing.expectEqual(toplevel_mod.CaptureTarget.default_output, defaults.target);
 }
 
 test "cursor session trampolines forward enter, move, hotspot, leave and respect seat capability" {
@@ -849,6 +921,9 @@ test "probeRegistryGlobal classifies capture, dmabuf, and toplevel globals" {
     probeRegistryGlobal(&caps, null, 0, "ext_output_image_capture_source_manager_v1", 1);
     probeRegistryGlobal(&caps, null, 0, "ext_foreign_toplevel_list_v1", 1);
     try std.testing.expect(caps.copy_capture_ok and caps.source_mgr_ok and caps.toplevel_list_ok);
+    try std.testing.expect(!caps.windowCaptureOk());
+    probeRegistryGlobal(&caps, null, 0, "ext_foreign_toplevel_image_capture_source_manager_v1", 1);
+    try std.testing.expect(caps.windowCaptureOk());
     try std.testing.expect(!caps.dmabuf_ok);
 
     // dmabuf only counts at a supported version; toplevel does not depend on version.

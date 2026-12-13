@@ -25,7 +25,7 @@ pub const RecordError = error{
 
 pub const RecordConfig = struct {
     output_paths: []const []const u8,
-    source_output: ?[]const u8 = null,
+    source: capture.CaptureTarget = .default_output,
     device_path: ?[*:0]const u8 = null,
     fps: u32 = 60,
     qp: u8 = 23,
@@ -547,7 +547,7 @@ pub fn runRecording(allocator: std.mem.Allocator, config: RecordConfig) !RecordS
 
     var session: capture.CopyCaptureSession = .{};
     session.initWithOptions(allocator, null, .{
-        .output_name = config.source_output,
+        .target = config.source,
         .paint_cursors = config.paint_cursors,
     }) catch |err| {
         if (err == capture.CaptureError.OutOfMemory) return error.OutOfMemory;

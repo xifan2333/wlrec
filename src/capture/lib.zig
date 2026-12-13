@@ -1,8 +1,12 @@
 pub const dmabuf = @import("dmabuf.zig");
+pub const toplevel = @import("toplevel.zig");
 pub const session = @import("session.zig");
 
 pub const DmabufBuffer = dmabuf.DmabufBuffer;
 pub const DmaPlane = dmabuf.DmaPlane;
+pub const CaptureTarget = toplevel.CaptureTarget;
+pub const WaylandToplevelInfo = toplevel.WaylandToplevelInfo;
+pub const listWaylandToplevels = toplevel.listWaylandToplevels;
 pub const CopyCaptureSession = session.CopyCaptureSession;
 pub const SessionOptions = session.SessionOptions;
 pub const CursorEventKind = session.CursorEventKind;
