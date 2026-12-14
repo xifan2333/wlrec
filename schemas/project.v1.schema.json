@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/xifan2333/wlrec/schemas/project.v1.schema.json",
   "title": "wlrec Project v1",
-  "description": "Minimal declarative non-destructive Screen Studio project specification shared by wlrec-render and wlrec studio.",
+  "description": "Declarative non-destructive Screen Studio project specification shared by wlrec-render and native wlrec-studio.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "output", "sources"],
@@ -54,20 +54,49 @@
         }
       }
     },
-    "style": {
+    "background": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "bg_top": {
+        "mode": {
+          "type": "string",
+          "enum": ["gradient", "solid", "image", "none"],
+          "default": "gradient"
+        },
+        "color_start": {
           "type": "string",
           "pattern": "^#[0-9a-fA-F]{6}$",
-          "default": "#1e293b"
+          "default": "#312e81"
         },
-        "bg_bottom": {
+        "color_end": {
           "type": "string",
           "pattern": "^#[0-9a-fA-F]{6}$",
           "default": "#0f172a"
         },
+        "angle_deg": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 360,
+          "default": 135
+        },
+        "image": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "default": null,
+          "description": "Background image path (PNG/JPEG/WebP), relative to project.json or absolute."
+        },
+        "blur_px": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 64,
+          "default": 0
+        }
+      }
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
         "padding": {
           "type": "number",
           "minimum": 0,
@@ -93,7 +122,7 @@
     },
     "clips": {
       "type": "array",
-      "description": "Ordered non-destructive kept intervals in source milliseconds. Empty means keep the full screen recording.",
+      "description": "Ordered non-destructive kept intervals in source milliseconds. Empty means keep the full screen recording at 1x speed.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -106,17 +135,23 @@
           "end_ms": {
             "type": "number",
             "exclusiveMinimum": 0
+          },
+          "speed": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 4.0,
+            "default": 1.0
           }
         }
       }
     },
-    "zooms": {
+    "motions": {
       "type": "array",
-      "description": "Zoom intervals anchored in source milliseconds. Omit x/y to follow the smoothed cursor trajectory.",
+      "description": "Ordered state-transition action arrows anchored in source milliseconds. Each action transitions the running camera/layout/zoom/tilt state across [start_ms, end_ms] and holds afterward.",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["start_ms", "end_ms", "scale"],
+        "required": ["start_ms", "end_ms"],
         "properties": {
           "start_ms": {
             "type": "number",
@@ -126,26 +161,103 @@
             "type": "number",
             "exclusiveMinimum": 0
           },
+          "layout": {
+            "type": "string",
+            "enum": ["pip", "fullcam", "split", "screen"],
+            "default": "pip"
+          },
           "scale": {
             "type": "number",
-            "minimum": 1,
-            "maximum": 6
+            "minimum": 1.0,
+            "maximum": 6.0,
+            "default": 1.0
+          },
+          "tilt_deg": {
+            "type": "number",
+            "minimum": -25.0,
+            "maximum": 25.0,
+            "default": 0.0
           },
           "x": {
             "type": ["number", "null"],
             "minimum": 0,
-            "maximum": 1
+            "maximum": 1,
+            "default": null
           },
           "y": {
             "type": ["number", "null"],
             "minimum": 0,
+            "maximum": 1,
+            "default": null
+          },
+          "ease": {
+            "type": "string",
+            "enum": ["spring", "smooth", "snap", "linear"],
+            "default": "spring"
+          },
+          "auto": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      }
+    },
+    "fx": {
+      "type": "array",
+      "description": "Timed visual overlay effects anchored in source milliseconds.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "start_ms", "end_ms", "x", "y", "w", "h"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["spotlight", "blur", "callout"]
+          },
+          "start_ms": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_ms": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "x": {
+            "type": "number",
+            "minimum": 0,
             "maximum": 1
           },
-          "transition_ms": {
+          "y": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "w": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          },
+          "h": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "maximum": 1
+          },
+          "strength": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.75
+          },
+          "fade_ms": {
             "type": "number",
             "minimum": 0,
             "maximum": 2000,
-            "default": 320
+            "default": 200
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 256,
+            "default": ""
           }
         }
       }
@@ -158,16 +270,23 @@
           "type": "boolean",
           "default": true
         },
-        "corner": {
+        "shape": {
           "type": "string",
-          "enum": ["bottom-right", "bottom-left", "top-right", "top-left"],
-          "default": "bottom-right"
+          "enum": ["circle", "square", "rect"],
+          "default": "circle"
+        },
+        "pos": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8,
+          "default": 8,
+          "description": "3x3 magnetic snap position (row-major: 0=top-left .. 8=bottom-right)."
         },
         "size": {
           "type": "number",
           "minimum": 0.05,
           "maximum": 0.5,
-          "default": 0.2,
+          "default": 0.21,
           "description": "Camera PiP width as a fraction of output width."
         },
         "radius": {
@@ -175,7 +294,7 @@
           "minimum": 0,
           "maximum": 512,
           "default": 20,
-          "description": "Camera PiP corner radius in output pixels (clamped to min(w,h)/2 in shader)."
+          "description": "Camera PiP corner radius in output pixels (ignored when shape == circle)."
         },
         "margin": {
           "type": "number",
@@ -183,6 +302,14 @@
           "maximum": 0.2,
           "default": 0.035,
           "description": "Normalized inset from canvas edges."
+        },
+        "mirror": {
+          "type": "boolean",
+          "default": true
+        },
+        "shrink_on_zoom": {
+          "type": "boolean",
+          "default": true
         }
       }
     },
@@ -194,12 +321,17 @@
           "type": "boolean",
           "default": true
         },
+        "style": {
+          "type": "string",
+          "enum": ["arrow", "dot"],
+          "default": "arrow"
+        },
         "size": {
           "type": "number",
-          "minimum": 2,
-          "maximum": 64,
-          "default": 10,
-          "description": "Cursor overlay radius in output pixels."
+          "minimum": 0.5,
+          "maximum": 4.0,
+          "default": 1.4,
+          "description": "Cursor scale multiplier relative to display card width (1.0 at 960px card width)."
         },
         "smooth_ms": {
           "type": "number",
@@ -207,6 +339,36 @@
           "maximum": 500,
           "default": 60,
           "description": "Exponential smoothing time constant in milliseconds."
+        }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "system": {
+          "$ref": "#/$defs/audioTrack"
+        },
+        "mic": {
+          "$ref": "#/$defs/audioTrack"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "audioTrack": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "muted": {
+          "type": "boolean",
+          "default": false
+        },
+        "gain_db": {
+          "type": "number",
+          "minimum": -48,
+          "maximum": 24,
+          "default": 0
         }
       }
     }

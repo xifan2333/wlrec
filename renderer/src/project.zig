@@ -12,8 +12,9 @@ pub const ProjectError = error{
     InvalidColor,
     InvalidRange,
     InvalidClip,
-    InvalidZoom,
-    InvalidCameraCorner,
+    InvalidMotion,
+    InvalidFx,
+    InvalidEnum,
 };
 
 pub const RgbColor = struct {
@@ -32,6 +33,15 @@ pub const RgbColor = struct {
             .b = @as(f32, @floatFromInt(b)) / 255.0,
         };
     }
+
+    pub fn toHex(self: RgbColor) [7]u8 {
+        const r: u8 = @intFromFloat(@round(std.math.clamp(self.r, 0.0, 1.0) * 255.0));
+        const g: u8 = @intFromFloat(@round(std.math.clamp(self.g, 0.0, 1.0) * 255.0));
+        const b: u8 = @intFromFloat(@round(std.math.clamp(self.b, 0.0, 1.0) * 255.0));
+        var buf: [7]u8 = undefined;
+        _ = std.fmt.bufPrint(&buf, "#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b }) catch unreachable;
+        return buf;
+    }
 };
 
 pub const OutputSpec = struct {
@@ -46,9 +56,42 @@ pub const SourcesSpec = struct {
     track: ?[]const u8 = null,
 };
 
-pub const StyleSpec = struct {
-    bg_top: RgbColor = .{ .r = 30.0 / 255.0, .g = 41.0 / 255.0, .b = 59.0 / 255.0 },
-    bg_bottom: RgbColor = .{ .r = 15.0 / 255.0, .g = 23.0 / 255.0, .b = 42.0 / 255.0 },
+pub const BackgroundMode = enum {
+    gradient,
+    solid,
+    image,
+    none,
+
+    pub fn parse(raw: []const u8) ProjectError!BackgroundMode {
+        const map = std.StaticStringMap(BackgroundMode).initComptime(.{
+            .{ "gradient", .gradient },
+            .{ "solid", .solid },
+            .{ "image", .image },
+            .{ "none", .none },
+        });
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: BackgroundMode) []const u8 {
+        return switch (self) {
+            .gradient => "gradient",
+            .solid => "solid",
+            .image => "image",
+            .none => "none",
+        };
+    }
+};
+
+pub const BackgroundSpec = struct {
+    mode: BackgroundMode = .gradient,
+    color_start: RgbColor = .{ .r = 49.0 / 255.0, .g = 46.0 / 255.0, .b = 129.0 / 255.0 },
+    color_end: RgbColor = .{ .r = 15.0 / 255.0, .g = 23.0 / 255.0, .b = 42.0 / 255.0 },
+    angle_deg: f32 = 135.0,
+    image: ?[]const u8 = null,
+    blur_px: f32 = 0.0,
+};
+
+pub const FrameSpec = struct {
     padding: f32 = 0.06,
     radius: f32 = 18.0,
     shadow: f32 = 0.85,
@@ -57,61 +100,201 @@ pub const StyleSpec = struct {
 pub const Clip = struct {
     start_ms: f64,
     end_ms: f64,
+    speed: f32 = 1.0,
 };
 
-pub const Zoom = struct {
+pub const LayoutKind = enum {
+    pip,
+    fullcam,
+    split,
+    screen,
+
+    pub fn parse(raw: []const u8) ProjectError!LayoutKind {
+        const map = std.StaticStringMap(LayoutKind).initComptime(.{
+            .{ "pip", .pip },
+            .{ "fullcam", .fullcam },
+            .{ "split", .split },
+            .{ "screen", .screen },
+        });
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: LayoutKind) []const u8 {
+        return switch (self) {
+            .pip => "pip",
+            .fullcam => "fullcam",
+            .split => "split",
+            .screen => "screen",
+        };
+    }
+};
+
+pub const EaseKind = enum {
+    spring,
+    smooth,
+    snap,
+    linear,
+
+    pub fn parse(raw: []const u8) ProjectError!EaseKind {
+        const map = std.StaticStringMap(EaseKind).initComptime(.{
+            .{ "spring", .spring },
+            .{ "smooth", .smooth },
+            .{ "snap", .snap },
+            .{ "linear", .linear },
+        });
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: EaseKind) []const u8 {
+        return switch (self) {
+            .spring => "spring",
+            .smooth => "smooth",
+            .snap => "snap",
+            .linear => "linear",
+        };
+    }
+};
+
+pub const Motion = struct {
     start_ms: f64,
     end_ms: f64,
-    scale: f32,
+    layout: LayoutKind = .pip,
+    scale: f32 = 1.0,
+    tilt_deg: f32 = 0.0,
     x: ?f32 = null,
     y: ?f32 = null,
-    transition_ms: f64 = 320.0,
+    ease: EaseKind = .spring,
+    auto: bool = false,
 };
 
-pub const CameraCorner = enum {
-    bottom_right,
-    bottom_left,
-    top_right,
-    top_left,
+pub const FxKind = enum {
+    spotlight,
+    blur,
+    callout,
 
-    pub fn parse(raw: []const u8) ProjectError!CameraCorner {
-        const map = std.StaticStringMap(CameraCorner).initComptime(.{
-            .{ "bottom-right", .bottom_right },
-            .{ "bottom-left", .bottom_left },
-            .{ "top-right", .top_right },
-            .{ "top-left", .top_left },
+    pub fn parse(raw: []const u8) ProjectError!FxKind {
+        const map = std.StaticStringMap(FxKind).initComptime(.{
+            .{ "spotlight", .spotlight },
+            .{ "blur", .blur },
+            .{ "callout", .callout },
         });
-        return map.get(raw) orelse ProjectError.InvalidCameraCorner;
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: FxKind) []const u8 {
+        return switch (self) {
+            .spotlight => "spotlight",
+            .blur => "blur",
+            .callout => "callout",
+        };
+    }
+};
+
+pub const FxItem = struct {
+    kind: FxKind,
+    start_ms: f64,
+    end_ms: f64,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    strength: f32 = 0.75,
+    fade_ms: f64 = 200.0,
+    text: []const u8 = "",
+};
+
+pub const CameraShape = enum {
+    circle,
+    square,
+    rect,
+
+    pub fn parse(raw: []const u8) ProjectError!CameraShape {
+        const map = std.StaticStringMap(CameraShape).initComptime(.{
+            .{ "circle", .circle },
+            .{ "square", .square },
+            .{ "rect", .rect },
+        });
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: CameraShape) []const u8 {
+        return switch (self) {
+            .circle => "circle",
+            .square => "square",
+            .rect => "rect",
+        };
     }
 };
 
 pub const CameraSpec = struct {
     enabled: bool = true,
-    corner: CameraCorner = .bottom_right,
-    size: f32 = 0.2,
+    shape: CameraShape = .circle,
+    pos: u8 = 8,
+    size: f32 = 0.21,
     radius: f32 = 20.0,
     margin: f32 = 0.035,
+    mirror: bool = true,
+    shrink_on_zoom: bool = true,
+};
+
+pub const CursorStyle = enum {
+    arrow,
+    dot,
+
+    pub fn parse(raw: []const u8) ProjectError!CursorStyle {
+        const map = std.StaticStringMap(CursorStyle).initComptime(.{
+            .{ "arrow", .arrow },
+            .{ "dot", .dot },
+        });
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: CursorStyle) []const u8 {
+        return switch (self) {
+            .arrow => "arrow",
+            .dot => "dot",
+        };
+    }
 };
 
 pub const CursorSpec = struct {
     enabled: bool = true,
-    size: f32 = 10.0,
+    style: CursorStyle = .arrow,
+    size: f32 = 1.4,
     smooth_ms: f64 = 60.0,
+};
+
+pub const AudioTrackGain = struct {
+    muted: bool = false,
+    gain_db: f32 = 0.0,
+};
+
+pub const AudioSpec = struct {
+    system: AudioTrackGain = .{},
+    mic: AudioTrackGain = .{},
 };
 
 pub const Project = struct {
     arena: std.heap.ArenaAllocator,
     output: OutputSpec,
     sources: SourcesSpec,
-    style: StyleSpec = .{},
+    background: BackgroundSpec = .{},
+    frame: FrameSpec = .{},
     clips: []Clip = &.{},
-    zooms: []Zoom = &.{},
+    motions: []Motion = &.{},
+    fx: []FxItem = &.{},
     camera: CameraSpec = .{},
     cursor: CursorSpec = .{},
+    audio: AudioSpec = .{},
 
     pub fn deinit(self: *Project) void {
         self.arena.deinit();
     }
+};
+
+const RawAudioTrack = struct {
+    muted: ?bool = null,
+    gain_db: ?f32 = null,
 };
 
 const RawProject = struct {
@@ -126,39 +309,88 @@ const RawProject = struct {
         camera: ?[]const u8 = null,
         track: ?[]const u8 = null,
     },
-    style: ?struct {
-        bg_top: ?[]const u8 = null,
-        bg_bottom: ?[]const u8 = null,
+    background: ?struct {
+        mode: ?[]const u8 = null,
+        color_start: ?[]const u8 = null,
+        color_end: ?[]const u8 = null,
+        angle_deg: ?f32 = null,
+        image: ?[]const u8 = null,
+        blur_px: ?f32 = null,
+    } = null,
+    frame: ?struct {
         padding: ?f32 = null,
         radius: ?f32 = null,
         shadow: ?f32 = null,
     } = null,
-    clips: ?[]const Clip = null,
-    zooms: ?[]const struct {
+    clips: ?[]const struct {
         start_ms: f64,
         end_ms: f64,
-        scale: f32,
+        speed: ?f32 = null,
+    } = null,
+    motions: ?[]const struct {
+        start_ms: f64,
+        end_ms: f64,
+        layout: ?[]const u8 = null,
+        scale: ?f32 = null,
+        tilt_deg: ?f32 = null,
         x: ?f32 = null,
         y: ?f32 = null,
-        transition_ms: ?f64 = null,
+        ease: ?[]const u8 = null,
+        auto: ?bool = null,
+    } = null,
+    fx: ?[]const struct {
+        type: []const u8,
+        start_ms: f64,
+        end_ms: f64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        strength: ?f32 = null,
+        fade_ms: ?f64 = null,
+        text: ?[]const u8 = null,
     } = null,
     camera: ?struct {
         enabled: ?bool = null,
-        corner: ?[]const u8 = null,
+        shape: ?[]const u8 = null,
+        pos: ?u8 = null,
         size: ?f32 = null,
         radius: ?f32 = null,
         margin: ?f32 = null,
+        mirror: ?bool = null,
+        shrink_on_zoom: ?bool = null,
     } = null,
     cursor: ?struct {
         enabled: ?bool = null,
+        style: ?[]const u8 = null,
         size: ?f32 = null,
         smooth_ms: ?f64 = null,
     } = null,
+    audio: ?struct {
+        system: ?RawAudioTrack = null,
+        mic: ?RawAudioTrack = null,
+    } = null,
 };
 
-fn validateUnitRange(val: f32, min_v: f32, max_v: f32) ProjectError!f32 {
+fn validateRange(val: f32, min_v: f32, max_v: f32) ProjectError!f32 {
     if (std.math.isNan(val) or val < min_v or val > max_v) return ProjectError.InvalidRange;
     return val;
+}
+
+fn validateRangeF64(val: f64, min_v: f64, max_v: f64) ProjectError!f64 {
+    if (std.math.isNan(val) or val < min_v or val > max_v) return ProjectError.InvalidRange;
+    return val;
+}
+
+fn validateOptRange(maybe: ?f32, min_v: f32, max_v: f32, default_v: f32) ProjectError!f32 {
+    const v = maybe orelse return default_v;
+    return try validateRange(v, min_v, max_v);
+}
+
+fn validateTimeSpan(start_ms: f64, end_ms: f64, err: ProjectError) ProjectError!void {
+    if (std.math.isNan(start_ms) or std.math.isNan(end_ms) or start_ms < 0.0 or end_ms <= start_ms) {
+        return err;
+    }
 }
 
 fn resolveSourcePath(allocator: std.mem.Allocator, base_dir: ?[]const u8, rel: []const u8) ProjectError![]const u8 {
@@ -167,52 +399,6 @@ fn resolveSourcePath(allocator: std.mem.Allocator, base_dir: ?[]const u8, rel: [
         return allocator.dupe(u8, rel) catch return ProjectError.OutOfMemory;
     }
     return std.fs.path.join(allocator, &.{ base_dir.?, rel }) catch return ProjectError.OutOfMemory;
-}
-
-fn parseStyle(raw: RawProject) ProjectError!StyleSpec {
-    var style = StyleSpec{};
-    const s = raw.style orelse return style;
-    if (s.bg_top) |hex| style.bg_top = try RgbColor.parseHex(hex);
-    if (s.bg_bottom) |hex| style.bg_bottom = try RgbColor.parseHex(hex);
-    if (s.padding) |v| style.padding = try validateUnitRange(v, 0.0, 0.4);
-    if (s.radius) |v| style.radius = try validateUnitRange(v, 0.0, 128.0);
-    if (s.shadow) |v| style.shadow = try validateUnitRange(v, 0.0, 1.0);
-    return style;
-}
-
-fn parseCamera(raw: RawProject) ProjectError!CameraSpec {
-    var cam = CameraSpec{};
-    const c_raw = raw.camera orelse return cam;
-    if (c_raw.enabled) |v| cam.enabled = v;
-    if (c_raw.corner) |v| cam.corner = try CameraCorner.parse(v);
-    if (c_raw.size) |v| cam.size = try validateUnitRange(v, 0.05, 0.5);
-    if (c_raw.radius) |v| cam.radius = try validateUnitRange(v, 0.0, 512.0);
-    if (c_raw.margin) |v| cam.margin = try validateUnitRange(v, 0.0, 0.2);
-    return cam;
-}
-
-fn parseCursor(raw: RawProject) ProjectError!CursorSpec {
-    var cur = CursorSpec{};
-    const c_raw = raw.cursor orelse return cur;
-    if (c_raw.enabled) |v| cur.enabled = v;
-    if (c_raw.size) |v| cur.size = try validateUnitRange(v, 2.0, 64.0);
-    if (c_raw.smooth_ms) |v| {
-        if (std.math.isNan(v) or v < 0.0 or v > 500.0) return ProjectError.InvalidRange;
-        cur.smooth_ms = v;
-    }
-    return cur;
-}
-
-fn parseClips(allocator: std.mem.Allocator, raw: RawProject) ProjectError![]Clip {
-    const src = raw.clips orelse return &.{};
-    const out = allocator.alloc(Clip, src.len) catch return ProjectError.OutOfMemory;
-    for (src, 0..) |cl, i| {
-        if (std.math.isNan(cl.start_ms) or std.math.isNan(cl.end_ms) or cl.start_ms < 0.0 or cl.end_ms <= cl.start_ms) {
-            return ProjectError.InvalidClip;
-        }
-        out[i] = cl;
-    }
-    return out;
 }
 
 fn resolveOptionalPath(allocator: std.mem.Allocator, base_dir: ?[]const u8, maybe_rel: ?[]const u8) ProjectError!?[]const u8 {
@@ -227,32 +413,146 @@ fn validateOutputSpec(w: u32, h: u32, fps: u32) ProjectError!OutputSpec {
     return .{ .width = w, .height = h, .fps = fps };
 }
 
-fn parseOptionalCoord(val: ?f32) ProjectError!?f32 {
-    if (val) |v| return try validateUnitRange(v, 0.0, 1.0);
-    return null;
+fn parseBackground(allocator: std.mem.Allocator, base_dir: ?[]const u8, raw: RawProject) ProjectError!BackgroundSpec {
+    var bg = BackgroundSpec{};
+    const b = raw.background orelse return bg;
+    if (b.mode) |m| bg.mode = try BackgroundMode.parse(m);
+    if (b.color_start) |hex| bg.color_start = try RgbColor.parseHex(hex);
+    if (b.color_end) |hex| bg.color_end = try RgbColor.parseHex(hex);
+    if (b.angle_deg) |v| bg.angle_deg = try validateRange(v, 0.0, 360.0);
+    bg.image = try resolveOptionalPath(allocator, base_dir, b.image);
+    if (b.blur_px) |v| bg.blur_px = try validateRange(v, 0.0, 64.0);
+    return bg;
 }
 
-fn parseOneZoom(z: anytype) ProjectError!Zoom {
-    if (std.math.isNan(z.start_ms) or std.math.isNan(z.end_ms) or z.start_ms < 0.0 or z.end_ms <= z.start_ms) {
-        return ProjectError.InvalidZoom;
+fn parseFrame(raw: RawProject) ProjectError!FrameSpec {
+    var frame = FrameSpec{};
+    const f = raw.frame orelse return frame;
+    if (f.padding) |v| frame.padding = try validateRange(v, 0.0, 0.4);
+    if (f.radius) |v| frame.radius = try validateRange(v, 0.0, 128.0);
+    if (f.shadow) |v| frame.shadow = try validateRange(v, 0.0, 1.0);
+    return frame;
+}
+
+fn parseCamera(raw: RawProject) ProjectError!CameraSpec {
+    var cam = CameraSpec{};
+    const c_raw = raw.camera orelse return cam;
+    if (c_raw.enabled) |v| cam.enabled = v;
+    if (c_raw.shape) |v| cam.shape = try CameraShape.parse(v);
+    if (c_raw.pos) |v| {
+        if (v > 8) return ProjectError.InvalidRange;
+        cam.pos = v;
     }
-    const tr = z.transition_ms orelse 320.0;
-    if (std.math.isNan(tr) or tr < 0.0 or tr > 2000.0) return ProjectError.InvalidZoom;
+    if (c_raw.size) |v| cam.size = try validateRange(v, 0.05, 0.5);
+    if (c_raw.radius) |v| cam.radius = try validateRange(v, 0.0, 512.0);
+    if (c_raw.margin) |v| cam.margin = try validateRange(v, 0.0, 0.2);
+    if (c_raw.mirror) |v| cam.mirror = v;
+    if (c_raw.shrink_on_zoom) |v| cam.shrink_on_zoom = v;
+    return cam;
+}
+
+fn parseCursor(raw: RawProject) ProjectError!CursorSpec {
+    var cur = CursorSpec{};
+    const c_raw = raw.cursor orelse return cur;
+    if (c_raw.enabled) |v| cur.enabled = v;
+    if (c_raw.style) |v| cur.style = try CursorStyle.parse(v);
+    if (c_raw.size) |v| cur.size = try validateRange(v, 0.5, 4.0);
+    if (c_raw.smooth_ms) |v| cur.smooth_ms = try validateRangeF64(v, 0.0, 500.0);
+    return cur;
+}
+
+fn parseAudioTrack(maybe: ?RawAudioTrack) ProjectError!AudioTrackGain {
+    var tr = AudioTrackGain{};
+    const raw = maybe orelse return tr;
+    if (raw.muted) |v| tr.muted = v;
+    if (raw.gain_db) |v| tr.gain_db = try validateRange(v, -48.0, 24.0);
+    return tr;
+}
+
+fn parseAudio(raw: RawProject) ProjectError!AudioSpec {
+    const a = raw.audio orelse return .{};
     return .{
-        .start_ms = z.start_ms,
-        .end_ms = z.end_ms,
-        .scale = try validateUnitRange(z.scale, 1.0, 6.0),
-        .x = try parseOptionalCoord(z.x),
-        .y = try parseOptionalCoord(z.y),
-        .transition_ms = tr,
+        .system = try parseAudioTrack(a.system),
+        .mic = try parseAudioTrack(a.mic),
     };
 }
 
-fn parseZooms(allocator: std.mem.Allocator, raw: RawProject) ProjectError![]Zoom {
-    const src = raw.zooms orelse return &.{};
-    const out = allocator.alloc(Zoom, src.len) catch return ProjectError.OutOfMemory;
-    for (src, 0..) |z, i| {
-        out[i] = try parseOneZoom(z);
+fn parseClips(allocator: std.mem.Allocator, raw: RawProject) ProjectError![]Clip {
+    const src = raw.clips orelse return &.{};
+    const out = allocator.alloc(Clip, src.len) catch return ProjectError.OutOfMemory;
+    for (src, 0..) |cl, i| {
+        if (std.math.isNan(cl.start_ms) or std.math.isNan(cl.end_ms) or cl.start_ms < 0.0 or cl.end_ms <= cl.start_ms) {
+            return ProjectError.InvalidClip;
+        }
+        const spd = if (cl.speed) |s| try validateRange(s, 0.5, 4.0) else 1.0;
+        out[i] = .{ .start_ms = cl.start_ms, .end_ms = cl.end_ms, .speed = spd };
+    }
+    return out;
+}
+
+fn parseOptionalCoord(val: ?f32) ProjectError!?f32 {
+    if (val) |v| return try validateRange(v, 0.0, 1.0);
+    return null;
+}
+
+fn parseOneMotion(m: anytype) ProjectError!Motion {
+    try validateTimeSpan(m.start_ms, m.end_ms, ProjectError.InvalidMotion);
+    const layout = if (m.layout) |l| try LayoutKind.parse(l) else .pip;
+    const ease = if (m.ease) |e| try EaseKind.parse(e) else .spring;
+    return .{
+        .start_ms = m.start_ms,
+        .end_ms = m.end_ms,
+        .layout = layout,
+        .scale = try validateOptRange(m.scale, 1.0, 6.0, 1.0),
+        .tilt_deg = try validateOptRange(m.tilt_deg, -25.0, 25.0, 0.0),
+        .x = try parseOptionalCoord(m.x),
+        .y = try parseOptionalCoord(m.y),
+        .ease = ease,
+        .auto = m.auto orelse false,
+    };
+}
+
+fn parseMotions(allocator: std.mem.Allocator, raw: RawProject) ProjectError![]Motion {
+    const src = raw.motions orelse return &.{};
+    const out = allocator.alloc(Motion, src.len) catch return ProjectError.OutOfMemory;
+    for (src, 0..) |m, i| {
+        out[i] = try parseOneMotion(m);
+    }
+    return out;
+}
+
+fn validatePositiveUnit(val: f32) ProjectError!f32 {
+    if (std.math.isNan(val) or val <= 0.0 or val > 1.0) return ProjectError.InvalidFx;
+    return val;
+}
+
+fn parseOneFx(allocator: std.mem.Allocator, f: anytype) ProjectError!FxItem {
+    try validateTimeSpan(f.start_ms, f.end_ms, ProjectError.InvalidFx);
+    const w = try validatePositiveUnit(f.w);
+    const h = try validatePositiveUnit(f.h);
+    const raw_text = f.text orelse "";
+    if (raw_text.len > 256) return ProjectError.InvalidFx;
+    const fade_ms = if (f.fade_ms) |fd| try validateRangeF64(fd, 0.0, 2000.0) else 200.0;
+    const text = allocator.dupe(u8, raw_text) catch return ProjectError.OutOfMemory;
+    return .{
+        .kind = try FxKind.parse(f.type),
+        .start_ms = f.start_ms,
+        .end_ms = f.end_ms,
+        .x = try validateRange(f.x, 0.0, 1.0),
+        .y = try validateRange(f.y, 0.0, 1.0),
+        .w = w,
+        .h = h,
+        .strength = try validateOptRange(f.strength, 0.0, 1.0, 0.75),
+        .fade_ms = fade_ms,
+        .text = text,
+    };
+}
+
+fn parseFx(allocator: std.mem.Allocator, raw: RawProject) ProjectError![]FxItem {
+    const src = raw.fx orelse return &.{};
+    const out = allocator.alloc(FxItem, src.len) catch return ProjectError.OutOfMemory;
+    for (src, 0..) |f, i| {
+        out[i] = try parseOneFx(allocator, f);
     }
     return out;
 }
@@ -284,12 +584,165 @@ pub fn parseProjectJson(
         .arena = arena,
         .output = output,
         .sources = sources,
-        .style = try parseStyle(raw),
+        .background = try parseBackground(alloc, base_dir, raw),
+        .frame = try parseFrame(raw),
         .clips = try parseClips(alloc, raw),
-        .zooms = try parseZooms(alloc, raw),
+        .motions = try parseMotions(alloc, raw),
+        .fx = try parseFx(alloc, raw),
         .camera = try parseCamera(raw),
         .cursor = try parseCursor(raw),
+        .audio = try parseAudio(raw),
     };
+}
+
+fn writeEscapedJsonByte(writer: anytype, ch: u8) !void {
+    switch (ch) {
+        '"' => try writer.writeAll("\\\""),
+        '\\' => try writer.writeAll("\\\\"),
+        '\n' => try writer.writeAll("\\n"),
+        '\r' => try writer.writeAll("\\r"),
+        '\t' => try writer.writeAll("\\t"),
+        0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{ch}),
+        else => try writer.writeByte(ch),
+    }
+}
+
+fn writeJsonString(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |ch| try writeEscapedJsonByte(writer, ch);
+    try writer.writeByte('"');
+}
+
+fn writeOptionalJsonString(writer: anytype, maybe: ?[]const u8) !void {
+    if (maybe) |s| {
+        try writeJsonString(writer, s);
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeOptionalF32(writer: anytype, maybe: ?f32) !void {
+    if (maybe) |v| {
+        try writer.print("{d:.4}", .{v});
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeClipsJson(writer: anytype, clips: []const Clip) !void {
+    try writer.writeAll("  \"clips\": [");
+    for (clips, 0..) |cl, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.print("\n    {{\"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"speed\": {d:.3}}}", .{
+            cl.start_ms,
+            cl.end_ms,
+            cl.speed,
+        });
+    }
+    if (clips.len > 0) try writer.writeAll("\n  ");
+    try writer.writeAll("],\n");
+}
+
+fn writeMotionsJson(writer: anytype, motions: []const Motion) !void {
+    try writer.writeAll("  \"motions\": [");
+    for (motions, 0..) |m, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.print(
+            "\n    {{\"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"layout\": \"{s}\", \"scale\": {d:.3}, \"tilt_deg\": {d:.2}, \"x\": ",
+            .{ m.start_ms, m.end_ms, m.layout.toString(), m.scale, m.tilt_deg },
+        );
+        try writeOptionalF32(writer, m.x);
+        try writer.writeAll(", \"y\": ");
+        try writeOptionalF32(writer, m.y);
+        try writer.print(", \"ease\": \"{s}\", \"auto\": {}}}", .{ m.ease.toString(), m.auto });
+    }
+    if (motions.len > 0) try writer.writeAll("\n  ");
+    try writer.writeAll("],\n");
+}
+
+fn writeFxJson(writer: anytype, fx: []const FxItem) !void {
+    try writer.writeAll("  \"fx\": [");
+    for (fx, 0..) |f, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.print(
+            "\n    {{\"type\": \"{s}\", \"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"x\": {d:.4}, \"y\": {d:.4}, \"w\": {d:.4}, \"h\": {d:.4}, \"strength\": {d:.3}, \"fade_ms\": {d:.1}, \"text\": ",
+            .{ f.kind.toString(), f.start_ms, f.end_ms, f.x, f.y, f.w, f.h, f.strength, f.fade_ms },
+        );
+        try writeJsonString(writer, f.text);
+        try writer.writeByte('}');
+    }
+    if (fx.len > 0) try writer.writeAll("\n  ");
+    try writer.writeAll("],\n");
+}
+
+fn writeProjectSourcesJson(writer: anytype, proj: *const Project) !void {
+    try writer.print("{{\n  \"version\": \"{s}\",\n", .{schema_version});
+    try writer.print("  \"output\": {{\"width\": {}, \"height\": {}, \"fps\": {}}},\n", .{
+        proj.output.width,
+        proj.output.height,
+        proj.output.fps,
+    });
+    try writer.writeAll("  \"sources\": {\"screen\": ");
+    try writeJsonString(writer, proj.sources.screen);
+    try writer.writeAll(", \"camera\": ");
+    try writeOptionalJsonString(writer, proj.sources.camera);
+    try writer.writeAll(", \"track\": ");
+    try writeOptionalJsonString(writer, proj.sources.track);
+    try writer.writeAll("},\n");
+}
+
+fn writeProjectAppearanceJson(writer: anytype, proj: *const Project) !void {
+    const c0 = proj.background.color_start.toHex();
+    const c1 = proj.background.color_end.toHex();
+    try writer.print(
+        "  \"background\": {{\"mode\": \"{s}\", \"color_start\": \"{s}\", \"color_end\": \"{s}\", \"angle_deg\": {d:.2}, \"image\": ",
+        .{ proj.background.mode.toString(), c0, c1, proj.background.angle_deg },
+    );
+    try writeOptionalJsonString(writer, proj.background.image);
+    try writer.print(", \"blur_px\": {d:.2}}},\n", .{proj.background.blur_px});
+    try writer.print(
+        "  \"frame\": {{\"padding\": {d:.4}, \"radius\": {d:.2}, \"shadow\": {d:.3}}},\n",
+        .{ proj.frame.padding, proj.frame.radius, proj.frame.shadow },
+    );
+}
+
+fn writeProjectControlsJson(writer: anytype, proj: *const Project) !void {
+    try writer.print(
+        "  \"camera\": {{\"enabled\": {}, \"shape\": \"{s}\", \"pos\": {}, \"size\": {d:.4}, \"radius\": {d:.2}, \"margin\": {d:.4}, \"mirror\": {}, \"shrink_on_zoom\": {}}},\n",
+        .{
+            proj.camera.enabled,
+            proj.camera.shape.toString(),
+            proj.camera.pos,
+            proj.camera.size,
+            proj.camera.radius,
+            proj.camera.margin,
+            proj.camera.mirror,
+            proj.camera.shrink_on_zoom,
+        },
+    );
+    try writer.print(
+        "  \"cursor\": {{\"enabled\": {}, \"style\": \"{s}\", \"size\": {d:.3}, \"smooth_ms\": {d:.2}}},\n",
+        .{ proj.cursor.enabled, proj.cursor.style.toString(), proj.cursor.size, proj.cursor.smooth_ms },
+    );
+    try writer.print(
+        "  \"audio\": {{\"system\": {{\"muted\": {}, \"gain_db\": {d:.2}}}, \"mic\": {{\"muted\": {}, \"gain_db\": {d:.2}}}}}\n}}\n",
+        .{
+            proj.audio.system.muted,
+            proj.audio.system.gain_db,
+            proj.audio.mic.muted,
+            proj.audio.mic.gain_db,
+        },
+    );
+}
+
+/// Serialize a `Project` into strict schema-conformant `wlrec.project/v1` JSON.
+pub fn writeProjectJson(writer: anytype, proj: *const Project) !void {
+    try writeProjectSourcesJson(writer, proj);
+    try writeProjectAppearanceJson(writer, proj);
+    try writeClipsJson(writer, proj.clips);
+    try writeMotionsJson(writer, proj.motions);
+    try writeFxJson(writer, proj.fx);
+    try writeProjectControlsJson(writer, proj);
 }
 
 pub const TrackEventKind = enum {
@@ -369,16 +822,25 @@ pub fn parseTrackJsonl(allocator: std.mem.Allocator, content: []const u8) error{
     };
 }
 
-test "parseProjectJson validates schema, defaults, path resolution, and rejects invalid fields" {
+test "parseProjectJson and writeProjectJson round-trip Motion, FX, Background, Camera, Audio cleanly" {
     const valid =
         \\{
         \\  "version": "wlrec.project/v1",
         \\  "output": { "width": 1920, "height": 1080, "fps": 60 },
         \\  "sources": { "screen": "screen.mp4", "camera": "cam.mp4", "track": "track.jsonl" },
-        \\  "style": { "bg_top": "#ff0080", "padding": 0.08 },
-        \\  "clips": [{ "start_ms": 100, "end_ms": 5000 }],
-        \\  "zooms": [{ "start_ms": 500, "end_ms": 2000, "scale": 2.0, "x": 0.4, "y": 0.6 }],
-        \\  "camera": { "corner": "top-left", "size": 0.25 }
+        \\  "background": { "mode": "gradient", "color_start": "#ff0080", "color_end": "#0f172a", "angle_deg": 120, "blur_px": 4 },
+        \\  "frame": { "padding": 0.08, "radius": 24, "shadow": 0.7 },
+        \\  "clips": [{ "start_ms": 100, "end_ms": 5000, "speed": 1.5 }],
+        \\  "motions": [
+        \\    { "start_ms": 500, "end_ms": 950, "layout": "split", "scale": 2.0, "tilt_deg": -6, "x": 0.4, "y": 0.6, "ease": "spring", "auto": true }
+        \\  ],
+        \\  "fx": [
+        \\    { "type": "spotlight", "start_ms": 1000, "end_ms": 2500, "x": 0.2, "y": 0.2, "w": 0.4, "h": 0.4, "strength": 0.7, "fade_ms": 200 },
+        \\    { "type": "callout", "start_ms": 2600, "end_ms": 4000, "x": 0.5, "y": 0.1, "w": 0.3, "h": 0.12, "text": "VA-API \"Zero-Copy\"" }
+        \\  ],
+        \\  "camera": { "shape": "square", "pos": 2, "size": 0.25, "mirror": false, "shrink_on_zoom": true },
+        \\  "cursor": { "style": "dot", "size": 1.8, "smooth_ms": 45 },
+        \\  "audio": { "system": { "muted": true, "gain_db": -6 }, "mic": { "muted": false, "gain_db": 3 } }
         \\}
     ;
     var proj = try parseProjectJson(std.testing.allocator, valid, "/tmp/demo");
@@ -386,26 +848,42 @@ test "parseProjectJson validates schema, defaults, path resolution, and rejects 
 
     try std.testing.expectEqual(@as(u32, 1920), proj.output.width);
     try std.testing.expectEqualStrings("/tmp/demo/screen.mp4", proj.sources.screen);
-    try std.testing.expectEqualStrings("/tmp/demo/cam.mp4", proj.sources.camera.?);
-    try std.testing.expectEqualStrings("/tmp/demo/track.jsonl", proj.sources.track.?);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), proj.style.bg_top.r, 1e-4);
-    try std.testing.expectEqual(CameraCorner.top_left, proj.camera.corner);
+    try std.testing.expectEqual(BackgroundMode.gradient, proj.background.mode);
+    try std.testing.expectApproxEqAbs(@as(f32, 120.0), proj.background.angle_deg, 1e-4);
     try std.testing.expectEqual(@as(usize, 1), proj.clips.len);
-    try std.testing.expectEqual(@as(usize, 1), proj.zooms.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.5), proj.clips[0].speed, 1e-4);
+    try std.testing.expectEqual(LayoutKind.split, proj.motions[0].layout);
+    try std.testing.expectEqual(EaseKind.spring, proj.motions[0].ease);
+    try std.testing.expectEqual(FxKind.callout, proj.fx[1].kind);
+    try std.testing.expectEqualStrings("VA-API \"Zero-Copy\"", proj.fx[1].text);
+    try std.testing.expectEqual(CameraShape.square, proj.camera.shape);
+    try std.testing.expectEqual(@as(u8, 2), proj.camera.pos);
+    try std.testing.expect(proj.audio.system.muted);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), proj.audio.mic.gain_db, 1e-4);
 
-    // Reject unknown field (strict additionalProperties: false)
-    const extra_field =
-        \\{"version":"wlrec.project/v1","output":{"width":640,"height":360,"fps":30},"sources":{"screen":"a.mp4"},"unknown":1}
+    // Serialize -> re-parse round-trip
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeProjectJson(&out.writer, &proj);
+
+    var proj2 = try parseProjectJson(std.testing.allocator, out.written(), null);
+    defer proj2.deinit();
+    try std.testing.expectEqualStrings(proj.sources.screen, proj2.sources.screen);
+    try std.testing.expectEqualStrings(proj.fx[1].text, proj2.fx[1].text);
+    try std.testing.expectEqual(proj.camera.pos, proj2.camera.pos);
+    try std.testing.expectApproxEqAbs(proj.motions[0].tilt_deg, proj2.motions[0].tilt_deg, 1e-2);
+
+    // Reject unknown/legacy field (strict additionalProperties: false)
+    const legacy =
+        \\{"version":"wlrec.project/v1","output":{"width":640,"height":360,"fps":30},"sources":{"screen":"a.mp4"},"zooms":[]}
     ;
-    try std.testing.expectError(ProjectError.InvalidJson, parseProjectJson(std.testing.allocator, extra_field, null));
+    try std.testing.expectError(ProjectError.InvalidJson, parseProjectJson(std.testing.allocator, legacy, null));
 
-    // Reject inverted clip
+    // Reject invalid clip / motion / fx / color
     const bad_clip =
         \\{"version":"wlrec.project/v1","output":{"width":640,"height":360,"fps":30},"sources":{"screen":"a.mp4"},"clips":[{"start_ms":500,"end_ms":500}]}
     ;
     try std.testing.expectError(ProjectError.InvalidClip, parseProjectJson(std.testing.allocator, bad_clip, null));
-
-    // Reject bad color
     try std.testing.expectError(ProjectError.InvalidColor, RgbColor.parseHex("123456"));
 }
 
