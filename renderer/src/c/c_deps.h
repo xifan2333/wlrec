@@ -29,6 +29,10 @@
 #include <libavutil/hwcontext_vaapi.h>
 #include <libavutil/opt.h>
 
+#include <fontconfig/fontconfig.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
 #include <fcntl.h>
 #include <stdlib.h>
 #include <unistd.h>

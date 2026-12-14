@@ -307,8 +307,57 @@ pub const VideoReader = struct {
     }
 };
 
-test "ptsToMs converts FFmpeg timestamps cleanly and rejects AV_NOPTS_VALUE" {
+/// Owned packed RGBA8 still image decoded via FFmpeg (PNG, JPEG, WebP, BMP).
+pub const StillImage = struct {
+    allocator: std.mem.Allocator,
+    pixels: []u8,
+    width: u32,
+    height: u32,
+
+    pub fn load(allocator: std.mem.Allocator, path: []const u8) DecoderError!StillImage {
+        var reader = try VideoReader.init(allocator, path);
+        defer reader.deinit();
+        const frame = reader.frameAtMs(0.0) orelse return DecoderError.FrameAllocFailed;
+        const pixels = allocator.dupe(u8, frame.pixels) catch return DecoderError.OutOfMemory;
+        return .{
+            .allocator = allocator,
+            .pixels = pixels,
+            .width = frame.width,
+            .height = frame.height,
+        };
+    }
+
+    pub fn deinit(self: *StillImage) void {
+        self.allocator.free(self.pixels);
+    }
+};
+
+test "ptsToMs converts FFmpeg timestamps cleanly and StillImage loads packed RGBA pixels" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), ptsToMs(c.AV_NOPTS_VALUE, .{ .num = 1, .den = 1000 }), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 500.0), ptsToMs(15, .{ .num = 1, .den = 30 }), 1e-4);
     try std.testing.expectError(DecoderError.OpenFailed, VideoReader.init(std.testing.allocator, "/tmp/wlrec_render_missing.mp4"));
+    try std.testing.expectError(DecoderError.OpenFailed, StillImage.load(std.testing.allocator, "/tmp/wlrec_render_missing.png"));
+
+    // Write a minimal 2x2 binary PPM image and verify FFmpeg still decoding returns exact RGBA pixels.
+    const tmp_path: [:0]const u8 = "/tmp/wlrec_render_still_test.ppm";
+    defer _ = c.unlink(tmp_path.ptr);
+    const fd = c.open(tmp_path.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC, @as(c_uint, 0o644));
+    try std.testing.expect(fd >= 0);
+    const ppm = "P6\n2 2\n255\n" ++ [_]u8{
+        255, 0, 0,   0,   255, 0,
+        0,   0, 255, 255, 255, 255,
+    };
+    try std.testing.expectEqual(@as(isize, @intCast(ppm.len)), c.write(fd, ppm.ptr, ppm.len));
+    _ = c.close(fd);
+
+    var img = try StillImage.load(std.testing.allocator, tmp_path);
+    defer img.deinit();
+    try std.testing.expectEqual(@as(u32, 2), img.width);
+    try std.testing.expectEqual(@as(u32, 2), img.height);
+    try std.testing.expectEqual(@as(usize, 16), img.pixels.len);
+    try std.testing.expectEqual(@as(u8, 255), img.pixels[0]); // red pixel R
+    try std.testing.expectEqual(@as(u8, 0), img.pixels[1]); // red pixel G
+    try std.testing.expectEqual(@as(u8, 255), img.pixels[3]); // red pixel A
+    try std.testing.expectEqual(@as(u8, 255), img.pixels[5]); // green pixel G
+    try std.testing.expectEqual(@as(u8, 255), img.pixels[10]); // blue pixel B
 }

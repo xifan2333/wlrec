@@ -11,6 +11,8 @@ fn linkSystemLibs(mod: *std.Build.Module) void {
     mod.linkSystemLibrary("avcodec", .{});
     mod.linkSystemLibrary("avfilter", .{});
     mod.linkSystemLibrary("avutil", .{});
+    mod.linkSystemLibrary("freetype2", .{});
+    mod.linkSystemLibrary("fontconfig", .{});
     mod.link_libc = true;
 }
 
@@ -23,6 +25,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    translate_c.addSystemIncludePath(.{ .cwd_relative = "/usr/include/freetype2" });
     const c_mod = translate_c.createModule();
 
     const root_mod = b.createModule(.{
