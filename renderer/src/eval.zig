@@ -307,13 +307,19 @@ fn computeMorphedLayout(
     const pad_px = @min(ow, oh) * proj.frame.padding;
     const avail_w = @max(1.0, ow - pad_px * 2.0);
     const avail_h = @max(1.0, oh - pad_px * 2.0);
-    const split_gap = @max(12.0, ow * 0.015);
+    const split_gap = @max(12.0, @min(ow, oh) * 0.015);
     const src_aspect = if (src_h > 0) @as(f32, @floatFromInt(src_w)) / @as(f32, @floatFromInt(src_h)) else 16.0 / 9.0;
+    const is_portrait = oh > ow;
 
-    const split_sw = @max(1.0, avail_w * 0.64 - split_gap * 0.5);
-    const split_sh = @min(avail_h, split_sw / @max(src_aspect, 0.1));
-    const split_sy = (oh - split_sh) * 0.5;
-    const split_scr_px = [4]f32{ pad_px, split_sy, split_sw, split_sh };
+    const split_scr_px: [4]f32 = if (is_portrait) blk: {
+        const sh = @max(1.0, @min(avail_h * 0.48, avail_w / @max(src_aspect, 0.1)));
+        break :blk .{ pad_px, pad_px, avail_w, sh };
+    } else blk: {
+        const sw = @max(1.0, avail_w * 0.64 - split_gap * 0.5);
+        const sh = @min(avail_h, sw / @max(src_aspect, 0.1));
+        const sy = (oh - sh) * 0.5;
+        break :blk .{ pad_px, sy, sw, sh };
+    };
 
     const scr_px = lerpRect(base_px, split_scr_px, motion.split);
     const scr_norm = [4]f32{ scr_px[0] / ow, scr_px[1] / oh, scr_px[2] / ow, scr_px[3] / oh };
@@ -330,11 +336,16 @@ fn computeMorphedLayout(
 
     const cam_aspect = @as(f32, @floatFromInt(cam_w)) / @as(f32, @floatFromInt(cam_h));
     const pip = computePipRectPx(ow, oh, cam_aspect, proj.camera, motion.scale);
-    const split_cam_px = [4]f32{
-        pad_px + split_sw + split_gap,
-        split_sy,
+    const split_cam_px: [4]f32 = if (is_portrait) .{
+        pad_px,
+        pad_px + split_scr_px[3] + split_gap,
+        avail_w,
+        @max(1.0, avail_h - split_scr_px[3] - split_gap),
+    } else .{
+        pad_px + split_scr_px[2] + split_gap,
+        split_scr_px[1],
         @max(1.0, avail_w * 0.36 - split_gap * 0.5),
-        split_sh,
+        split_scr_px[3],
     };
 
     const cam_px = lerpRect(lerpRect(pip.rect, split_cam_px, motion.split), base_px, motion.fullcam);
@@ -590,4 +601,43 @@ test "evalFrame evaluates 9-point camera morph, FX fade envelopes, and generateA
     try std.testing.expectEqual(@as(usize, 2), auto_fallback.len);
     try std.testing.expect(auto_fallback[0].scale > 1.5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), auto_fallback[1].scale, 1e-4);
+}
+
+test "split layout adapts between landscape left-right and portrait top-bottom" {
+    const land_json =
+        \\{
+        \\  "version": "wlrec.project/v1",
+        \\  "output": { "width": 1920, "height": 1080, "fps": 30 },
+        \\  "sources": { "screen": "a.mp4", "camera": "c.mp4" },
+        \\  "motions": [{ "start_ms": 0, "end_ms": 200, "layout": "split", "ease": "linear" }],
+        \\  "camera": { "enabled": true, "shape": "rect", "pos": 8, "size": 0.2 }
+        \\}
+    ;
+    var land = try project.parseProjectJson(std.testing.allocator, land_json, null);
+    defer land.deinit();
+
+    const fl = evalFrame(&land, &.{}, 2000.0, 1920, 1080, 1280, 720, 500.0).?;
+    // Landscape: screen on left, camera on right, aligned vertically
+    try std.testing.expect(fl.cam_rect[0] > fl.screen_rect[0] + fl.screen_rect[2]);
+    try std.testing.expectApproxEqAbs(fl.screen_rect[1], fl.cam_rect[1], 1e-4);
+    try std.testing.expectApproxEqAbs(fl.screen_rect[3], fl.cam_rect[3], 1e-4);
+
+    const port_json =
+        \\{
+        \\  "version": "wlrec.project/v1",
+        \\  "output": { "width": 1080, "height": 1920, "fps": 30 },
+        \\  "sources": { "screen": "a.mp4", "camera": "c.mp4" },
+        \\  "motions": [{ "start_ms": 0, "end_ms": 200, "layout": "split", "ease": "linear" }],
+        \\  "camera": { "enabled": true, "shape": "rect", "pos": 8, "size": 0.2 }
+        \\}
+    ;
+    var port = try project.parseProjectJson(std.testing.allocator, port_json, null);
+    defer port.deinit();
+
+    const fp = evalFrame(&port, &.{}, 2000.0, 1920, 1080, 1280, 720, 500.0).?;
+    // Portrait: screen on top, camera on bottom, both spanning full available width
+    try std.testing.expectApproxEqAbs(fp.screen_rect[0], fp.cam_rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(fp.screen_rect[2], fp.cam_rect[2], 1e-4);
+    try std.testing.expect(fp.cam_rect[1] > fp.screen_rect[1] + fp.screen_rect[3]);
+    try std.testing.expect(fp.cam_rect[3] > 0.45);
 }
