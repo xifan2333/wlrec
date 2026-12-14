@@ -10,6 +10,8 @@ pub const media_engine = @import("media_engine.zig");
 pub const gpu_ui = @import("gpu_ui.zig");
 pub const widgets = @import("widgets.zig");
 pub const inspector = @import("inspector.zig");
+pub const timeline = @import("timeline.zig");
+pub const canvas_overlay = @import("canvas_overlay.zig");
 pub const shell_ui = @import("shell_ui.zig");
 
 pub const CliError = error{
@@ -212,8 +214,7 @@ fn handleKeyEvent(
             st.t_out_ms = @min(total_out_ms, st.t_out_ms + step_ms);
         },
         c.SDLK_ESCAPE => {
-            st.export_modal_open = false;
-            st.fx_menu_open = false;
+            st.timeline.fx_menu_open = false;
             st.inspector.selection = .none;
         },
         c.SDLK_S => {
@@ -335,10 +336,7 @@ fn renderWorkstationFrame(
     uploadLiveStageTextures(media, pipeline, &uniforms, cw, ch);
 
     ui.beginFrame(win_w, win_h);
-    var blocked_in = widgets.UiInput{};
-    const bg_in: *widgets.UiInput = if (st.export_modal_open) &blocked_in else in;
-
-    if (shell_ui.drawTopBar(ui, bg_in, sh, st, &media.proj) == .save) {
+    if (shell_ui.drawTopBar(ui, in, sh, st, &media.proj, false, false) == .save) {
         if (saveProjectFile(allocator, project_path, &media.proj)) {
             st.dirty = false;
         } else |err| {
@@ -347,13 +345,15 @@ fn renderWorkstationFrame(
     }
     shell_ui.drawStageBackdrop(ui, sh, &uniforms, media.proj.background.mode);
     ui.drawStage(sh.canvas, pipeline, &media.proj, &uniforms);
-    shell_ui.drawTransportBar(ui, bg_in, sh, st, media.proj.output.fps, total_out_ms);
+    const cov_res = canvas_overlay.drawCanvasOverlay(ui, in, sh.canvas, &st.canvas, st.inspector.selection, &media.proj, &uniforms);
+    if (cov_res.mutated) st.dirty = true;
+    _ = shell_ui.drawTransportBar(ui, in, sh, st, media.proj.output.fps, total_out_ms);
 
-    const insp_res = inspector.drawInspector(ui, bg_in, sh, &st.inspector, &media.proj);
+    const insp_res = inspector.drawInspector(ui, in, sh, &st.inspector, &media.proj);
     if (insp_res.mutated) st.dirty = true;
 
-    shell_ui.drawTimelineShell(ui, bg_in, sh, st, &media.proj, media.screen.duration_ms, total_out_ms);
-    shell_ui.drawExportModal(ui, in, win_w, win_h, st, &media.proj);
+    const tl_res = timeline.drawTimeline(ui, in, sh, &st.timeline, &st.inspector.selection, &media.proj, null, media.screen.duration_ms, &st.t_out_ms, total_out_ms);
+    if (tl_res.mutated) st.dirty = true;
     ui.flushBatches();
 }
 
