@@ -78,3 +78,6 @@ jobs:
           if [ -f renderer/build.zig ]; then
             (cd renderer && zig build && zig build test)
           fi
+          if [ -f studio/eval.test.mjs ]; then
+            node --test studio/eval.test.mjs
+          fi
