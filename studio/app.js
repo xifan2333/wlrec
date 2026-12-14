@@ -130,7 +130,11 @@ function syncVideoToTime(video, tSrcMs, playing) {
   const targetSec = Math.min(Math.max(0, tSrcMs / 1000), Math.max(0, (video.duration || 0) - 0.01));
   if (playing) {
     if (Math.abs(video.currentTime - targetSec) > 0.14) video.currentTime = targetSec;
-    if (video.paused) video.play().catch(() => {});
+    if (video.paused) {
+      video.play().catch((err) => {
+        if (err && err.name !== "AbortError") console.warn("video play warning:", err.message || err);
+      });
+    }
   } else {
     if (!video.paused) video.pause();
     if (Math.abs(video.currentTime - targetSec) > 0.02) video.currentTime = targetSec;
@@ -216,6 +220,8 @@ function syncInspectorFromProject() {
   const z = p.zooms[state.selectedZoomIdx];
   if (z) {
     zPanel.hidden = false;
+    $("in-zoom-start").value = (z.start_ms / 1000).toFixed(2);
+    $("in-zoom-end").value = (z.end_ms / 1000).toFixed(2);
     $("in-zoom-scale").value = z.scale;
     $("in-zoom-tr").value = z.transition_ms ?? 320;
     $("in-zoom-follow").checked = z.x === null || z.y === null;
@@ -285,6 +291,16 @@ function bindControls(canvas) {
   });
   bind("in-out-fps", (t) => (state.project.output.fps = Number(t.value)));
 
+  bind("in-zoom-start", (t) => {
+    const z = state.project.zooms[state.selectedZoomIdx];
+    const ms = Math.round(parseFloat(t.value) * 1000);
+    if (z && Number.isFinite(ms) && ms >= 0 && ms < z.end_ms - 50) { z.start_ms = ms; renderTimeline(); }
+  });
+  bind("in-zoom-end", (t) => {
+    const z = state.project.zooms[state.selectedZoomIdx];
+    const ms = Math.round(parseFloat(t.value) * 1000);
+    if (z && Number.isFinite(ms) && ms > z.start_ms + 50 && ms <= state.srcDurationMs) { z.end_ms = ms; renderTimeline(); }
+  });
   bind("in-zoom-scale", (t) => {
     const z = state.project.zooms[state.selectedZoomIdx];
     if (z) { z.scale = parseFloat(t.value); renderTimeline(); }
@@ -311,6 +327,28 @@ function bindControls(canvas) {
 
   $("btn-play").onclick = togglePlay;
   $("btn-save").onclick = saveProject;
+
+  $("btn-trim-in").onclick = () => {
+    ensureEditableClips();
+    const tSrc = mapOutputToSourceMs(state.project.clips, state.srcDurationMs, state.tOutMs);
+    const cl = state.project.clips[state.selectedClipIdx];
+    if (tSrc === null || !cl || tSrc <= cl.start_ms + 40 || tSrc >= cl.end_ms - 80) return;
+    cl.start_ms = Math.round(tSrc);
+    state.tOutMs = Math.min(state.tOutMs, totalOutputDurationMs(state.project.clips, state.srcDurationMs));
+    renderTimeline();
+    markDirty();
+  };
+
+  $("btn-trim-out").onclick = () => {
+    ensureEditableClips();
+    const tSrc = mapOutputToSourceMs(state.project.clips, state.srcDurationMs, state.tOutMs);
+    const cl = state.project.clips[state.selectedClipIdx];
+    if (tSrc === null || !cl || tSrc <= cl.start_ms + 80 || tSrc >= cl.end_ms - 40) return;
+    cl.end_ms = Math.round(tSrc);
+    state.tOutMs = Math.min(state.tOutMs, totalOutputDurationMs(state.project.clips, state.srcDurationMs));
+    renderTimeline();
+    markDirty();
+  };
 
   $("btn-split").onclick = () => {
     ensureEditableClips();
@@ -407,13 +445,40 @@ function bindControls(canvas) {
           qp: parseInt($("exp-qp").value, 10) || 23,
         }),
       });
-      const data = await res.json();
-      if (data.ok) {
-        state.dirty = false;
-        setStatus("Exported");
-        log.textContent = `Done in ${(data.elapsedMs / 1000).toFixed(2)}s\n${data.stdout || data.outputPath}`;
-      } else {
-        log.textContent = `Failed (code ${data.code}):\n${data.stderr || data.error}`;
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        log.textContent = `Failed: ${errData.error || res.status}`;
+        return;
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      let lines = [];
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const raw = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!raw) continue;
+          const ev = JSON.parse(raw);
+          if (ev.type === "log") {
+            lines.push(ev.line);
+            if (lines.length > 40) lines = lines.slice(-40);
+            log.textContent = lines.join("\n");
+          } else if (ev.type === "done") {
+            if (ev.ok) {
+              state.dirty = false;
+              setStatus("Exported");
+              lines.push(`Done in ${(ev.elapsedMs / 1000).toFixed(2)}s -> ${ev.outputPath}`);
+            } else {
+              lines.push(`Failed (code ${ev.code}): ${ev.error || ""}`);
+            }
+            log.textContent = lines.join("\n");
+          }
+        }
       }
     } finally {
       runBtn.disabled = false;

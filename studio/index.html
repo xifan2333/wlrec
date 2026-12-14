@@ -63,6 +63,8 @@
 
         <section class="panel" id="zoom-inspector" hidden>
           <h3>Selected Zoom</h3>
+          <label class="row"><span>Start (s)</span><input id="in-zoom-start" type="number" min="0" step="0.1" /></label>
+          <label class="row"><span>End (s)</span><input id="in-zoom-end" type="number" min="0.1" step="0.1" /></label>
           <label class="row"><span>Scale</span><input id="in-zoom-scale" type="range" min="1.1" max="4" step="0.1" /></label>
           <label class="row"><span>Transition</span><input id="in-zoom-tr" type="range" min="0" max="1000" step="20" /></label>
           <label class="row"><span>Follow Cursor</span><input id="in-zoom-follow" type="checkbox" /></label>
@@ -95,6 +97,8 @@
         <button id="btn-play" class="btn btn-primary">Play</button>
         <span id="timecode" class="mono">00:00.00 / 00:00.00</span>
         <div class="spacer"></div>
+        <button id="btn-trim-in" class="btn">Trim In</button>
+        <button id="btn-trim-out" class="btn">Trim Out</button>
         <button id="btn-split" class="btn">Split Clip</button>
         <button id="btn-del-clip" class="btn">Delete Clip</button>
         <button id="btn-reset-clips" class="btn">Reset Clips</button>

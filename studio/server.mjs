@@ -2,6 +2,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { pipeline } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { normalizeProject } from "./eval.mjs";
@@ -39,6 +40,21 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+function isAllowedLocalHost(hostHeader) {
+  if (!hostHeader) return false;
+  return /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(hostHeader);
+}
+
+function validateMutationHeaders(req) {
+  if (!isAllowedLocalHost(req.headers.host)) throw new Error("Forbidden Host");
+  const origin = req.headers.origin;
+  if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+    throw new Error("Forbidden Origin");
+  }
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (!ct.startsWith("application/json")) throw new Error("Content-Type must be application/json");
+}
+
 async function readBodyJson(req, maxBytes = 2 * 1024 * 1024) {
   const chunks = [];
   let total = 0;
@@ -49,6 +65,15 @@ async function readBodyJson(req, maxBytes = 2 * 1024 * 1024) {
   }
   const raw = Buffer.concat(chunks).toString("utf8");
   return raw ? JSON.parse(raw) : {};
+}
+
+function streamFileToRes(filePath, opts, res) {
+  const rs = fs.createReadStream(filePath, opts);
+  pipeline(rs, res, (err) => {
+    if (err && err.code !== "ERR_STREAM_PREMATURE_CLOSE") {
+      console.error(`media stream error (${filePath}): ${err.message}`);
+    }
+  });
 }
 
 function serveMediaWithRange(req, res, filePath) {
@@ -69,7 +94,7 @@ function serveMediaWithRange(req, res, filePath) {
       "Accept-Ranges": "bytes",
       "Cache-Control": "no-store",
     });
-    fs.createReadStream(filePath).pipe(res);
+    streamFileToRes(filePath, undefined, res);
     return;
   }
 
@@ -93,7 +118,7 @@ function serveMediaWithRange(req, res, filePath) {
     "Accept-Ranges": "bytes",
     "Cache-Control": "no-store",
   });
-  fs.createReadStream(filePath, { start, end }).pipe(res);
+  streamFileToRes(filePath, { start, end }, res);
 }
 
 function validateIntervals(proj) {
@@ -109,28 +134,64 @@ function validateIntervals(proj) {
   }
 }
 
+function resolveConfinedOutput(projectDir, rawOut) {
+  const name = typeof rawOut === "string" && rawOut.trim() ? rawOut.trim() : "export.mp4";
+  if (path.isAbsolute(name)) throw new Error("Export output must be a relative filename inside the project directory");
+  const resolved = path.resolve(projectDir, name);
+  const rel = path.relative(projectDir, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error("Export output escapes project directory");
+  }
+  if (!/\.(mp4|mkv)$/i.test(resolved)) {
+    throw new Error("Export output must end with .mp4 or .mkv");
+  }
+  return resolved;
+}
+
 function resolveRendererBin() {
   return fs.existsSync(LOCAL_RENDERER) ? LOCAL_RENDERER : "wlrec-render";
 }
 
-function runRenderer(bin, projectPath, outputPath, encoder, qp) {
+function streamRendererNdjson(res, bin, projectPath, outputPath, encoder, qp) {
   return new Promise((resolve) => {
     const t0 = Date.now();
+    res.writeHead(200, {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+    });
+
+    const emit = (obj) => {
+      if (!res.writableEnded) res.write(`${JSON.stringify(obj)}\n`);
+    };
+
     const args = [projectPath, "-o", outputPath, "--encoder", encoder, "--qp", String(qp)];
+    emit({ type: "start", outputPath, encoder, qp });
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => {
-      stdout += d.toString();
-    });
-    child.stderr.on("data", (d) => {
-      stderr += d.toString();
-    });
+
+    let capturedBytes = 0;
+    const maxLogBytes = 256 * 1024;
+    const forward = (streamName) => (chunk) => {
+      if (capturedBytes >= maxLogBytes) return;
+      const text = chunk.toString("utf8");
+      capturedBytes += chunk.length;
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim()) emit({ type: "log", stream: streamName, line });
+      }
+    };
+
+    child.stdout.on("data", forward("stdout"));
+    child.stderr.on("data", forward("stderr"));
+
     child.on("error", (err) => {
-      resolve({ ok: false, code: -1, stdout, stderr: err.message, elapsedMs: Date.now() - t0 });
+      emit({ type: "done", ok: false, code: -1, error: err.message, outputPath, elapsedMs: Date.now() - t0 });
+      res.end();
+      resolve();
     });
     child.on("close", (code) => {
-      resolve({ ok: code === 0, code, stdout: stdout.trim(), stderr: stderr.trim(), elapsedMs: Date.now() - t0 });
+      emit({ type: "done", ok: code === 0, code, outputPath, elapsedMs: Date.now() - t0 });
+      res.end();
+      resolve();
     });
   });
 }
@@ -161,7 +222,10 @@ function parseCli(argv) {
 
 export function createStudioServer(projectPath) {
   const projectDir = path.dirname(projectPath);
-  let activeProject = normalizeProject(JSON.parse(fs.readFileSync(projectPath, "utf8")));
+  const initialProject = normalizeProject(JSON.parse(fs.readFileSync(projectPath, "utf8")));
+  // Keep sources server-immutable over HTTP to prevent arbitrary local file reads via /media/*.
+  const pinnedSources = Object.freeze({ ...initialProject.sources });
+  let activeProject = initialProject;
   let exporting = false;
 
   const resolveSource = (rel) => {
@@ -170,7 +234,7 @@ export function createStudioServer(projectPath) {
   };
 
   const saveProjectAtomic = (nextRaw) => {
-    const normalized = normalizeProject(nextRaw);
+    const normalized = normalizeProject({ ...nextRaw, sources: { ...pinnedSources } });
     validateIntervals(normalized);
     const tmpPath = `${projectPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmpPath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
@@ -180,6 +244,11 @@ export function createStudioServer(projectPath) {
   };
 
   return http.createServer(async (req, res) => {
+    if (!isAllowedLocalHost(req.headers.host)) {
+      sendJson(res, 403, { ok: false, error: "Forbidden Host" });
+      return;
+    }
+
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = url.pathname;
 
@@ -197,15 +266,15 @@ export function createStudioServer(projectPath) {
       }
 
       if (req.method === "GET" && pathname === "/media/screen") {
-        serveMediaWithRange(req, res, resolveSource(activeProject.sources.screen));
+        serveMediaWithRange(req, res, resolveSource(pinnedSources.screen));
         return;
       }
       if (req.method === "GET" && pathname === "/media/camera") {
-        serveMediaWithRange(req, res, resolveSource(activeProject.sources.camera));
+        serveMediaWithRange(req, res, resolveSource(pinnedSources.camera));
         return;
       }
       if (req.method === "GET" && pathname === "/media/track") {
-        const tp = resolveSource(activeProject.sources.track);
+        const tp = resolveSource(pinnedSources.track);
         if (!tp || !fs.existsSync(tp)) {
           res.writeHead(204);
           res.end();
@@ -227,6 +296,7 @@ export function createStudioServer(projectPath) {
       }
 
       if (req.method === "PUT" && pathname === "/api/project") {
+        validateMutationHeaders(req);
         const body = await readBodyJson(req);
         const saved = saveProjectAtomic(body);
         sendJson(res, 200, { ok: true, project: saved });
@@ -234,6 +304,7 @@ export function createStudioServer(projectPath) {
       }
 
       if (req.method === "POST" && pathname === "/api/export") {
+        validateMutationHeaders(req);
         if (exporting) {
           sendJson(res, 409, { ok: false, error: "An export is already in progress" });
           return;
@@ -242,13 +313,11 @@ export function createStudioServer(projectPath) {
         if (body.project) saveProjectAtomic(body.project);
         const encoder = ["auto", "vaapi", "libx264"].includes(body.encoder) ? body.encoder : "auto";
         const qp = Number.isInteger(body.qp) && body.qp >= 0 && body.qp <= 51 ? body.qp : 23;
-        const rawOut = typeof body.output === "string" && body.output.trim() ? body.output.trim() : "export.mp4";
-        const outputPath = path.isAbsolute(rawOut) ? rawOut : path.resolve(projectDir, rawOut);
+        const outputPath = resolveConfinedOutput(projectDir, body.output);
 
         exporting = true;
         try {
-          const result = await runRenderer(resolveRendererBin(), projectPath, outputPath, encoder, qp);
-          sendJson(res, result.ok ? 200 : 500, { ...result, outputPath });
+          await streamRendererNdjson(res, resolveRendererBin(), projectPath, outputPath, encoder, qp);
         } finally {
           exporting = false;
         }
@@ -258,7 +327,11 @@ export function createStudioServer(projectPath) {
       res.writeHead(404);
       res.end("Not found");
     } catch (err) {
-      sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      if (!res.headersSent) {
+        sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      } else {
+        res.end();
+      }
     }
   });
 }
