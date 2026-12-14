@@ -25,13 +25,26 @@ pub const GlError = error{
     ZeroCopyUnavailable,
 };
 
-const vertex_shader_source: [:0]const u8 =
+// Headless FBO vertex shader (row 0 = top in VA-API / video memory).
+const vs_fbo_source: [:0]const u8 =
     \\#version 300 es
     \\out vec2 v_uv;
     \\void main() {
     \\  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
     \\  gl_Position = vec4(pos, 0.0, 1.0);
     \\  v_uv = pos * 0.5 + 0.5;
+    \\}
+    \\
+;
+
+// Window surface vertex shader (OpenGL window origin = bottom-left, flip V so v_uv.y=0 at top).
+const vs_window_source: [:0]const u8 =
+    \\#version 300 es
+    \\out vec2 v_uv;
+    \\void main() {
+    \\  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+    \\  gl_Position = vec4(pos, 0.0, 1.0);
+    \\  v_uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
     \\}
     \\
 ;
@@ -52,26 +65,35 @@ const zero_copy_candidates = [_]VaFormatCandidate{
 
 const UniformLocs = struct {
     resolution: c.GLint,
-    bg_top: c.GLint,
-    bg_bottom: c.GLint,
+    bg_mode: c.GLint,
+    bg_start: c.GLint,
+    bg_end: c.GLint,
+    bg_dir: c.GLint,
+    bg_img_size: c.GLint,
+    bg_blur: c.GLint,
     screen_rect: c.GLint,
-    radius: c.GLint,
-    shadow: c.GLint,
+    screen_style: c.GLint,
     zoom: c.GLint,
     cam_rect: c.GLint,
-    cam_radius: c.GLint,
+    cam_style: c.GLint,
     cursor: c.GLint,
+    fx_count: c.GLint,
+    fx_rect: c.GLint,
+    fx_meta: c.GLint,
+    has_overlay: c.GLint,
     screen_tex: c.GLint,
     cam_tex: c.GLint,
+    bg_tex: c.GLint,
+    overlay_tex: c.GLint,
 };
 
-const TextureSlot = struct {
+pub const TextureSlot = struct {
     id: c.GLuint = 0,
     width: u32 = 0,
     height: u32 = 0,
     last_seq: u64 = 0,
 
-    fn initDummy() TextureSlot {
+    pub fn initDummy(transparent: bool) TextureSlot {
         var id: c.GLuint = 0;
         c.glGenTextures(1, &id);
         c.glBindTexture(c.GL_TEXTURE_2D, id);
@@ -79,12 +101,12 @@ const TextureSlot = struct {
         c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
         c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
         c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
-        const black = [_]u8{ 0, 0, 0, 255 };
-        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, 1, 1, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &black);
+        const px = if (transparent) [_]u8{ 0, 0, 0, 0 } else [_]u8{ 0, 0, 0, 255 };
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, 1, 1, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &px);
         return .{ .id = id, .width = 1, .height = 1, .last_seq = 0 };
     }
 
-    fn upload(self: *TextureSlot, unit: c.GLenum, width: u32, height: u32, pixels: []const u8, seq: u64) void {
+    pub fn upload(self: *TextureSlot, unit: c.GLenum, width: u32, height: u32, pixels: []const u8, seq: u64) void {
         if (seq != 0 and seq == self.last_seq and self.width == width and self.height == height) return;
         c.glActiveTexture(unit);
         c.glBindTexture(c.GL_TEXTURE_2D, self.id);
@@ -119,11 +141,235 @@ const TextureSlot = struct {
         self.last_seq = seq;
     }
 
-    fn deinit(self: *TextureSlot) void {
+    pub fn deinit(self: *TextureSlot) void {
         if (self.id != 0) {
             c.glDeleteTextures(1, &self.id);
             self.id = 0;
         }
+    }
+};
+
+fn compileShader(shader_type: c.GLenum, source: [:0]const u8) GlError!c.GLuint {
+    const shader = c.glCreateShader(shader_type);
+    if (shader == 0) return GlError.ShaderCompileFailed;
+    errdefer c.glDeleteShader(shader);
+
+    const ptrs = [_][*c]const u8{source.ptr};
+    c.glShaderSource(shader, 1, &ptrs, null);
+    c.glCompileShader(shader);
+
+    var ok: c.GLint = 0;
+    c.glGetShaderiv(shader, c.GL_COMPILE_STATUS, &ok);
+    if (ok == 0) {
+        var log_buf: [512]u8 = undefined;
+        var len: c.GLsizei = 0;
+        c.glGetShaderInfoLog(shader, log_buf.len, &len, &log_buf);
+        const msg = log_buf[0..@min(@as(usize, @intCast(@max(0, len))), log_buf.len)];
+        std.log.err("gl shader compile failed: {s}", .{msg});
+        return GlError.ShaderCompileFailed;
+    }
+    return shader;
+}
+
+fn queryUniformLocs(prog: c.GLuint) UniformLocs {
+    return .{
+        .resolution = c.glGetUniformLocation(prog, "u_resolution"),
+        .bg_mode = c.glGetUniformLocation(prog, "u_bg_mode"),
+        .bg_start = c.glGetUniformLocation(prog, "u_bg_start"),
+        .bg_end = c.glGetUniformLocation(prog, "u_bg_end"),
+        .bg_dir = c.glGetUniformLocation(prog, "u_bg_dir"),
+        .bg_img_size = c.glGetUniformLocation(prog, "u_bg_img_size"),
+        .bg_blur = c.glGetUniformLocation(prog, "u_bg_blur"),
+        .screen_rect = c.glGetUniformLocation(prog, "u_screen_rect"),
+        .screen_style = c.glGetUniformLocation(prog, "u_screen_style"),
+        .zoom = c.glGetUniformLocation(prog, "u_zoom"),
+        .cam_rect = c.glGetUniformLocation(prog, "u_cam_rect"),
+        .cam_style = c.glGetUniformLocation(prog, "u_cam_style"),
+        .cursor = c.glGetUniformLocation(prog, "u_cursor"),
+        .fx_count = c.glGetUniformLocation(prog, "u_fx_count"),
+        .fx_rect = c.glGetUniformLocation(prog, "u_fx_rect"),
+        .fx_meta = c.glGetUniformLocation(prog, "u_fx_meta"),
+        .has_overlay = c.glGetUniformLocation(prog, "u_has_overlay"),
+        .screen_tex = c.glGetUniformLocation(prog, "u_screen_tex"),
+        .cam_tex = c.glGetUniformLocation(prog, "u_cam_tex"),
+        .bg_tex = c.glGetUniformLocation(prog, "u_bg_tex"),
+        .overlay_tex = c.glGetUniformLocation(prog, "u_overlay_tex"),
+    };
+}
+
+/// Pure GLES 3.0 Screen Studio shader pipeline reusable by both headless `GlCompositor`
+/// and windowed SDL3 `wlrec-studio` without duplicating shader or uniform bindings.
+pub const ComposePipeline = struct {
+    program: c.GLuint,
+    vao: c.GLuint,
+    locs: UniformLocs,
+    screen_tex: TextureSlot,
+    cam_tex: TextureSlot,
+    bg_tex: TextureSlot,
+    overlay_tex: TextureSlot,
+    has_bg_image: bool = false,
+    has_overlay: bool = false,
+
+    pub fn init(flip_y_for_window: bool) GlError!ComposePipeline {
+        const vs = try compileShader(c.GL_VERTEX_SHADER, if (flip_y_for_window) vs_window_source else vs_fbo_source);
+        defer c.glDeleteShader(vs);
+        const fs = try compileShader(c.GL_FRAGMENT_SHADER, compose_frag_source);
+        defer c.glDeleteShader(fs);
+
+        const prog = c.glCreateProgram();
+        if (prog == 0) return GlError.ProgramLinkFailed;
+        errdefer c.glDeleteProgram(prog);
+        c.glAttachShader(prog, vs);
+        c.glAttachShader(prog, fs);
+        c.glLinkProgram(prog);
+
+        var linked: c.GLint = 0;
+        c.glGetProgramiv(prog, c.GL_LINK_STATUS, &linked);
+        if (linked == 0) return GlError.ProgramLinkFailed;
+
+        var vao: c.GLuint = 0;
+        c.glGenVertexArrays(1, &vao);
+
+        return .{
+            .program = prog,
+            .vao = vao,
+            .locs = queryUniformLocs(prog),
+            .screen_tex = TextureSlot.initDummy(false),
+            .cam_tex = TextureSlot.initDummy(false),
+            .bg_tex = TextureSlot.initDummy(false),
+            .overlay_tex = TextureSlot.initDummy(true),
+        };
+    }
+
+    pub fn deinit(self: *ComposePipeline) void {
+        self.screen_tex.deinit();
+        self.cam_tex.deinit();
+        self.bg_tex.deinit();
+        self.overlay_tex.deinit();
+        if (self.vao != 0) c.glDeleteVertexArrays(1, &self.vao);
+        if (self.program != 0) c.glDeleteProgram(self.program);
+        self.vao = 0;
+        self.program = 0;
+    }
+
+    pub fn uploadScreen(self: *ComposePipeline, width: u32, height: u32, pixels: []const u8, seq: u64) void {
+        self.screen_tex.upload(c.GL_TEXTURE0, width, height, pixels, seq);
+    }
+
+    pub fn uploadCamera(self: *ComposePipeline, width: u32, height: u32, pixels: []const u8, seq: u64) void {
+        self.cam_tex.upload(c.GL_TEXTURE1, width, height, pixels, seq);
+    }
+
+    pub fn uploadBgImage(self: *ComposePipeline, width: u32, height: u32, pixels: []const u8, seq: u64) void {
+        self.bg_tex.upload(c.GL_TEXTURE2, width, height, pixels, seq);
+        self.has_bg_image = width > 0 and height > 0;
+    }
+
+    pub fn clearBgImage(self: *ComposePipeline) void {
+        self.has_bg_image = false;
+    }
+
+    pub fn uploadOverlay(self: *ComposePipeline, width: u32, height: u32, pixels: []const u8, seq: u64) void {
+        self.overlay_tex.upload(c.GL_TEXTURE3, width, height, pixels, seq);
+        self.has_overlay = width > 0 and height > 0;
+    }
+
+    pub fn clearOverlay(self: *ComposePipeline) void {
+        self.has_overlay = false;
+    }
+
+    fn bindTextures(self: *const ComposePipeline) void {
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.screen_tex.id);
+        c.glActiveTexture(c.GL_TEXTURE1);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.cam_tex.id);
+        c.glActiveTexture(c.GL_TEXTURE2);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.bg_tex.id);
+        c.glActiveTexture(c.GL_TEXTURE3);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.overlay_tex.id);
+        c.glUniform1i(self.locs.screen_tex, 0);
+        c.glUniform1i(self.locs.cam_tex, 1);
+        c.glUniform1i(self.locs.bg_tex, 2);
+        c.glUniform1i(self.locs.overlay_tex, 3);
+    }
+
+    fn bindBackgroundUniforms(self: *const ComposePipeline, bg: project.BackgroundSpec, width: u32, height: u32) void {
+        const mode_i: c.GLint = switch (bg.mode) {
+            .gradient => 0,
+            .solid => 1,
+            .image => 2,
+            .none => 3,
+        };
+        const rad = (bg.angle_deg - 90.0) * (std.math.pi / 180.0);
+        c.glUniform2f(self.locs.resolution, @floatFromInt(width), @floatFromInt(height));
+        c.glUniform1i(self.locs.bg_mode, mode_i);
+        c.glUniform3f(self.locs.bg_start, bg.color_start.r, bg.color_start.g, bg.color_start.b);
+        c.glUniform3f(self.locs.bg_end, bg.color_end.r, bg.color_end.g, bg.color_end.b);
+        c.glUniform2f(self.locs.bg_dir, @cos(rad), @sin(rad));
+        if (self.has_bg_image) {
+            c.glUniform2f(self.locs.bg_img_size, @floatFromInt(self.bg_tex.width), @floatFromInt(self.bg_tex.height));
+        } else {
+            c.glUniform2f(self.locs.bg_img_size, 0.0, 0.0);
+        }
+        c.glUniform1f(self.locs.bg_blur, bg.blur_px);
+    }
+
+    fn bindFxUniforms(self: *const ComposePipeline, uniforms: *const eval.FrameUniforms) void {
+        const count = @min(uniforms.gpu_fx_count, eval.max_gpu_fx);
+        c.glUniform1i(self.locs.fx_count, @intCast(count));
+        if (count == 0) return;
+
+        var rects: [eval.max_gpu_fx * 4]f32 = @splat(0.0);
+        var metas: [eval.max_gpu_fx * 4]f32 = @splat(0.0);
+        for (0..count) |i| {
+            @memcpy(rects[i * 4 ..][0..4], &uniforms.gpu_fx[i].rect);
+            @memcpy(metas[i * 4 ..][0..4], &uniforms.gpu_fx[i].meta);
+        }
+        c.glUniform4fv(self.locs.fx_rect, @intCast(count), &rects[0]);
+        c.glUniform4fv(self.locs.fx_meta, @intCast(count), &metas[0]);
+    }
+
+    pub fn draw(
+        self: *const ComposePipeline,
+        fbo: c.GLuint,
+        vp_x: i32,
+        vp_y: i32,
+        vp_w: u32,
+        vp_h: u32,
+        proj: *const project.Project,
+        uniforms: *const eval.FrameUniforms,
+    ) void {
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
+        c.glViewport(vp_x, vp_y, @intCast(vp_w), @intCast(vp_h));
+        c.glUseProgram(self.program);
+        c.glBindVertexArray(self.vao);
+
+        self.bindTextures();
+        self.bindBackgroundUniforms(proj.background, vp_w, vp_h);
+
+        c.glUniform4fv(self.locs.screen_rect, 1, &uniforms.screen_rect[0]);
+        c.glUniform4f(
+            self.locs.screen_style,
+            proj.frame.radius,
+            proj.frame.shadow,
+            uniforms.screen_alpha,
+            uniforms.tilt_rad,
+        );
+        c.glUniform3fv(self.locs.zoom, 1, &uniforms.zoom[0]);
+
+        c.glUniform4fv(self.locs.cam_rect, 1, &uniforms.cam_rect[0]);
+        c.glUniform4f(
+            self.locs.cam_style,
+            uniforms.cam_radius,
+            uniforms.cam_alpha,
+            if (proj.camera.mirror) 1.0 else 0.0,
+            uniforms.cam_aspect,
+        );
+        c.glUniform4fv(self.locs.cursor, 1, &uniforms.cursor[0]);
+        self.bindFxUniforms(uniforms);
+        c.glUniform1f(self.locs.has_overlay, if (self.has_overlay) 1.0 else 0.0);
+
+        c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
     }
 };
 
@@ -224,28 +470,6 @@ pub const SwRenderTarget = struct {
     }
 };
 
-fn compileShader(shader_type: c.GLenum, source: [:0]const u8) GlError!c.GLuint {
-    const shader = c.glCreateShader(shader_type);
-    if (shader == 0) return GlError.ShaderCompileFailed;
-    errdefer c.glDeleteShader(shader);
-
-    const ptrs = [_][*c]const u8{source.ptr};
-    c.glShaderSource(shader, 1, &ptrs, null);
-    c.glCompileShader(shader);
-
-    var ok: c.GLint = 0;
-    c.glGetShaderiv(shader, c.GL_COMPILE_STATUS, &ok);
-    if (ok == 0) {
-        var log_buf: [512]u8 = undefined;
-        var len: c.GLsizei = 0;
-        c.glGetShaderInfoLog(shader, log_buf.len, &len, &log_buf);
-        const msg = log_buf[0..@min(@as(usize, @intCast(@max(0, len))), log_buf.len)];
-        std.log.err("gl shader compile failed: {s}", .{msg});
-        return GlError.ShaderCompileFailed;
-    }
-    return shader;
-}
-
 fn closeDescFds(desc: *const c.VADRMPRIMESurfaceDescriptor) void {
     const count = @min(@as(usize, desc.num_objects), 4);
     for (0..count) |i| {
@@ -253,52 +477,13 @@ fn closeDescFds(desc: *const c.VADRMPRIMESurfaceDescriptor) void {
     }
 }
 
-fn linkComposeProgram() GlError!struct { program: c.GLuint, locs: UniformLocs } {
-    const vs = try compileShader(c.GL_VERTEX_SHADER, vertex_shader_source);
-    defer c.glDeleteShader(vs);
-    const fs = try compileShader(c.GL_FRAGMENT_SHADER, compose_frag_source);
-    defer c.glDeleteShader(fs);
-
-    const prog = c.glCreateProgram();
-    if (prog == 0) return GlError.ProgramLinkFailed;
-    errdefer c.glDeleteProgram(prog);
-    c.glAttachShader(prog, vs);
-    c.glAttachShader(prog, fs);
-    c.glLinkProgram(prog);
-    var linked: c.GLint = 0;
-    c.glGetProgramiv(prog, c.GL_LINK_STATUS, &linked);
-    if (linked == 0) return GlError.ProgramLinkFailed;
-
-    return .{
-        .program = prog,
-        .locs = .{
-            .resolution = c.glGetUniformLocation(prog, "u_resolution"),
-            .bg_top = c.glGetUniformLocation(prog, "u_bg_top"),
-            .bg_bottom = c.glGetUniformLocation(prog, "u_bg_bottom"),
-            .screen_rect = c.glGetUniformLocation(prog, "u_screen_rect"),
-            .radius = c.glGetUniformLocation(prog, "u_radius"),
-            .shadow = c.glGetUniformLocation(prog, "u_shadow"),
-            .zoom = c.glGetUniformLocation(prog, "u_zoom"),
-            .cam_rect = c.glGetUniformLocation(prog, "u_cam_rect"),
-            .cam_radius = c.glGetUniformLocation(prog, "u_cam_radius"),
-            .cursor = c.glGetUniformLocation(prog, "u_cursor"),
-            .screen_tex = c.glGetUniformLocation(prog, "u_screen_tex"),
-            .cam_tex = c.glGetUniformLocation(prog, "u_cam_tex"),
-        },
-    };
-}
-
-/// Headless GBM + EGL + OpenGL ES 3.0 compositor executing the shared `shaders/compose.frag`.
+/// Headless GBM + EGL + OpenGL ES 3.0 compositor executing the shared `ComposePipeline`.
 pub const GlCompositor = struct {
     drm_fd: std.posix.fd_t,
     gbm: *c.gbm_device,
     egl_display: c.EGLDisplay,
     egl_context: c.EGLContext,
-    program: c.GLuint,
-    vao: c.GLuint,
-    locs: UniformLocs,
-    screen_tex: TextureSlot,
-    cam_tex: TextureSlot,
+    pipeline: ComposePipeline,
 
     pub fn init(allocator: std.mem.Allocator, device_path: ?[]const u8) GlError!GlCompositor {
         const path = device_path orelse resolveDrmDevice();
@@ -337,12 +522,8 @@ pub const GlCompositor = struct {
 
         if (c.eglMakeCurrent(dpy, null, null, ctx) == c.EGL_FALSE) return GlError.EglInitFailed;
 
-        const linked = try linkComposeProgram();
-        errdefer c.glDeleteProgram(linked.program);
-
-        var vao: c.GLuint = 0;
-        c.glGenVertexArrays(1, &vao);
-        c.glBindVertexArray(vao);
+        var pipeline = try ComposePipeline.init(false);
+        errdefer pipeline.deinit();
 
         const owned_fd = drm_fd;
         drm_fd = -1;
@@ -351,19 +532,12 @@ pub const GlCompositor = struct {
             .gbm = gbm,
             .egl_display = dpy,
             .egl_context = ctx,
-            .program = linked.program,
-            .vao = vao,
-            .locs = linked.locs,
-            .screen_tex = TextureSlot.initDummy(),
-            .cam_tex = TextureSlot.initDummy(),
+            .pipeline = pipeline,
         };
     }
 
     pub fn deinit(self: *GlCompositor) void {
-        self.screen_tex.deinit();
-        self.cam_tex.deinit();
-        if (self.vao != 0) c.glDeleteVertexArrays(1, &self.vao);
-        if (self.program != 0) c.glDeleteProgram(self.program);
+        self.pipeline.deinit();
         _ = c.eglMakeCurrent(self.egl_display, null, null, null);
         _ = c.eglDestroyContext(self.egl_display, self.egl_context);
         _ = c.eglTerminate(self.egl_display);
@@ -506,11 +680,23 @@ pub const GlCompositor = struct {
     }
 
     pub fn uploadScreen(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
-        self.screen_tex.upload(c.GL_TEXTURE0, width, height, pixels, seq);
+        self.pipeline.uploadScreen(width, height, pixels, seq);
     }
 
     pub fn uploadCamera(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
-        self.cam_tex.upload(c.GL_TEXTURE1, width, height, pixels, seq);
+        self.pipeline.uploadCamera(width, height, pixels, seq);
+    }
+
+    pub fn uploadBgImage(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
+        self.pipeline.uploadBgImage(width, height, pixels, seq);
+    }
+
+    pub fn uploadOverlay(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
+        self.pipeline.uploadOverlay(width, height, pixels, seq);
+    }
+
+    pub fn clearOverlay(self: *GlCompositor) void {
+        self.pipeline.clearOverlay();
     }
 
     /// Draw one composited frame into `fbo` and wait for GPU completion before VAAPI/readback handoff.
@@ -519,52 +705,18 @@ pub const GlCompositor = struct {
         fbo: c.GLuint,
         width: u32,
         height: u32,
-        style: project.StyleSpec,
-        cam_radius: f32,
-        uniforms: eval.FrameUniforms,
+        proj: *const project.Project,
+        uniforms: *const eval.FrameUniforms,
     ) void {
-        c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
-        c.glViewport(0, 0, @intCast(width), @intCast(height));
-        c.glUseProgram(self.program);
-        c.glBindVertexArray(self.vao);
-
-        c.glActiveTexture(c.GL_TEXTURE0);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.screen_tex.id);
-        c.glActiveTexture(c.GL_TEXTURE1);
-        c.glBindTexture(c.GL_TEXTURE_2D, self.cam_tex.id);
-
-        c.glUniform2f(self.locs.resolution, @floatFromInt(width), @floatFromInt(height));
-        c.glUniform3f(self.locs.bg_top, style.bg_top.r, style.bg_top.g, style.bg_top.b);
-        c.glUniform3f(self.locs.bg_bottom, style.bg_bottom.r, style.bg_bottom.g, style.bg_bottom.b);
-        c.glUniform4f(
-            self.locs.screen_rect,
-            uniforms.screen_rect[0],
-            uniforms.screen_rect[1],
-            uniforms.screen_rect[2],
-            uniforms.screen_rect[3],
-        );
-        c.glUniform1f(self.locs.radius, style.radius);
-        c.glUniform1f(self.locs.shadow, style.shadow);
-        c.glUniform3f(self.locs.zoom, uniforms.zoom[0], uniforms.zoom[1], uniforms.zoom[2]);
-        c.glUniform4f(
-            self.locs.cam_rect,
-            uniforms.cam_rect[0],
-            uniforms.cam_rect[1],
-            uniforms.cam_rect[2],
-            uniforms.cam_rect[3],
-        );
-        c.glUniform1f(self.locs.cam_radius, cam_radius);
-        c.glUniform3f(self.locs.cursor, uniforms.cursor[0], uniforms.cursor[1], uniforms.cursor[2]);
-        c.glUniform1i(self.locs.screen_tex, 0);
-        c.glUniform1i(self.locs.cam_tex, 1);
-
-        c.glDrawArrays(c.GL_TRIANGLES, 0, 3);
+        self.pipeline.draw(fbo, 0, 0, width, height, proj, uniforms);
         c.glFinish();
     }
 };
 
-test "GlCompositor structural checks and shader embedding" {
+test "GlCompositor structural checks and upgraded compose.frag embedding" {
     try std.testing.expect(@sizeOf(GlCompositor) > 0);
-    try std.testing.expect(std.mem.indexOf(u8, compose_frag_source, "uniform vec3 u_zoom;") != null);
+    try std.testing.expect(@sizeOf(ComposePipeline) > 0);
+    try std.testing.expect(std.mem.indexOf(u8, compose_frag_source, "uniform vec4 u_fx_rect[8];") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compose_frag_source, "sdArrowPointer") != null);
     try std.testing.expect(resolveDrmDevice().len > 0);
 }

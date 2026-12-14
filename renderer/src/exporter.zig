@@ -595,7 +595,7 @@ fn renderVideoLoop(
         ) orelse break;
 
         uploadSourceFrames(screen, maybe_cam, proj.camera.enabled, gl, uniforms.t_src_ms);
-        gl.renderToFbo(backend.fbo(), proj.output.width, proj.output.height, proj.style, proj.camera.radius, uniforms);
+        gl.renderToFbo(backend.fbo(), proj.output.width, proj.output.height, proj, &uniforms);
         try backend.submitRendered(@intCast(fi), out_fmt, video_stream, pkt.?, stats);
         stats.frames_rendered += 1;
     }

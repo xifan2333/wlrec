@@ -1,12 +1,13 @@
 const std = @import("std");
-pub const c = @import("c");
-pub const project = @import("project.zig");
-pub const eval = @import("eval.zig");
-pub const decoder = @import("decoder.zig");
-pub const callout_raster = @import("callout_raster.zig");
-pub const gl_compositor = @import("gl_compositor.zig");
-pub const audio_clip = @import("audio_clip.zig");
-pub const exporter = @import("exporter.zig");
+pub const lib = @import("lib.zig");
+pub const c = lib.c;
+pub const project = lib.project;
+pub const eval = lib.eval;
+pub const decoder = lib.decoder;
+pub const callout_raster = lib.callout_raster;
+pub const gl_compositor = lib.gl_compositor;
+pub const audio_clip = lib.audio_clip;
+pub const exporter = lib.exporter;
 
 pub const CliError = error{
     MissingProjectPath,
