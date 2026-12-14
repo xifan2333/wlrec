@@ -12,6 +12,7 @@ pub const widgets = @import("widgets.zig");
 pub const inspector = @import("inspector.zig");
 pub const timeline = @import("timeline.zig");
 pub const canvas_overlay = @import("canvas_overlay.zig");
+pub const export_modal = @import("export_modal.zig");
 pub const shell_ui = @import("shell_ui.zig");
 
 pub const CliError = error{
@@ -43,10 +44,12 @@ fn printUsage(writer: anytype) !void {
         \\  wlrec-studio <project.json>
         \\
         \\Shortcuts:
-        \\  Space          Play / Pause
-        \\  Left / Right   Step frame
-        \\  Ctrl+S         Save project.json
-        \\  Esc            Clear selection / close modal
+        \\  Space              Play / Pause
+        \\  Left / Right       Step frame
+        \\  B / A / R / Del    Split clip / Add Motion / Snapback / Delete selected
+        \\  Ctrl+Z / Shift+Z   Undo / Redo
+        \\  Ctrl+S             Save project.json
+        \\  Esc                Clear selection / close modal
         \\
     );
 }
@@ -73,10 +76,9 @@ fn readWholeFile(allocator: std.mem.Allocator, path: []const u8, max_bytes: usiz
     return buf.toOwnedSlice(allocator);
 }
 
-fn saveProjectFile(allocator: std.mem.Allocator, path: []const u8, proj: *const engine.project.Project) !void {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    try engine.project.writeProjectJson(&out.writer, proj);
+fn saveDocumentAtomic(allocator: std.mem.Allocator, path: []const u8, doc: *document.Document) !void {
+    const data = try doc.serializeJson(allocator);
+    defer allocator.free(data);
 
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
@@ -88,7 +90,6 @@ fn saveProjectFile(allocator: std.mem.Allocator, path: []const u8, proj: *const 
     errdefer _ = c.unlink(tmp_z.ptr);
     {
         defer _ = c.close(fd);
-        const data = out.written();
         var written: usize = 0;
         while (written < data.len) {
             const n = c.write(fd, data[written..].ptr, data.len - written);
@@ -104,7 +105,9 @@ const SdlWindow = struct {
     gl_ctx: c.SDL_GLContext,
 
     fn init() !SdlWindow {
-        if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SdlInitFailed;
+        if (!c.SDL_Init(c.SDL_INIT_VIDEO | c.SDL_INIT_AUDIO)) {
+            if (!c.SDL_Init(c.SDL_INIT_VIDEO)) return error.SdlInitFailed;
+        }
         errdefer c.SDL_Quit();
 
         _ = c.SDL_GL_SetAttribute(c.SDL_GL_CONTEXT_PROFILE_MASK, c.SDL_GL_CONTEXT_PROFILE_ES);
@@ -130,115 +133,352 @@ const SdlWindow = struct {
     }
 };
 
-const MediaSession = struct {
-    proj: engine.project.Project,
+fn loadOptionalTrackData(allocator: std.mem.Allocator, maybe_path: ?[]const u8) !engine.project.TrackData {
+    const tp = maybe_path orelse return engine.project.TrackData.empty(allocator);
+    const tb = readWholeFile(allocator, tp, 64 * 1024 * 1024) catch return engine.project.TrackData.empty(allocator);
+    defer allocator.free(tb);
+    return engine.project.parseTrackJsonl(allocator, tb);
+}
+
+fn openOptionalCameraTrack(allocator: std.mem.Allocator, maybe_path: ?[]const u8) ?*media_engine.AsyncVideoTrack {
+    const cp = maybe_path orelse return null;
+    return media_engine.AsyncVideoTrack.init(allocator, cp) catch null;
+}
+
+fn loadOptionalBgImage(allocator: std.mem.Allocator, maybe_path: ?[]const u8) ?engine.decoder.StillImage {
+    const bp = maybe_path orelse return null;
+    return engine.decoder.StillImage.load(allocator, bp) catch null;
+}
+
+/// Owns the live document, undo history, async decode workers, audio playback, and export job.
+const Workstation = struct {
+    allocator: std.mem.Allocator,
+    project_path: []const u8,
+    doc: document.Document,
+    history: document.HistoryStack,
     track: engine.project.TrackData,
-    screen: engine.decoder.VideoReader,
-    camera: ?engine.decoder.VideoReader,
+    screen: *media_engine.AsyncVideoTrack,
+    camera: ?*media_engine.AsyncVideoTrack,
+    audio_cache: *media_engine.AudioCache,
+    audio_player: media_engine.AudioPlayer,
     bg_img: ?engine.decoder.StillImage,
     callouts: ?engine.callout_raster.CalloutRasterizer,
+    exp_modal: *export_modal.ExportModal,
+    st: shell_ui.ShellState,
+    pending_history: bool = false,
 
-    fn init(allocator: std.mem.Allocator, project_path: []const u8) !MediaSession {
+    fn init(allocator: std.mem.Allocator, project_path: []const u8) !Workstation {
         const bytes = try readWholeFile(allocator, project_path, 8 * 1024 * 1024);
         defer allocator.free(bytes);
-        var proj = try engine.project.parseProjectJson(allocator, bytes, std.fs.path.dirname(project_path));
-        errdefer proj.deinit();
 
-        var track = if (proj.sources.track) |tp| blk: {
-            const tb = readWholeFile(allocator, tp, 64 * 1024 * 1024) catch break :blk engine.project.TrackData.empty(allocator);
-            defer allocator.free(tb);
-            break :blk try engine.project.parseTrackJsonl(allocator, tb);
-        } else engine.project.TrackData.empty(allocator);
+        var doc = try document.Document.initFromJson(allocator, bytes, std.fs.path.dirname(project_path));
+        errdefer doc.deinit();
+
+        var history = try document.HistoryStack.init(allocator, &doc);
+        errdefer history.deinit();
+
+        var track = try loadOptionalTrackData(allocator, doc.proj.sources.track);
         errdefer track.deinit();
 
-        var screen = try engine.decoder.VideoReader.init(allocator, proj.sources.screen);
+        const screen = try media_engine.AsyncVideoTrack.init(allocator, doc.proj.sources.screen);
         errdefer screen.deinit();
 
-        var camera: ?engine.decoder.VideoReader = if (proj.sources.camera) |cp|
-            engine.decoder.VideoReader.init(allocator, cp) catch null
-        else
-            null;
-        errdefer if (camera) |*cm| cm.deinit();
+        const camera = openOptionalCameraTrack(allocator, doc.proj.sources.camera);
+        errdefer if (camera) |cm| cm.deinit();
 
-        var bg_img: ?engine.decoder.StillImage = if (proj.background.image) |bp|
-            engine.decoder.StillImage.load(allocator, bp) catch null
-        else
-            null;
+        const audio_cache = try media_engine.AudioCache.initAsync(allocator, doc.proj.sources.screen);
+        errdefer audio_cache.deinit();
+
+        var bg_img = loadOptionalBgImage(allocator, doc.proj.background.image);
         errdefer if (bg_img) |*bi| bi.deinit();
 
-        const callouts: ?engine.callout_raster.CalloutRasterizer = engine.callout_raster.CalloutRasterizer.init(allocator) catch null;
+        const exp_modal = try export_modal.ExportModal.init(allocator, project_path);
+        errdefer exp_modal.deinit();
+
         return .{
-            .proj = proj,
+            .allocator = allocator,
+            .project_path = project_path,
+            .doc = doc,
+            .history = history,
             .track = track,
             .screen = screen,
             .camera = camera,
+            .audio_cache = audio_cache,
+            .audio_player = media_engine.AudioPlayer.init(),
             .bg_img = bg_img,
-            .callouts = callouts,
+            .callouts = engine.callout_raster.CalloutRasterizer.init(allocator) catch null,
+            .exp_modal = exp_modal,
+            .st = .{ .project_name = std.fs.path.basename(project_path) },
         };
     }
 
-    fn deinit(self: *MediaSession) void {
+    fn deinit(self: *Workstation) void {
+        self.exp_modal.deinit();
         if (self.callouts) |*r| r.deinit();
         if (self.bg_img) |*bi| bi.deinit();
-        if (self.camera) |*cm| cm.deinit();
+        self.audio_player.deinit();
+        self.audio_cache.deinit();
+        if (self.camera) |cm| cm.deinit();
         self.screen.deinit();
         self.track.deinit();
-        self.proj.deinit();
+        self.history.deinit();
+        self.doc.deinit();
+    }
+
+    fn totalOutMs(self: *const Workstation) f64 {
+        return @max(1.0, engine.eval.totalOutputDurationMs(self.doc.proj.clips, self.screen.duration_ms));
+    }
+
+    fn currentSrcMs(self: *const Workstation) f64 {
+        return engine.eval.mapOutputToSourceMs(self.doc.proj.clips, self.screen.duration_ms, self.st.t_out_ms) orelse 0.0;
+    }
+
+    fn commitHistory(self: *Workstation) void {
+        self.doc.syncView();
+        self.history.push(&self.doc) catch |err| {
+            std.log.warn("wlrec-studio: history push failed: {s}", .{@errorName(err)});
+        };
+        self.st.dirty = true;
+        self.pending_history = false;
+    }
+
+    fn save(self: *Workstation) void {
+        if (saveDocumentAtomic(self.allocator, self.project_path, &self.doc)) {
+            self.st.dirty = false;
+        } else |err| {
+            std.log.err("wlrec-studio: save failed: {s}", .{@errorName(err)});
+        }
+    }
+
+    fn performUndo(self: *Workstation) void {
+        if (self.history.undo(&self.doc) catch false) {
+            self.st.inspector.selection = .none;
+            self.st.inspector.syncHsvFromProject(self.doc.proj.background);
+            self.st.dirty = true;
+        }
+    }
+
+    fn performRedo(self: *Workstation) void {
+        if (self.history.redo(&self.doc) catch false) {
+            self.st.inspector.selection = .none;
+            self.st.inspector.syncHsvFromProject(self.doc.proj.background);
+            self.st.dirty = true;
+        }
+    }
+
+    fn splitAtPlayhead(self: *Workstation) void {
+        if (self.doc.splitClipAt(self.st.t_out_ms, self.screen.duration_ms) catch null) |idx| {
+            self.st.inspector.selection = .{ .clip = idx };
+            self.commitHistory();
+        }
+    }
+
+    fn deleteSelected(self: *Workstation) void {
+        const deleted = switch (self.st.inspector.selection) {
+            .none => false,
+            .clip => |i| self.doc.deleteClip(i),
+            .motion => |i| self.doc.deleteMotion(i),
+            .fx => |i| self.doc.deleteFx(i),
+        };
+        if (deleted) {
+            self.st.inspector.selection = .none;
+            self.st.t_out_ms = @min(self.st.t_out_ms, self.totalOutMs());
+            self.commitHistory();
+        }
+    }
+
+    fn addMotionAt(self: *Workstation, at_ms: f64, snapback: bool) void {
+        const scale: f32 = if (snapback) 1.0 else 1.85;
+        const ease: engine.project.EaseKind = if (snapback) .smooth else .spring;
+        if (self.doc.addMotion(at_ms, self.screen.duration_ms, .pip, scale, 0.0, ease)) |idx| {
+            self.st.inspector.selection = .{ .motion = idx };
+            self.st.t_out_ms = @min(self.totalOutMs(), self.doc.proj.motions[idx].end_ms);
+            self.audio_player.reset(self.st.t_out_ms);
+            self.commitHistory();
+        } else |_| {}
+    }
+
+    fn addFxKind(self: *Workstation, kind: engine.project.FxKind) void {
+        if (self.doc.addFx(kind, self.currentSrcMs(), self.screen.duration_ms)) |idx| {
+            self.st.inspector.selection = .{ .fx = idx };
+            self.commitHistory();
+        } else |_| {}
+    }
+
+    fn applyAutoMotions(self: *Workstation) void {
+        self.doc.applyAutoMotions(self.track.events, self.screen.duration_ms) catch return;
+        if (self.doc.proj.motions.len > 0) self.st.inspector.selection = .{ .motion = 0 };
+        self.commitHistory();
+    }
+
+    fn stepFrame(self: *Workstation, dir: f64) void {
+        const step_ms = 1000.0 / @as(f64, @floatFromInt(@max(self.doc.proj.output.fps, 1)));
+        self.st.playing = false;
+        self.st.t_out_ms = std.math.clamp(self.st.t_out_ms + dir * step_ms, 0.0, self.totalOutMs());
+        self.audio_player.reset(self.st.t_out_ms);
+    }
+
+    fn handleTextKey(self: *Workstation, key: c.SDL_Keycode, in: *widgets.UiInput) void {
+        if (key == c.SDLK_BACKSPACE) in.backspace = true;
+        if (key == c.SDLK_RETURN or key == c.SDLK_KP_ENTER) in.enter = true;
+        if (key == c.SDLK_ESCAPE) self.st.inspector.blurText();
+    }
+
+    fn handleCtrlShortcut(self: *Workstation, key: c.SDL_Keycode, shift: bool) void {
+        if (key == c.SDLK_S) self.save();
+        if (key == c.SDLK_Z) {
+            if (shift) self.performRedo() else self.performUndo();
+        }
+    }
+
+    fn handleShortcut(self: *Workstation, ev: c.SDL_KeyboardEvent, in: *widgets.UiInput) void {
+        if (self.st.inspector.isTextFocused()) return self.handleTextKey(ev.key, in);
+        if ((ev.mod & c.SDL_KMOD_CTRL) != 0) return self.handleCtrlShortcut(ev.key, (ev.mod & c.SDL_KMOD_SHIFT) != 0);
+        switch (ev.key) {
+            c.SDLK_SPACE => self.st.playing = !self.st.playing,
+            c.SDLK_LEFT => self.stepFrame(-1.0),
+            c.SDLK_RIGHT => self.stepFrame(1.0),
+            c.SDLK_B => self.splitAtPlayhead(),
+            c.SDLK_A => self.addMotionAt(self.currentSrcMs(), false),
+            c.SDLK_R => self.addMotionAt(self.currentSrcMs(), true),
+            c.SDLK_DELETE, c.SDLK_BACKSPACE => self.deleteSelected(),
+            c.SDLK_ESCAPE => {
+                if (self.exp_modal.currentStatus() != .running) self.exp_modal.open = false;
+                self.st.timeline.fx_menu_open = false;
+                self.st.inspector.selection = .none;
+            },
+            else => {},
+        }
+    }
+
+    fn dispatchTimelineAction(self: *Workstation, act: timeline.TimelineAction) void {
+        switch (act) {
+            .none => {},
+            .split_clip => self.splitAtPlayhead(),
+            .add_motion => self.addMotionAt(self.currentSrcMs(), false),
+            .add_motion_at => self.addMotionAt(self.st.timeline.insert_ms, false),
+            .add_snapback => self.addMotionAt(self.currentSrcMs(), true),
+            .auto_motions => self.applyAutoMotions(),
+            .add_fx_spotlight => self.addFxKind(.spotlight),
+            .add_fx_blur => self.addFxKind(.blur),
+            .add_fx_callout => self.addFxKind(.callout),
+        }
+    }
+
+    fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction) void {
+        switch (act) {
+            .none => {},
+            .undo => self.performUndo(),
+            .redo => self.performRedo(),
+            .save => self.save(),
+            .open_export => self.exp_modal.open = true,
+        }
+    }
+
+    fn uploadStageTextures(
+        self: *Workstation,
+        pipeline: *engine.gl_compositor.ComposePipeline,
+        uniforms: *const engine.eval.FrameUniforms,
+        cw: u32,
+        ch: u32,
+    ) void {
+        self.screen.requestTimeMs(uniforms.t_src_ms);
+        if (self.screen.takeFreshFrame()) |sf| pipeline.uploadScreen(sf.width, sf.height, sf.pixels, sf.seq);
+        if (self.doc.proj.camera.enabled) {
+            if (self.camera) |cm| {
+                cm.requestTimeMs(uniforms.t_src_ms);
+                if (cm.takeFreshFrame()) |cf| pipeline.uploadCamera(cf.width, cf.height, cf.pixels, cf.seq);
+            }
+        }
+        if (uniforms.callout_count == 0) {
+            pipeline.clearOverlay();
+            return;
+        }
+        if (self.callouts) |*r| {
+            const ok = r.render(cw, ch, uniforms.callouts[0..uniforms.callout_count]) catch false;
+            if (ok) {
+                pipeline.uploadOverlay(r.width, r.height, r.pixels, r.seq);
+                return;
+            }
+        }
+        pipeline.clearOverlay();
+    }
+
+    fn drawWorkspacePanels(
+        self: *Workstation,
+        ui: *gpu_ui.GpuUi,
+        bg_in: *widgets.UiInput,
+        sh: layout.ShellLayout,
+        uniforms: *const engine.eval.FrameUniforms,
+        total_ms: f64,
+    ) void {
+        const cov = canvas_overlay.drawCanvasOverlay(ui, bg_in, sh.canvas, &self.st.canvas, self.st.inspector.selection, &self.doc.proj, uniforms);
+        if (cov.mutated) self.pending_history = true;
+        if (cov.drag_finished and self.pending_history) self.commitHistory();
+
+        if (shell_ui.drawTransportBar(ui, bg_in, sh, &self.st, self.doc.proj.output.fps, total_ms)) {
+            self.audio_player.reset(self.st.t_out_ms);
+        }
+
+        const fx_slot = switch (self.st.inspector.selection) {
+            .fx => |idx| self.doc.fxTextSlot(idx),
+            else => null,
+        };
+        const insp = inspector.drawInspector(ui, bg_in, sh, &self.st.inspector, &self.doc.proj, fx_slot);
+        if (insp.mutated) self.pending_history = true;
+        if (insp.action == .delete_selected) self.deleteSelected();
+        if (insp.action == .split_clip) self.splitAtPlayhead();
+
+        const tl = timeline.drawTimeline(ui, bg_in, sh, &self.st.timeline, &self.st.inspector.selection, &self.doc.proj, self.audio_cache, self.screen.duration_ms, &self.st.t_out_ms, total_ms);
+        if (tl.sought) self.audio_player.reset(self.st.t_out_ms);
+        if (tl.mutated) self.pending_history = true;
+        if (tl.drag_finished and self.pending_history) self.commitHistory();
+        self.dispatchTimelineAction(tl.action);
+    }
+
+    fn renderFrame(
+        self: *Workstation,
+        ui: *gpu_ui.GpuUi,
+        pipeline: *engine.gl_compositor.ComposePipeline,
+        in: *widgets.UiInput,
+        win_w: f32,
+        win_h: f32,
+    ) void {
+        self.doc.syncView();
+        const total_ms = self.totalOutMs();
+        const cam_w: u32 = if (self.camera) |cm| cm.width else 0;
+        const cam_h: u32 = if (self.camera) |cm| cm.height else 0;
+        const uniforms = engine.eval.evalFrame(
+            &self.doc.proj,
+            self.track.events,
+            self.screen.duration_ms,
+            self.screen.width,
+            self.screen.height,
+            cam_w,
+            cam_h,
+            self.st.t_out_ms,
+        ) orelse return;
+
+        const sh = layout.computeShell(win_w, win_h, self.doc.proj.output.width, self.doc.proj.output.height);
+        self.uploadStageTextures(pipeline, &uniforms, @intFromFloat(@max(1.0, sh.canvas.w)), @intFromFloat(@max(1.0, sh.canvas.h)));
+
+        ui.beginFrame(win_w, win_h);
+        var blocked = widgets.UiInput{};
+        const bg_in: *widgets.UiInput = if (self.exp_modal.open) &blocked else in;
+
+        self.dispatchTopBarAction(shell_ui.drawTopBar(ui, bg_in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()));
+        shell_ui.drawStageBackdrop(ui, sh, &uniforms, self.doc.proj.background.mode);
+        ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
+
+        self.drawWorkspacePanels(ui, bg_in, sh, &uniforms, total_ms);
+        if (self.pending_history and !in.mouse_down and in.active_id == 0) self.commitHistory();
+
+        self.exp_modal.draw(ui, in, win_w, win_h, &self.doc);
+        ui.flushBatches();
     }
 };
 
-fn handleKeyEvent(
-    allocator: std.mem.Allocator,
-    project_path: []const u8,
-    ev: c.SDL_KeyboardEvent,
-    in: *widgets.UiInput,
-    st: *shell_ui.ShellState,
-    proj: *const engine.project.Project,
-    total_out_ms: f64,
-) void {
-    if (st.inspector.hex_field.focused) {
-        if (ev.key == c.SDLK_BACKSPACE) in.backspace = true;
-        if (ev.key == c.SDLK_RETURN or ev.key == c.SDLK_KP_ENTER) in.enter = true;
-        if (ev.key == c.SDLK_ESCAPE) st.inspector.hex_field.focused = false;
-        return;
-    }
-    const step_ms = 1000.0 / @as(f64, @floatFromInt(@max(proj.output.fps, 1)));
-    switch (ev.key) {
-        c.SDLK_SPACE => st.playing = !st.playing,
-        c.SDLK_LEFT => {
-            st.playing = false;
-            st.t_out_ms = @max(0.0, st.t_out_ms - step_ms);
-        },
-        c.SDLK_RIGHT => {
-            st.playing = false;
-            st.t_out_ms = @min(total_out_ms, st.t_out_ms + step_ms);
-        },
-        c.SDLK_ESCAPE => {
-            st.timeline.fx_menu_open = false;
-            st.inspector.selection = .none;
-        },
-        c.SDLK_S => {
-            if ((ev.mod & c.SDL_KMOD_CTRL) != 0) {
-                saveProjectFile(allocator, project_path, proj) catch |err| {
-                    std.log.err("wlrec-studio: save failed: {s}", .{@errorName(err)});
-                    return;
-                };
-                st.dirty = false;
-            }
-        },
-        else => {},
-    }
-}
-
-fn pollSdlEvents(
-    allocator: std.mem.Allocator,
-    project_path: []const u8,
-    in: *widgets.UiInput,
-    st: *shell_ui.ShellState,
-    proj: *const engine.project.Project,
-    total_out_ms: f64,
-    scale: f32,
-) bool {
+fn pollSdlEvents(ws: *Workstation, in: *widgets.UiInput, scale: f32) bool {
     var ev: c.SDL_Event = undefined;
     while (c.SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -264,115 +504,30 @@ fn pollSdlEvents(
                 }
             },
             c.SDL_EVENT_MOUSE_WHEEL => in.wheel_y += ev.wheel.y,
-            c.SDL_EVENT_TEXT_INPUT => {
-                if (ev.text.text != null) in.pushText(std.mem.span(ev.text.text));
-            },
-            c.SDL_EVENT_KEY_DOWN => handleKeyEvent(allocator, project_path, ev.key, in, st, proj, total_out_ms),
+            c.SDL_EVENT_TEXT_INPUT => if (ev.text.text != null) in.pushText(std.mem.span(ev.text.text)),
+            c.SDL_EVENT_KEY_DOWN => ws.handleShortcut(ev.key, in),
             else => {},
         }
     }
     return true;
 }
 
-fn uploadLiveStageTextures(
-    media: *MediaSession,
-    pipeline: *engine.gl_compositor.ComposePipeline,
-    uniforms: *const engine.eval.FrameUniforms,
-    canvas_w: u32,
-    canvas_h: u32,
-) void {
-    if (media.screen.frameAtMs(uniforms.t_src_ms)) |sf| {
-        pipeline.uploadScreen(sf.width, sf.height, sf.pixels, sf.seq);
-    }
-    if (media.proj.camera.enabled) {
-        if (media.camera) |*cm| {
-            if (cm.frameAtMs(uniforms.t_src_ms)) |cf| {
-                pipeline.uploadCamera(cf.width, cf.height, cf.pixels, cf.seq);
-            }
-        }
-    }
-    if (uniforms.callout_count == 0) {
-        pipeline.clearOverlay();
-        return;
-    }
-    if (media.callouts) |*r| {
-        const rendered = r.render(canvas_w, canvas_h, uniforms.callouts[0..uniforms.callout_count]) catch false;
-        if (rendered) {
-            pipeline.uploadOverlay(r.width, r.height, r.pixels, r.seq);
-            return;
-        }
-    }
-    pipeline.clearOverlay();
-}
-
-fn renderWorkstationFrame(
-    allocator: std.mem.Allocator,
-    project_path: []const u8,
-    media: *MediaSession,
-    ui: *gpu_ui.GpuUi,
-    pipeline: *engine.gl_compositor.ComposePipeline,
-    in: *widgets.UiInput,
-    st: *shell_ui.ShellState,
-    win_w: f32,
-    win_h: f32,
-    total_out_ms: f64,
-) void {
-    const cam_w: u32 = if (media.camera) |cm| cm.width else 0;
-    const cam_h: u32 = if (media.camera) |cm| cm.height else 0;
-    const uniforms = engine.eval.evalFrame(
-        &media.proj,
-        media.track.events,
-        media.screen.duration_ms,
-        media.screen.width,
-        media.screen.height,
-        cam_w,
-        cam_h,
-        st.t_out_ms,
-    ) orelse return;
-
-    const sh = layout.computeShell(win_w, win_h, media.proj.output.width, media.proj.output.height);
-    const cw: u32 = @intFromFloat(@max(1.0, sh.canvas.w));
-    const ch: u32 = @intFromFloat(@max(1.0, sh.canvas.h));
-    uploadLiveStageTextures(media, pipeline, &uniforms, cw, ch);
-
-    ui.beginFrame(win_w, win_h);
-    if (shell_ui.drawTopBar(ui, in, sh, st, &media.proj, false, false) == .save) {
-        if (saveProjectFile(allocator, project_path, &media.proj)) {
-            st.dirty = false;
-        } else |err| {
-            std.log.err("wlrec-studio: save failed: {s}", .{@errorName(err)});
-        }
-    }
-    shell_ui.drawStageBackdrop(ui, sh, &uniforms, media.proj.background.mode);
-    ui.drawStage(sh.canvas, pipeline, &media.proj, &uniforms);
-    const cov_res = canvas_overlay.drawCanvasOverlay(ui, in, sh.canvas, &st.canvas, st.inspector.selection, &media.proj, &uniforms);
-    if (cov_res.mutated) st.dirty = true;
-    _ = shell_ui.drawTransportBar(ui, in, sh, st, media.proj.output.fps, total_out_ms);
-
-    const insp_res = inspector.drawInspector(ui, in, sh, &st.inspector, &media.proj);
-    if (insp_res.mutated) st.dirty = true;
-
-    const tl_res = timeline.drawTimeline(ui, in, sh, &st.timeline, &st.inspector.selection, &media.proj, null, media.screen.duration_ms, &st.t_out_ms, total_out_ms);
-    if (tl_res.mutated) st.dirty = true;
-    ui.flushBatches();
-}
-
 fn runWorkstation(allocator: std.mem.Allocator, project_path: []const u8) !void {
     c.av_log_set_level(c.AV_LOG_ERROR);
-    var media = try MediaSession.init(allocator, project_path);
-    defer media.deinit();
 
     var win = try SdlWindow.init();
     defer win.deinit();
+
+    var ws = try Workstation.init(allocator, project_path);
+    defer ws.deinit();
 
     var ui = try gpu_ui.GpuUi.init(allocator);
     defer ui.deinit();
 
     var pipeline = try engine.gl_compositor.ComposePipeline.init(true);
     defer pipeline.deinit();
-    if (media.bg_img) |bi| pipeline.uploadBgImage(bi.width, bi.height, bi.pixels, 1);
+    if (ws.bg_img) |bi| pipeline.uploadBgImage(bi.width, bi.height, bi.pixels, 1);
 
-    var st = shell_ui.ShellState{ .project_name = std.fs.path.basename(project_path) };
     var in = widgets.UiInput{};
     var last_ticks = c.SDL_GetTicks();
 
@@ -387,18 +542,22 @@ fn runWorkstation(allocator: std.mem.Allocator, project_path: []const u8) !void 
         const win_h: f32 = @floatFromInt(@max(1, pix_h_i));
         const scale = win_w / @as(f32, @floatFromInt(@max(1, win_w_i)));
 
-        const total_out_ms = @max(1.0, engine.eval.totalOutputDurationMs(media.proj.clips, media.screen.duration_ms));
-        if (!pollSdlEvents(allocator, project_path, &in, &st, &media.proj, total_out_ms, scale)) break;
+        if (!pollSdlEvents(&ws, &in, scale)) break;
 
         const now = c.SDL_GetTicks();
         const dt_ms: f64 = @floatFromInt(@min(@as(u64, 80), now -| last_ticks));
         last_ticks = now;
-        if (st.playing) {
-            st.t_out_ms += dt_ms;
-            if (st.t_out_ms >= total_out_ms) st.t_out_ms = 0.0;
+        const total_ms = ws.totalOutMs();
+        if (ws.st.playing and !ws.exp_modal.open) {
+            ws.st.t_out_ms += dt_ms;
+            if (ws.st.t_out_ms >= total_ms) {
+                ws.st.t_out_ms = 0.0;
+                ws.audio_player.reset(0.0);
+            }
         }
+        ws.audio_player.pump(ws.audio_cache, &ws.doc.proj, ws.screen.duration_ms, ws.st.t_out_ms, ws.st.playing and !ws.exp_modal.open);
 
-        renderWorkstationFrame(allocator, project_path, &media, &ui, &pipeline, &in, &st, win_w, win_h, total_out_ms);
+        ws.renderFrame(&ui, &pipeline, &in, win_w, win_h);
         _ = c.SDL_GL_SwapWindow(win.window);
         in.endFrame();
     }

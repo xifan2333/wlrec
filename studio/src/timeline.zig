@@ -246,6 +246,45 @@ fn dragSpanRight(end_out: *f64, orig_s: f64, orig_e: f64, dm: f64, min_len: f64,
     end_out.* = ne;
 }
 
+const DragOp = enum { left, right, move };
+
+const DragSpanTarget = struct {
+    start: *f64,
+    end: *f64,
+    min_len: f64,
+    snap: ?f64,
+    op: DragOp,
+};
+
+fn clipDragTarget(clips: []engine.project.Clip, i: usize, op: DragOp) ?DragSpanTarget {
+    if (i >= clips.len) return null;
+    return .{ .start = &clips[i].start_ms, .end = &clips[i].end_ms, .min_len = 250.0, .snap = null, .op = op };
+}
+
+fn motionDragTarget(motions: []engine.project.Motion, i: usize, op: DragOp, snap: ?f64) ?DragSpanTarget {
+    if (i >= motions.len) return null;
+    return .{ .start = &motions[i].start_ms, .end = &motions[i].end_ms, .min_len = 120.0, .snap = snap, .op = op };
+}
+
+fn fxDragTarget(fx: []engine.project.FxItem, i: usize, op: DragOp) ?DragSpanTarget {
+    if (i >= fx.len) return null;
+    return .{ .start = &fx[i].start_ms, .end = &fx[i].end_ms, .min_len = 200.0, .snap = null, .op = op };
+}
+
+fn resolveDragTarget(st: *const TimelineState, proj: *Project, snap_target: ?f64) ?DragSpanTarget {
+    return switch (st.drag_mode) {
+        .clip_l => clipDragTarget(proj.clips, st.drag_idx, .left),
+        .clip_r => clipDragTarget(proj.clips, st.drag_idx, .right),
+        .motion_move => motionDragTarget(proj.motions, st.drag_idx, .move, snap_target),
+        .motion_l => motionDragTarget(proj.motions, st.drag_idx, .left, snap_target),
+        .motion_r => motionDragTarget(proj.motions, st.drag_idx, .right, snap_target),
+        .fx_move => fxDragTarget(proj.fx, st.drag_idx, .move),
+        .fx_l => fxDragTarget(proj.fx, st.drag_idx, .left),
+        .fx_r => fxDragTarget(proj.fx, st.drag_idx, .right),
+        .none, .scrub => null,
+    };
+}
+
 fn updateActiveDrag(
     in: *const UiInput,
     tracks: Rect,
@@ -263,18 +302,11 @@ fn updateActiveDrag(
     }
     const dm = @as(f64, (in.mouse_x - st.drag_origin_x) / @max(1.0, tracks.w * st.zoom)) * @max(1.0, src_dur_ms);
     const snap_target: ?f64 = if (st.snap_enabled) playhead_src_ms else null;
-    const idx = st.drag_idx;
-
-    switch (st.drag_mode) {
-        .clip_l => if (idx < proj.clips.len) dragSpanLeft(&proj.clips[idx].start_ms, st.drag_orig_start, st.drag_orig_end, dm, 250.0, null),
-        .clip_r => if (idx < proj.clips.len) dragSpanRight(&proj.clips[idx].end_ms, st.drag_orig_start, st.drag_orig_end, dm, 250.0, src_dur_ms, null),
-        .motion_move => if (idx < proj.motions.len) dragSpanMove(&proj.motions[idx].start_ms, &proj.motions[idx].end_ms, st.drag_orig_start, st.drag_orig_end, dm, src_dur_ms, snap_target),
-        .motion_l => if (idx < proj.motions.len) dragSpanLeft(&proj.motions[idx].start_ms, st.drag_orig_start, st.drag_orig_end, dm, 120.0, snap_target),
-        .motion_r => if (idx < proj.motions.len) dragSpanRight(&proj.motions[idx].end_ms, st.drag_orig_start, st.drag_orig_end, dm, 120.0, src_dur_ms, snap_target),
-        .fx_move => if (idx < proj.fx.len) dragSpanMove(&proj.fx[idx].start_ms, &proj.fx[idx].end_ms, st.drag_orig_start, st.drag_orig_end, dm, src_dur_ms, null),
-        .fx_l => if (idx < proj.fx.len) dragSpanLeft(&proj.fx[idx].start_ms, st.drag_orig_start, st.drag_orig_end, dm, 200.0, null),
-        .fx_r => if (idx < proj.fx.len) dragSpanRight(&proj.fx[idx].end_ms, st.drag_orig_start, st.drag_orig_end, dm, 200.0, src_dur_ms, null),
-        .none, .scrub => return,
+    const target = resolveDragTarget(st, proj, snap_target) orelse return;
+    switch (target.op) {
+        .move => dragSpanMove(target.start, target.end, st.drag_orig_start, st.drag_orig_end, dm, src_dur_ms, target.snap),
+        .left => dragSpanLeft(target.start, st.drag_orig_start, st.drag_orig_end, dm, target.min_len, target.snap),
+        .right => dragSpanRight(target.end, st.drag_orig_start, st.drag_orig_end, dm, target.min_len, src_dur_ms, target.snap),
     }
     res.mutated = true;
 }

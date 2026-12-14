@@ -4,6 +4,7 @@ const theme = @import("theme.zig");
 const layout = @import("layout.zig");
 const gpu_ui = @import("gpu_ui.zig");
 const icons = @import("icons.zig");
+const document = @import("document.zig");
 const widgets = @import("widgets.zig");
 
 const Rect = theme.Rect;
@@ -42,8 +43,18 @@ pub const InspectorState = struct {
     active_stop: u8 = 0,
     hsv: theme.Hsv = .{ .h = 242.0, .s = 0.62, .v = 0.50 },
     hex_field: widgets.HexField = .{},
+    callout_focused: bool = false,
     hsv_synced: bool = false,
     scroll_y: f32 = 0.0,
+
+    pub fn isTextFocused(self: *const InspectorState) bool {
+        return self.hex_field.focused or self.callout_focused;
+    }
+
+    pub fn blurText(self: *InspectorState) void {
+        self.hex_field.focused = false;
+        self.callout_focused = false;
+    }
 
     pub fn syncHsvFromProject(self: *InspectorState, bg: engine.project.BackgroundSpec) void {
         const col = if (self.active_stop == 0) bg.color_start else bg.color_end;
@@ -475,13 +486,55 @@ fn drawMotionCtxPanel(
     return (y + 32.0) - y0;
 }
 
+fn popUtf8Char(slot: *document.TextSlot) bool {
+    if (slot.len == 0) return false;
+    slot.len -= 1;
+    while (slot.len > 0 and (slot.buf[slot.len] & 0xC0) == 0x80) : (slot.len -= 1) {}
+    return true;
+}
+
+fn applyCalloutInput(in: *const UiInput, st: *InspectorState, slot: *document.TextSlot, f: *engine.project.FxItem, res: *InspectorResult) void {
+    if (!st.callout_focused) return;
+    if (in.backspace and popUtf8Char(slot)) res.mutated = true;
+    if (in.text_len > 0 and slot.len + in.text_len <= slot.buf.len) {
+        @memcpy(slot.buf[slot.len..][0..in.text_len], in.text_buf[0..in.text_len]);
+        slot.len += in.text_len;
+        res.mutated = true;
+    }
+    if (in.enter) st.callout_focused = false;
+    f.text = slot.slice();
+}
+
+fn editCalloutTextField(
+    ui: *GpuUi,
+    in: *const UiInput,
+    box: Rect,
+    st: *InspectorState,
+    slot: *document.TextSlot,
+    f: *engine.project.FxItem,
+    res: *InspectorResult,
+) void {
+    if (in.mouse_pressed) st.callout_focused = box.contains(in.mouse_x, in.mouse_y);
+    applyCalloutInput(in, st, slot, f, res);
+    const border = if (st.callout_focused) theme.palette.amber else theme.palette.border;
+    ui.rect(box, theme.palette.input_bg, 5.0, border, 1.0, 0.0);
+    const display = if (f.text.len > 0) f.text else if (st.callout_focused) "" else "标注";
+    ui.text(box.x + 8.0, box.y + 6.0, 12, display, if (f.text.len > 0) theme.palette.fg else theme.palette.dim);
+    if (st.callout_focused) {
+        const cx = box.x + 9.0 + ui.font.measureWidth(f.text, 12);
+        ui.rect(.{ .x = cx, .y = box.y + 4.0, .w = 1.5, .h = 16.0 }, theme.palette.fg, 0.0, theme.palette.transparent, 0.0, 0.0);
+    }
+}
+
 fn drawFxCtxPanel(
     ui: *GpuUi,
     in: *UiInput,
     x: f32,
     y0: f32,
     w: f32,
+    st: *InspectorState,
     f: *engine.project.FxItem,
+    maybe_slot: ?*document.TextSlot,
     res: *InspectorResult,
 ) f32 {
     const ix = x + 12.0;
@@ -494,8 +547,12 @@ fn drawFxCtxPanel(
     if (has_text) {
         ui.text(ix, cy, 11, "文字", theme.palette.muted);
         const box = Rect{ .x = ix, .y = cy + 16.0, .w = iw, .h = 24.0 };
-        ui.rect(box, theme.palette.input_bg, 5.0, theme.palette.border, 1.0, 0.0);
-        ui.text(box.x + 8.0, box.y + 6.0, 12, if (f.text.len > 0) f.text else "标注", theme.palette.fg);
+        if (maybe_slot) |slot| {
+            editCalloutTextField(ui, in, box, st, slot, f, res);
+        } else {
+            ui.rect(box, theme.palette.input_bg, 5.0, theme.palette.border, 1.0, 0.0);
+            ui.text(box.x + 8.0, box.y + 6.0, 12, if (f.text.len > 0) f.text else "标注", theme.palette.fg);
+        }
         cy += 46.0;
     }
 
@@ -588,6 +645,7 @@ pub fn drawInspector(
     sh: layout.ShellLayout,
     st: *InspectorState,
     proj: *Project,
+    fx_slot: ?*document.TextSlot,
 ) InspectorResult {
     validateSelection(st, proj);
     var res = InspectorResult{};
@@ -619,7 +677,7 @@ pub fn drawInspector(
             .aud => drawAudPanel(ui, in, bx, by, bw, proj, &res.mutated),
         },
         .motion => |idx| drawMotionCtxPanel(ui, in, bx, by, bw, &proj.motions[idx], &res),
-        .fx => |idx| drawFxCtxPanel(ui, in, bx, by, bw, &proj.fx[idx], &res),
+        .fx => |idx| drawFxCtxPanel(ui, in, bx, by, bw, st, &proj.fx[idx], fx_slot, &res),
         .clip => |idx| drawClipCtxPanel(ui, in, bx, by, bw, &proj.clips[idx], &res),
     };
     ui.setScissor(null);
@@ -653,7 +711,7 @@ test "drawInspector renders all 4 global tabs and 3 contextual selection panels 
         st.selection = .none;
         st.active_tab = tab;
         ui.beginFrame(1280, 720);
-        _ = drawInspector(&ui, &in, sh, &st, &proj);
+        _ = drawInspector(&ui, &in, sh, &st, &proj, null);
         ui.flushBatches();
         try std.testing.expect(ui.total_rects > 4);
         try std.testing.expect(ui.total_glyphs > 4);
@@ -662,7 +720,7 @@ test "drawInspector renders all 4 global tabs and 3 contextual selection panels 
     for ([_]Selection{ .{ .motion = 0 }, .{ .fx = 0 }, .{ .clip = 0 } }) |sel| {
         st.selection = sel;
         ui.beginFrame(1280, 720);
-        _ = drawInspector(&ui, &in, sh, &st, &proj);
+        _ = drawInspector(&ui, &in, sh, &st, &proj, null);
         ui.flushBatches();
         try std.testing.expect(ui.total_rects > 4);
     }
@@ -671,6 +729,6 @@ test "drawInspector renders all 4 global tabs and 3 contextual selection panels 
     st.selection = .{ .motion = 0 };
     in = .{ .mouse_x = sh.inspector_header.x + sh.inspector_header.w - 22.0, .mouse_y = sh.inspector_header.y + sh.inspector_header.h * 0.5, .mouse_down = true, .mouse_pressed = true };
     ui.beginFrame(1280, 720);
-    _ = drawInspector(&ui, &in, sh, &st, &proj);
+    _ = drawInspector(&ui, &in, sh, &st, &proj, null);
     try std.testing.expectEqual(Selection.none, st.selection);
 }
