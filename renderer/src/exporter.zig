@@ -561,12 +561,12 @@ fn uploadSourceFrames(
     t_src_ms: f64,
 ) void {
     if (screen.frameAtMs(t_src_ms)) |sf| {
-        gl.uploadScreen(sf.width, sf.height, sf.pixels, sf.seq);
+        gl.pipeline.uploadScreen(sf.width, sf.height, sf.pixels, sf.seq);
     }
     if (!cam_enabled) return;
     if (maybe_cam.*) |*cm| {
         if (cm.frameAtMs(t_src_ms)) |cf| {
-            gl.uploadCamera(cf.width, cf.height, cf.pixels, cf.seq);
+            gl.pipeline.uploadCamera(cf.width, cf.height, cf.pixels, cf.seq);
         }
     }
 }
@@ -586,16 +586,16 @@ fn uploadCalloutOverlay(
     uniforms: *const eval.FrameUniforms,
 ) ExportError!void {
     if (uniforms.callout_count == 0) {
-        gl.clearOverlay();
+        gl.pipeline.clearOverlay();
         return;
     }
     if (maybe_raster.*) |*r| {
         if (try r.render(width, height, uniforms.callouts[0..uniforms.callout_count])) {
-            gl.uploadOverlay(r.width, r.height, r.pixels, r.seq);
+            gl.pipeline.uploadOverlay(r.width, r.height, r.pixels, r.seq);
             return;
         }
     }
-    gl.clearOverlay();
+    gl.pipeline.clearOverlay();
 }
 
 fn isExportCancelled(progress: ?*ExportProgress) bool {
@@ -680,7 +680,7 @@ fn uploadOptionalBgImage(
     const path = proj.background.image orelse return;
     var img = try decoder.StillImage.load(allocator, path);
     defer img.deinit();
-    gl.uploadBgImage(img.width, img.height, img.pixels, 1);
+    gl.pipeline.uploadBgImage(img.width, img.height, img.pixels, 1);
 }
 
 fn writeContainerHeader(out_fmt: *c.AVFormatContext, path_z: [:0]const u8) ExportError!void {

@@ -331,7 +331,7 @@
           "minimum": 0.5,
           "maximum": 4.0,
           "default": 1.4,
-          "description": "Cursor scale multiplier relative to output height."
+          "description": "Cursor scale multiplier relative to display card width (1.0 at 960px card width)."
         },
         "smooth_ms": {
           "type": "number",

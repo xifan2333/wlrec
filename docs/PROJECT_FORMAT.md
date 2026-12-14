@@ -113,7 +113,7 @@ Every frame is evaluated purely as a function of output timestamp `t_out_ms`:
 
 ### 3.5 Audio Tracks (`audio`)
 - Multi-track audio streams from `sources.screen` map by stream metadata (`title`/`handler_name` matching `"mic"` vs `"desktop"`) with positional fallback (audio stream 0 = `system`, stream 1 = `mic`).
-- When clips have `speed != 1.0`, `atempo` filters (chained for `speed > 2.0`) time-scale audio cleanly; non-zero `gain_db` applies FFmpeg `volume=<dB>dB`; `muted: true` outputs silence or omits audible signal while preserving track count.
+- When clips have `speed != 1.0`, `atempo` filters (chained for `speed > 2.0`) time-scale audio cleanly; non-zero `gain_db` applies FFmpeg `volume=<dB>dB`; `muted: true` omits that audio stream from the exported container.
 
 ---
 

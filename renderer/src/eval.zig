@@ -358,7 +358,7 @@ fn fxEnvelopeAlpha(f: project.FxItem, t_src_ms: f64) f32 {
     return @floatCast(@min(enter, exit));
 }
 
-fn populateActiveFx(fx_list: []const project.FxItem, t_src_ms: f64, out: *FrameUniforms) void {
+pub fn evalActiveFx(fx_list: []const project.FxItem, t_src_ms: f64, out: *FrameUniforms) void {
     for (fx_list) |item| {
         const env = fxEnvelopeAlpha(item, t_src_ms);
         if (env <= 0.001) continue;
@@ -430,7 +430,7 @@ pub fn evalFrame(
         .zoom = .{ motion.scale, motion.x, motion.y },
         .cursor = cursor_uniform,
     };
-    populateActiveFx(proj.fx, t_src_ms, &res);
+    evalActiveFx(proj.fx, t_src_ms, &res);
     return res;
 }
 

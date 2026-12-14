@@ -669,26 +669,6 @@ pub const GlCompositor = struct {
         return GlError.ZeroCopyUnavailable;
     }
 
-    pub fn uploadScreen(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
-        self.pipeline.uploadScreen(width, height, pixels, seq);
-    }
-
-    pub fn uploadCamera(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
-        self.pipeline.uploadCamera(width, height, pixels, seq);
-    }
-
-    pub fn uploadBgImage(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
-        self.pipeline.uploadBgImage(width, height, pixels, seq);
-    }
-
-    pub fn uploadOverlay(self: *GlCompositor, width: u32, height: u32, pixels: []const u8, seq: u64) void {
-        self.pipeline.uploadOverlay(width, height, pixels, seq);
-    }
-
-    pub fn clearOverlay(self: *GlCompositor) void {
-        self.pipeline.clearOverlay();
-    }
-
     /// Draw one composited frame into `fbo` and wait for GPU completion before VAAPI/readback handoff.
     pub fn renderToFbo(
         self: *GlCompositor,

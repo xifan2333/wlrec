@@ -160,12 +160,13 @@ pub const CalloutRasterizer = struct {
     }
 
     fn ensureSurface(self: *CalloutRasterizer, width: u32, height: u32) RasterError!void {
-        if (self.width == width and self.height == height and self.pixels.len == @as(usize, width) * @as(usize, height) * 4) {
+        const bytes = @as(usize, width) * @as(usize, height) * 4;
+        if (self.width == width and self.height == height and self.pixels.len == bytes) {
             return;
         }
+        const next = self.allocator.alloc(u8, bytes) catch return RasterError.OutOfMemory;
         if (self.pixels.len > 0) self.allocator.free(self.pixels);
-        const bytes = @as(usize, width) * @as(usize, height) * 4;
-        self.pixels = self.allocator.alloc(u8, bytes) catch return RasterError.OutOfMemory;
+        self.pixels = next;
         self.width = width;
         self.height = height;
     }
@@ -245,8 +246,8 @@ pub const CalloutRasterizer = struct {
     ) void {
         const bw: usize = @intCast(bmp.*.width);
         const bh: usize = @intCast(bmp.*.rows);
-        if (bw == 0 or bh == 0 or bmp.*.buffer == null) return;
         const pitch: i32 = bmp.*.pitch;
+        if (bw == 0 or bh == 0 or pitch <= 0 or bmp.*.buffer == null) return;
         const w_i: i32 = @intCast(self.width);
         const h_i: i32 = @intCast(self.height);
 
