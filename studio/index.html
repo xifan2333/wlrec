@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>wlrec studio</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <strong>wlrec studio</strong>
+        <span id="project-label" class="muted">loading…</span>
+      </div>
+      <div class="top-actions">
+        <span id="status-pill" class="status-pill">Ready</span>
+        <button id="btn-save" class="btn">Save</button>
+        <button id="btn-export-open" class="btn btn-primary">Export MP4</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="stage-wrap">
+        <canvas id="preview-canvas" width="1280" height="720"></canvas>
+        <div id="stage-hint" class="stage-hint"></div>
+      </section>
+
+      <aside class="inspector">
+        <section class="panel">
+          <h3>Style</h3>
+          <div class="swatches" id="bg-swatches"></div>
+          <label class="row"><span>Top</span><input id="in-bg-top" type="color" /></label>
+          <label class="row"><span>Bottom</span><input id="in-bg-bottom" type="color" /></label>
+          <label class="row"><span>Padding</span><input id="in-padding" type="range" min="0" max="0.25" step="0.005" /></label>
+          <label class="row"><span>Radius</span><input id="in-radius" type="range" min="0" max="64" step="1" /></label>
+          <label class="row"><span>Shadow</span><input id="in-shadow" type="range" min="0" max="1" step="0.05" /></label>
+        </section>
+
+        <section class="panel">
+          <h3>Camera PiP</h3>
+          <label class="row"><span>Enabled</span><input id="in-cam-enabled" type="checkbox" /></label>
+          <label class="row">
+            <span>Corner</span>
+            <select id="in-cam-corner">
+              <option value="bottom-right">Bottom Right</option>
+              <option value="bottom-left">Bottom Left</option>
+              <option value="top-right">Top Right</option>
+              <option value="top-left">Top Left</option>
+            </select>
+          </label>
+          <label class="row"><span>Size</span><input id="in-cam-size" type="range" min="0.08" max="0.4" step="0.01" /></label>
+          <label class="row"><span>Radius</span><input id="in-cam-radius" type="range" min="0" max="200" step="2" /></label>
+          <label class="row"><span>Margin</span><input id="in-cam-margin" type="range" min="0" max="0.12" step="0.005" /></label>
+        </section>
+
+        <section class="panel">
+          <h3>Cursor</h3>
+          <label class="row"><span>Enabled</span><input id="in-cur-enabled" type="checkbox" /></label>
+          <label class="row"><span>Size</span><input id="in-cur-size" type="range" min="2" max="28" step="1" /></label>
+          <label class="row"><span>Smooth (ms)</span><input id="in-cur-smooth" type="range" min="0" max="250" step="5" /></label>
+        </section>
+
+        <section class="panel" id="zoom-inspector" hidden>
+          <h3>Selected Zoom</h3>
+          <label class="row"><span>Scale</span><input id="in-zoom-scale" type="range" min="1.1" max="4" step="0.1" /></label>
+          <label class="row"><span>Transition</span><input id="in-zoom-tr" type="range" min="0" max="1000" step="20" /></label>
+          <label class="row"><span>Follow Cursor</span><input id="in-zoom-follow" type="checkbox" /></label>
+          <button id="btn-zoom-delete" class="btn btn-danger full">Delete Zoom</button>
+        </section>
+
+        <section class="panel">
+          <h3>Output</h3>
+          <label class="row">
+            <span>Preset</span>
+            <select id="in-out-preset">
+              <option value="1920x1080">1920×1080</option>
+              <option value="1280x720">1280×720</option>
+              <option value="2560x1440">2560×1440</option>
+            </select>
+          </label>
+          <label class="row">
+            <span>FPS</span>
+            <select id="in-out-fps">
+              <option value="60">60 fps</option>
+              <option value="30">30 fps</option>
+            </select>
+          </label>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="timeline">
+      <div class="transport">
+        <button id="btn-play" class="btn btn-primary">Play</button>
+        <span id="timecode" class="mono">00:00.00 / 00:00.00</span>
+        <div class="spacer"></div>
+        <button id="btn-split" class="btn">Split Clip</button>
+        <button id="btn-del-clip" class="btn">Delete Clip</button>
+        <button id="btn-reset-clips" class="btn">Reset Clips</button>
+        <button id="btn-add-zoom" class="btn">+ Zoom (2s)</button>
+      </div>
+      <div id="scrub-bar" class="scrub-bar">
+        <div id="playhead" class="playhead"></div>
+      </div>
+      <div class="lane">
+        <span class="lane-label">Clips</span>
+        <div id="clips-track" class="lane-track"></div>
+      </div>
+      <div class="lane">
+        <span class="lane-label">Zooms</span>
+        <div id="zooms-track" class="lane-track"></div>
+      </div>
+    </footer>
+
+    <dialog id="export-dialog" class="dialog">
+      <form id="export-form" method="dialog">
+        <h3>Native Export (wlrec-render)</h3>
+        <label class="row"><span>Output file</span><input id="exp-output" type="text" value="export.mp4" /></label>
+        <label class="row">
+          <span>Encoder</span>
+          <select id="exp-encoder">
+            <option value="auto">auto (VAAPI → libx264)</option>
+            <option value="vaapi">vaapi (zero-copy)</option>
+            <option value="libx264">libx264 (CPU)</option>
+          </select>
+        </label>
+        <label class="row"><span>Quality (QP/CRF)</span><input id="exp-qp" type="number" min="0" max="51" value="23" /></label>
+        <pre id="exp-log" class="exp-log" hidden></pre>
+        <div class="dialog-actions">
+          <button type="button" id="btn-export-close" class="btn">Close</button>
+          <button type="submit" id="btn-export-run" class="btn btn-primary">Render</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
