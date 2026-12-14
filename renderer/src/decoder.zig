@@ -125,6 +125,7 @@ pub const VideoReader = struct {
     allocator: std.mem.Allocator,
     fmt_ctx: *c.AVFormatContext,
     codec_ctx: *c.AVCodecContext,
+    hw_dev: ?*c.AVBufferRef = null,
     stream_index: c_int,
     time_base: c.AVRational,
     width: u32,
@@ -133,6 +134,7 @@ pub const VideoReader = struct {
 
     pkt: *c.AVPacket,
     dec_frame: *c.AVFrame,
+    sw_frame: *c.AVFrame,
     rgba_frame: *c.AVFrame,
     filter: ?RgbaFilter = null,
     current: BufferedSlot,
@@ -140,6 +142,45 @@ pub const VideoReader = struct {
     eof: bool = false,
     flushed: bool = false,
     seq: u64 = 0,
+
+    fn tryAttachVaapi(codec_ctx: *c.AVCodecContext, codec_id: c.enum_AVCodecID) ?*c.AVBufferRef {
+        // Only engage VA-API decode for hardware video streams (skip still image formats like PNG/MJPEG/PPM).
+        if (codec_id != c.AV_CODEC_ID_H264 and codec_id != c.AV_CODEC_ID_HEVC and codec_id != c.AV_CODEC_ID_VP9 and codec_id != c.AV_CODEC_ID_AV1) {
+            return null;
+        }
+        const dev_path: [*:0]const u8 = if (c.getenv("WLREC_DRM_DEVICE")) |raw| blk: {
+            break :blk if (std.mem.span(raw).len > 0) raw else "/dev/dri/renderD128";
+        } else "/dev/dri/renderD128";
+
+        var hw_dev: ?*c.AVBufferRef = null;
+        if (c.av_hwdevice_ctx_create(&hw_dev, c.AV_HWDEVICE_TYPE_VAAPI, dev_path, null, 0) < 0 or hw_dev == null) {
+            return null;
+        }
+        codec_ctx.*.hw_device_ctx = c.av_buffer_ref(hw_dev.?);
+        return hw_dev;
+    }
+
+    fn openCodecWithOptionalVaapi(
+        stream: *const c.AVStream,
+    ) DecoderError!struct { ctx: *c.AVCodecContext, hw_dev: ?*c.AVBufferRef } {
+        const codec = c.avcodec_find_decoder(stream.*.codecpar.*.codec_id) orelse return DecoderError.CodecNotFound;
+        var codec_ctx: ?*c.AVCodecContext = c.avcodec_alloc_context3(codec) orelse return DecoderError.CodecAllocFailed;
+        errdefer c.avcodec_free_context(&codec_ctx);
+
+        if (c.avcodec_parameters_to_context(codec_ctx.?, stream.*.codecpar) < 0) return DecoderError.CodecParamsFailed;
+        codec_ctx.?.thread_count = 2;
+        var hw_dev = tryAttachVaapi(codec_ctx.?, stream.*.codecpar.*.codec_id);
+        errdefer if (hw_dev != null) c.av_buffer_unref(&hw_dev);
+
+        if (c.avcodec_open2(codec_ctx.?, codec, null) >= 0) {
+            return .{ .ctx = codec_ctx.?, .hw_dev = hw_dev };
+        }
+        if (hw_dev == null) return DecoderError.CodecOpenFailed;
+        c.av_buffer_unref(&codec_ctx.?.hw_device_ctx);
+        c.av_buffer_unref(&hw_dev);
+        if (c.avcodec_open2(codec_ctx.?, codec, null) < 0) return DecoderError.CodecOpenFailed;
+        return .{ .ctx = codec_ctx.?, .hw_dev = null };
+    }
 
     pub fn init(allocator: std.mem.Allocator, path: []const u8) DecoderError!VideoReader {
         const path_z = allocator.dupeSentinel(u8, path, 0) catch return DecoderError.OutOfMemory;
@@ -157,13 +198,11 @@ pub const VideoReader = struct {
         if (sidx < 0) return DecoderError.NoVideoStream;
         const stream = fmt_ctx.?.streams[@intCast(sidx)];
 
-        const codec = c.avcodec_find_decoder(stream.*.codecpar.*.codec_id) orelse return DecoderError.CodecNotFound;
-        var codec_ctx: ?*c.AVCodecContext = c.avcodec_alloc_context3(codec) orelse return DecoderError.CodecAllocFailed;
+        const dec = try openCodecWithOptionalVaapi(stream);
+        var codec_ctx: ?*c.AVCodecContext = dec.ctx;
         errdefer c.avcodec_free_context(&codec_ctx);
-
-        if (c.avcodec_parameters_to_context(codec_ctx.?, stream.*.codecpar) < 0) return DecoderError.CodecParamsFailed;
-        codec_ctx.?.thread_count = 2;
-        if (c.avcodec_open2(codec_ctx.?, codec, null) < 0) return DecoderError.CodecOpenFailed;
+        var hw_dev = dec.hw_dev;
+        errdefer if (hw_dev != null) c.av_buffer_unref(&hw_dev);
 
         const w: u32 = @intCast(@max(@as(c_int, 1), codec_ctx.?.width));
         const h: u32 = @intCast(@max(@as(c_int, 1), codec_ctx.?.height));
@@ -173,6 +212,8 @@ pub const VideoReader = struct {
         errdefer c.av_packet_free(&pkt);
         var dec_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return DecoderError.FrameAllocFailed;
         errdefer c.av_frame_free(&dec_frame);
+        var sw_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return DecoderError.FrameAllocFailed;
+        errdefer c.av_frame_free(&sw_frame);
         var rgba_frame: ?*c.AVFrame = c.av_frame_alloc() orelse return DecoderError.FrameAllocFailed;
         errdefer c.av_frame_free(&rgba_frame);
 
@@ -185,6 +226,7 @@ pub const VideoReader = struct {
             .allocator = allocator,
             .fmt_ctx = fmt_ctx.?,
             .codec_ctx = codec_ctx.?,
+            .hw_dev = hw_dev,
             .stream_index = sidx,
             .time_base = stream.*.time_base,
             .width = w,
@@ -192,6 +234,7 @@ pub const VideoReader = struct {
             .duration_ms = streamDurationMs(fmt_ctx.?, stream),
             .pkt = pkt.?,
             .dec_frame = dec_frame.?,
+            .sw_frame = sw_frame.?,
             .rgba_frame = rgba_frame.?,
             .current = .{ .pixels = cur_buf },
             .next = .{ .pixels = nxt_buf },
@@ -204,12 +247,15 @@ pub const VideoReader = struct {
         self.allocator.free(self.next.pixels);
         var rf: ?*c.AVFrame = self.rgba_frame;
         c.av_frame_free(&rf);
+        var sf: ?*c.AVFrame = self.sw_frame;
+        c.av_frame_free(&sf);
         var df: ?*c.AVFrame = self.dec_frame;
         c.av_frame_free(&df);
         var p: ?*c.AVPacket = self.pkt;
         c.av_packet_free(&p);
         var cc: ?*c.AVCodecContext = self.codec_ctx;
         c.avcodec_free_context(&cc);
+        if (self.hw_dev != null) c.av_buffer_unref(&self.hw_dev);
         var fc: ?*c.AVFormatContext = self.fmt_ctx;
         c.avformat_close_input(&fc);
     }
@@ -243,11 +289,18 @@ pub const VideoReader = struct {
         if (self.eof) return false;
         if (!self.receiveDecodedFrame()) return false;
 
-        if (self.filter == null or !self.filter.?.matches(self.dec_frame)) {
-            if (self.filter) |*old| old.deinit();
-            self.filter = RgbaFilter.init(self.dec_frame) catch return false;
+        var src_frame: *c.AVFrame = self.dec_frame;
+        if (self.dec_frame.*.format == c.AV_PIX_FMT_VAAPI) {
+            c.av_frame_unref(self.sw_frame);
+            if (c.av_hwframe_transfer_data(self.sw_frame, self.dec_frame, 0) < 0) return false;
+            src_frame = self.sw_frame;
         }
-        if (!self.filter.?.convertToPackedRgba(self.dec_frame, self.rgba_frame, slot.pixels)) {
+
+        if (self.filter == null or !self.filter.?.matches(src_frame)) {
+            if (self.filter) |*old| old.deinit();
+            self.filter = RgbaFilter.init(src_frame) catch return false;
+        }
+        if (!self.filter.?.convertToPackedRgba(src_frame, self.rgba_frame, slot.pixels)) {
             return false;
         }
         const best_pts = if (self.dec_frame.*.best_effort_timestamp != c.AV_NOPTS_VALUE)

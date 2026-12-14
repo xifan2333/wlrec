@@ -3,6 +3,8 @@ const engine = @import("engine");
 const theme = @import("theme.zig");
 const layout = @import("layout.zig");
 const gpu_ui = @import("gpu_ui.zig");
+const icons = @import("icons.zig");
+const document = @import("document.zig");
 const widgets = @import("widgets.zig");
 
 const Rect = theme.Rect;
@@ -41,8 +43,18 @@ pub const InspectorState = struct {
     active_stop: u8 = 0,
     hsv: theme.Hsv = .{ .h = 242.0, .s = 0.62, .v = 0.50 },
     hex_field: widgets.HexField = .{},
+    callout_focused: bool = false,
     hsv_synced: bool = false,
     scroll_y: f32 = 0.0,
+
+    pub fn isTextFocused(self: *const InspectorState) bool {
+        return self.hex_field.focused or self.callout_focused;
+    }
+
+    pub fn blurText(self: *InspectorState) void {
+        self.hex_field.focused = false;
+        self.callout_focused = false;
+    }
 
     pub fn syncHsvFromProject(self: *InspectorState, bg: engine.project.BackgroundSpec) void {
         const col = if (self.active_stop == 0) bg.color_start else bg.color_end;
@@ -91,7 +103,7 @@ fn drawContextHeader(
     ui.text(hdr.x + 28.0, cy - 7.0, 13, title, theme.palette.fg);
 
     const close_btn = Rect{ .x = hdr.x + hdr.w - 34.0, .y = cy - 12.0, .w = 24.0, .h = 24.0 };
-    if (widgets.button(ui, in, close_btn, "×", .ghost)) {
+    if (widgets.iconButton(ui, in, close_btn, icons.close, 14, .ghost)) {
         st.selection = .none;
         st.scroll_y = 0.0;
     }
@@ -132,7 +144,7 @@ fn drawStopSelector(
     ui.rect(.{ .x = b1.x + 8.0, .y = b1.y + 6.0, .w = 14.0, .h = 14.0 }, theme.fromRgb(bg.color_end, 1.0), 3.0, theme.palette.white_hairline, 1.0, 0.0);
 
     const swap_r = Rect{ .x = x + w - 28.0, .y = y, .w = 28.0, .h = 26.0 };
-    if (widgets.button(ui, in, swap_r, "⇄", .ghost)) {
+    if (widgets.iconButton(ui, in, swap_r, icons.swap, 13, .ghost)) {
         const tmp = bg.color_start;
         bg.color_start = bg.color_end;
         bg.color_end = tmp;
@@ -350,6 +362,7 @@ fn drawAudioCard(
     x: f32,
     y: f32,
     w: f32,
+    icon_cp: u21,
     label: []const u8,
     accent: theme.Color,
     track: *engine.project.AudioTrackGain,
@@ -359,11 +372,12 @@ fn drawAudioCard(
     const ix = x + 12.0;
     const iw = w - 24.0;
 
-    ui.rect(.{ .x = ix, .y = y + 15.0, .w = 8.0, .h = 8.0 }, accent, 4.0, theme.palette.transparent, 0.0, 0.0);
-    ui.text(ix + 14.0, y + 12.0, 12, label, theme.palette.fg);
+    ui.icon(ix, y + 12.0, 14, icon_cp, accent);
+    ui.text(ix + 20.0, y + 12.0, 12, label, theme.palette.fg);
 
-    const mute_r = Rect{ .x = ix + iw - 42.0, .y = y + 8.0, .w = 42.0, .h = 24.0 };
-    if (widgets.button(ui, in, mute_r, if (track.muted) "静音" else "开", if (track.muted) .danger else .default)) {
+    const mute_r = Rect{ .x = ix + iw - 28.0, .y = y + 8.0, .w = 28.0, .h = 24.0 };
+    const mute_icon = if (track.muted) icons.volume_off else icons.volume_on;
+    if (widgets.iconButton(ui, in, mute_r, mute_icon, 14, if (track.muted) .danger else .default)) {
         track.muted = !track.muted;
         mutated.* = true;
     }
@@ -376,8 +390,8 @@ fn drawAudioCard(
 }
 
 fn drawAudPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
-    drawAudioCard(ui, in, 401, x, y0, w, "麦克风", theme.palette.emerald, &proj.audio.mic, mutated);
-    drawAudioCard(ui, in, 402, x, y0 + 100.0, w, "系统声", theme.palette.sky, &proj.audio.system, mutated);
+    drawAudioCard(ui, in, 401, x, y0, w, icons.mic, "麦克风", theme.palette.emerald, &proj.audio.mic, mutated);
+    drawAudioCard(ui, in, 402, x, y0 + 100.0, w, icons.monitor, "系统声", theme.palette.sky, &proj.audio.system, mutated);
     return 188.0;
 }
 
@@ -466,10 +480,50 @@ fn drawMotionCtxPanel(
     }
     y += 80.0;
 
-    if (widgets.button(ui, in, .{ .x = x, .y = y, .w = w, .h = 32.0 }, "删除", .danger)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = y, .w = w, .h = 32.0 }, icons.trash, theme.palette.danger_text, "删除", .danger)) {
         res.action = .delete_selected;
     }
     return (y + 32.0) - y0;
+}
+
+fn popUtf8Char(slot: *document.TextSlot) bool {
+    if (slot.len == 0) return false;
+    slot.len -= 1;
+    while (slot.len > 0 and (slot.buf[slot.len] & 0xC0) == 0x80) : (slot.len -= 1) {}
+    return true;
+}
+
+fn applyCalloutInput(in: *const UiInput, st: *InspectorState, slot: *document.TextSlot, f: *engine.project.FxItem, res: *InspectorResult) void {
+    if (!st.callout_focused) return;
+    if (in.backspace and popUtf8Char(slot)) res.mutated = true;
+    if (in.text_len > 0 and slot.len + in.text_len <= slot.buf.len) {
+        @memcpy(slot.buf[slot.len..][0..in.text_len], in.text_buf[0..in.text_len]);
+        slot.len += in.text_len;
+        res.mutated = true;
+    }
+    if (in.enter) st.callout_focused = false;
+    f.text = slot.slice();
+}
+
+fn editCalloutTextField(
+    ui: *GpuUi,
+    in: *const UiInput,
+    box: Rect,
+    st: *InspectorState,
+    slot: *document.TextSlot,
+    f: *engine.project.FxItem,
+    res: *InspectorResult,
+) void {
+    if (in.mouse_pressed) st.callout_focused = box.contains(in.mouse_x, in.mouse_y);
+    applyCalloutInput(in, st, slot, f, res);
+    const border = if (st.callout_focused) theme.palette.amber else theme.palette.border;
+    ui.rect(box, theme.palette.input_bg, 5.0, border, 1.0, 0.0);
+    const display = if (f.text.len > 0) f.text else if (st.callout_focused) "" else "标注";
+    ui.text(box.x + 8.0, box.y + 6.0, 12, display, if (f.text.len > 0) theme.palette.fg else theme.palette.dim);
+    if (st.callout_focused) {
+        const cx = box.x + 9.0 + ui.font.measureWidth(f.text, 12);
+        ui.rect(.{ .x = cx, .y = box.y + 4.0, .w = 1.5, .h = 16.0 }, theme.palette.fg, 0.0, theme.palette.transparent, 0.0, 0.0);
+    }
 }
 
 fn drawFxCtxPanel(
@@ -478,7 +532,9 @@ fn drawFxCtxPanel(
     x: f32,
     y0: f32,
     w: f32,
+    st: *InspectorState,
     f: *engine.project.FxItem,
+    maybe_slot: ?*document.TextSlot,
     res: *InspectorResult,
 ) f32 {
     const ix = x + 12.0;
@@ -491,8 +547,12 @@ fn drawFxCtxPanel(
     if (has_text) {
         ui.text(ix, cy, 11, "文字", theme.palette.muted);
         const box = Rect{ .x = ix, .y = cy + 16.0, .w = iw, .h = 24.0 };
-        ui.rect(box, theme.palette.input_bg, 5.0, theme.palette.border, 1.0, 0.0);
-        ui.text(box.x + 8.0, box.y + 6.0, 12, if (f.text.len > 0) f.text else "标注", theme.palette.fg);
+        if (maybe_slot) |slot| {
+            editCalloutTextField(ui, in, box, st, slot, f, res);
+        } else {
+            ui.rect(box, theme.palette.input_bg, 5.0, theme.palette.border, 1.0, 0.0);
+            ui.text(box.x + 8.0, box.y + 6.0, 12, if (f.text.len > 0) f.text else "标注", theme.palette.fg);
+        }
         cy += 46.0;
     }
 
@@ -516,7 +576,7 @@ fn drawFxCtxPanel(
     }
 
     const del_y = y0 + card_h + 12.0;
-    if (widgets.button(ui, in, .{ .x = x, .y = del_y, .w = w, .h = 32.0 }, "删除", .danger)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = del_y, .w = w, .h = 32.0 }, icons.trash, theme.palette.danger_text, "删除", .danger)) {
         res.action = .delete_selected;
     }
     return (del_y + 32.0) - y0;
@@ -554,10 +614,10 @@ fn drawClipCtxPanel(
 
     const by = y0 + 106.0;
     const half_w = (w - 8.0) * 0.5;
-    if (widgets.button(ui, in, .{ .x = x, .y = by, .w = half_w, .h = 32.0 }, "切分", .default)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = half_w, .h = 32.0 }, icons.scissors, theme.palette.sky, "切分", .default)) {
         res.action = .split_clip;
     }
-    if (widgets.button(ui, in, .{ .x = x + half_w + 8.0, .y = by, .w = half_w, .h = 32.0 }, "删除", .danger)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x + half_w + 8.0, .y = by, .w = half_w, .h = 32.0 }, icons.trash, theme.palette.danger_text, "删除", .danger)) {
         res.action = .delete_selected;
     }
     return (by + 32.0) - y0;
@@ -585,6 +645,7 @@ pub fn drawInspector(
     sh: layout.ShellLayout,
     st: *InspectorState,
     proj: *Project,
+    fx_slot: ?*document.TextSlot,
 ) InspectorResult {
     validateSelection(st, proj);
     var res = InspectorResult{};
@@ -616,7 +677,7 @@ pub fn drawInspector(
             .aud => drawAudPanel(ui, in, bx, by, bw, proj, &res.mutated),
         },
         .motion => |idx| drawMotionCtxPanel(ui, in, bx, by, bw, &proj.motions[idx], &res),
-        .fx => |idx| drawFxCtxPanel(ui, in, bx, by, bw, &proj.fx[idx], &res),
+        .fx => |idx| drawFxCtxPanel(ui, in, bx, by, bw, st, &proj.fx[idx], fx_slot, &res),
         .clip => |idx| drawClipCtxPanel(ui, in, bx, by, bw, &proj.clips[idx], &res),
     };
     ui.setScissor(null);
@@ -650,7 +711,7 @@ test "drawInspector renders all 4 global tabs and 3 contextual selection panels 
         st.selection = .none;
         st.active_tab = tab;
         ui.beginFrame(1280, 720);
-        _ = drawInspector(&ui, &in, sh, &st, &proj);
+        _ = drawInspector(&ui, &in, sh, &st, &proj, null);
         ui.flushBatches();
         try std.testing.expect(ui.total_rects > 4);
         try std.testing.expect(ui.total_glyphs > 4);
@@ -659,7 +720,7 @@ test "drawInspector renders all 4 global tabs and 3 contextual selection panels 
     for ([_]Selection{ .{ .motion = 0 }, .{ .fx = 0 }, .{ .clip = 0 } }) |sel| {
         st.selection = sel;
         ui.beginFrame(1280, 720);
-        _ = drawInspector(&ui, &in, sh, &st, &proj);
+        _ = drawInspector(&ui, &in, sh, &st, &proj, null);
         ui.flushBatches();
         try std.testing.expect(ui.total_rects > 4);
     }
@@ -668,6 +729,6 @@ test "drawInspector renders all 4 global tabs and 3 contextual selection panels 
     st.selection = .{ .motion = 0 };
     in = .{ .mouse_x = sh.inspector_header.x + sh.inspector_header.w - 22.0, .mouse_y = sh.inspector_header.y + sh.inspector_header.h * 0.5, .mouse_down = true, .mouse_pressed = true };
     ui.beginFrame(1280, 720);
-    _ = drawInspector(&ui, &in, sh, &st, &proj);
+    _ = drawInspector(&ui, &in, sh, &st, &proj, null);
     try std.testing.expectEqual(Selection.none, st.selection);
 }

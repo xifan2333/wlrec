@@ -116,16 +116,43 @@ pub fn cardBox(ui: *GpuUi, r: Rect, border_col: Color) void {
     ui.rect(r, theme.palette.panel, 8.0, border_col, 1.0, 0.0);
 }
 
-pub fn button(ui: *GpuUi, in: *const UiInput, r: Rect, label: []const u8, style: ButtonStyle) bool {
+fn drawButtonChrome(ui: *GpuUi, in: *const UiInput, r: Rect, style: ButtonStyle) Color {
     const pal = buttonColors(style);
     const hovered = in.isHovered(r);
-    const bg = if (hovered) pal.hover else pal.bg;
     const bw: f32 = if (pal.border[3] > 0.0) 1.0 else 0.0;
-    ui.rect(r, bg, 6.0, pal.border, bw, 0.0);
-    if (label.len > 0) {
-        const fg = if (hovered and style == .ghost) theme.palette.fg else pal.fg;
-        ui.textCentered(r, 12, label, fg);
-    }
+    ui.rect(r, if (hovered) pal.hover else pal.bg, 6.0, pal.border, bw, 0.0);
+    return if (hovered and style == .ghost) theme.palette.fg else pal.fg;
+}
+
+pub fn button(ui: *GpuUi, in: *const UiInput, r: Rect, label: []const u8, style: ButtonStyle) bool {
+    const fg = drawButtonChrome(ui, in, r, style);
+    if (label.len > 0) ui.textCentered(r, 12, label, fg);
+    return in.clicked(r);
+}
+
+pub fn iconButton(ui: *GpuUi, in: *const UiInput, r: Rect, cp: u21, icon_px: u16, style: ButtonStyle) bool {
+    const fg = drawButtonChrome(ui, in, r, style);
+    ui.iconCentered(r, icon_px, cp, fg);
+    return in.clicked(r);
+}
+
+pub fn iconTextButton(
+    ui: *GpuUi,
+    in: *const UiInput,
+    r: Rect,
+    cp: u21,
+    icon_col: Color,
+    label: []const u8,
+    style: ButtonStyle,
+) bool {
+    const fg = drawButtonChrome(ui, in, r, style);
+    const icon_px: u16 = 13;
+    const tw = ui.font.measureWidth(label, 12);
+    const gap: f32 = 5.0;
+    const total_w = @as(f32, @floatFromInt(icon_px)) + gap + tw;
+    const sx = @round(r.x + (r.w - total_w) * 0.5);
+    ui.icon(sx, @round(r.y + (r.h - @as(f32, @floatFromInt(icon_px))) * 0.5), icon_px, cp, icon_col);
+    ui.text(sx + @as(f32, @floatFromInt(icon_px)) + gap, @round(r.y + (r.h - 12.0) * 0.5), 12, label, fg);
     return in.clicked(r);
 }
 

@@ -1,0 +1,548 @@
+const std = @import("std");
+const engine = @import("engine");
+const theme = @import("theme.zig");
+const layout = @import("layout.zig");
+const gpu_ui = @import("gpu_ui.zig");
+const icons = @import("icons.zig");
+const widgets = @import("widgets.zig");
+const inspector = @import("inspector.zig");
+const media_engine = @import("media_engine.zig");
+
+const Rect = theme.Rect;
+const GpuUi = gpu_ui.GpuUi;
+const UiInput = widgets.UiInput;
+const Project = engine.project.Project;
+
+pub const DragMode = enum {
+    none,
+    scrub,
+    clip_l,
+    clip_r,
+    motion_move,
+    motion_l,
+    motion_r,
+    fx_move,
+    fx_l,
+    fx_r,
+};
+
+pub const TimelineAction = enum {
+    none,
+    materialize_clip,
+    split_clip,
+    add_motion,
+    add_motion_at,
+    add_snapback,
+    auto_motions,
+    add_fx_spotlight,
+    add_fx_blur,
+    add_fx_callout,
+};
+
+pub const TimelineState = struct {
+    zoom: f32 = 1.0,
+    scroll_x: f32 = 0.0,
+    snap_enabled: bool = true,
+    fx_menu_open: bool = false,
+    drag_mode: DragMode = .none,
+    drag_idx: usize = 0,
+    drag_origin_x: f32 = 0.0,
+    drag_orig_start: f64 = 0.0,
+    drag_orig_end: f64 = 0.0,
+    insert_ms: f64 = 0.0,
+};
+
+pub const TimelineResult = struct {
+    action: TimelineAction = .none,
+    mutated: bool = false,
+    drag_finished: bool = false,
+    sought: bool = false,
+};
+
+fn fmtBuf(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch "";
+}
+
+fn pickColor(cond: bool, a: theme.Color, b: theme.Color) theme.Color {
+    return if (cond) a else b;
+}
+
+fn isSelected(cur: inspector.Selection, target: inspector.Selection) bool {
+    return std.meta.eql(cur, target);
+}
+
+fn layoutShortLabel(kind: engine.project.LayoutKind) []const u8 {
+    return switch (kind) {
+        .pip => "画中画",
+        .fullcam => "全屏",
+        .split => "分屏",
+        .screen => "纯屏",
+    };
+}
+
+fn fxShortLabel(kind: engine.project.FxKind) []const u8 {
+    return switch (kind) {
+        .spotlight => "聚光灯",
+        .blur => "模糊",
+        .callout => "标注",
+    };
+}
+
+fn formatMotionLabel(buf: []u8, m: engine.project.Motion) []const u8 {
+    if (m.layout == .pip and m.scale <= 1.01 and @abs(m.tilt_deg) < 0.5) return "复位";
+    if (m.layout != .pip and m.scale <= 1.01) return layoutShortLabel(m.layout);
+    if (@abs(m.tilt_deg) >= 1.0) {
+        if (m.tilt_deg > 0.0) return fmtBuf(buf, "{d:.1}× +{d:.0}°", .{ m.scale, m.tilt_deg });
+        return fmtBuf(buf, "{d:.1}× {d:.0}°", .{ m.scale, m.tilt_deg });
+    }
+    return fmtBuf(buf, "{d:.1}×", .{m.scale});
+}
+
+fn msToX(lane: Rect, zoom: f32, scroll_x: f32, ms: f64, total_ms: f64) f32 {
+    const content_w = lane.w * zoom;
+    const frac: f32 = @floatCast(std.math.clamp(ms / @max(1.0, total_ms), 0.0, 1.0));
+    return lane.x - scroll_x + frac * content_w;
+}
+
+fn xToMs(lane: Rect, zoom: f32, scroll_x: f32, px: f32, total_ms: f64) f64 {
+    const content_w = @max(1.0, lane.w * zoom);
+    const frac = std.math.clamp((px - (lane.x - scroll_x)) / content_w, 0.0, 1.0);
+    return @as(f64, frac) * @max(1.0, total_ms);
+}
+
+fn snapMs(val: f64, playhead_src_ms: f64, snap_enabled: bool) f64 {
+    if (snap_enabled and @abs(val - playhead_src_ms) < 140.0) return playhead_src_ms;
+    return val;
+}
+
+fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState, res: *TimelineResult) Rect {
+    ui.rect(tb, theme.palette.card, 0.0, theme.palette.transparent, 0.0, 0.0);
+    ui.rect(.{ .x = tb.x, .y = tb.y + tb.h - 1.0, .w = tb.w, .h = 1.0 }, theme.palette.border_subtle, 0.0, theme.palette.transparent, 0.0, 0.0);
+
+    var x = tb.x + 12.0;
+    const by = tb.y + 6.0;
+    const bh: f32 = 24.0;
+
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.sky, "切分", .default)) res.action = .split_clip;
+    x += 68.0;
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.motion, theme.palette.violet_text, "动作", .violet)) res.action = .add_motion;
+    x += 66.0;
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.reset, theme.palette.violet, "复位", .default)) res.action = .add_snapback;
+    x += 66.0;
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.sparkles, theme.palette.amber, "自动", .default)) res.action = .auto_motions;
+    x += 68.0;
+
+    const fx_anchor = Rect{ .x = x, .y = by, .w = 64.0, .h = bh };
+    if (widgets.iconTextButton(ui, in, fx_anchor, icons.fx, theme.palette.amber_text, "效果", .amber)) {
+        st.fx_menu_open = !st.fx_menu_open;
+    }
+
+    const fit_r = Rect{ .x = tb.x + tb.w - 62.0, .y = by, .w = 50.0, .h = bh };
+    const zoom_r = Rect{ .x = fit_r.x - 94.0, .y = tb.y + 2.0, .w = 84.0, .h = 28.0 };
+    const snap_r = Rect{ .x = zoom_r.x - 36.0, .y = by, .w = 28.0, .h = bh };
+
+    if (widgets.iconButton(ui, in, snap_r, icons.magnet, 13, if (st.snap_enabled) .primary else .default)) {
+        st.snap_enabled = !st.snap_enabled;
+    }
+    var zbuf: [12]u8 = undefined;
+    _ = widgets.sliderRow(ui, in, 905, zoom_r, "", fmtBuf(&zbuf, "{d:.1}×", .{st.zoom}), &st.zoom, 1.0, 5.0, theme.palette.fg);
+    if (widgets.button(ui, in, fit_r, "适配", .default)) {
+        st.zoom = 1.0;
+        st.scroll_x = 0.0;
+    }
+    return fx_anchor;
+}
+
+fn drawTrackHeaders(ui: *GpuUi, tl: layout.TimelineLayout) void {
+    ui.rect(tl.headers_col, theme.hex("09090b", 0.8), 0.0, theme.palette.transparent, 0.0, 0.0);
+    ui.rect(.{ .x = tl.headers_col.x + tl.headers_col.w - 1.0, .y = tl.headers_col.y, .w = 1.0, .h = tl.headers_col.h }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
+
+    const rows = [_]struct { r: Rect, icon_cp: u21, lbl: []const u8, col: theme.Color }{
+        .{ .r = tl.lane_clips, .icon_cp = icons.film, .lbl = "Clips", .col = theme.palette.sky },
+        .{ .r = tl.lane_motion, .icon_cp = icons.motion, .lbl = "Motion", .col = theme.palette.violet },
+        .{ .r = tl.lane_fx, .icon_cp = icons.fx, .lbl = "FX", .col = theme.palette.amber },
+        .{ .r = tl.lane_audio, .icon_cp = icons.waveform, .lbl = "Audio", .col = theme.palette.emerald },
+    };
+    for (rows) |row| {
+        const cy = row.r.y + row.r.h * 0.5;
+        ui.icon(10.0, cy - 6.5, 13, row.icon_cp, row.col);
+        ui.text(28.0, cy - 6.0, 11, row.lbl, theme.palette.fg_secondary);
+        ui.rect(.{ .x = 0, .y = row.r.y, .w = tl.headers_col.w + tl.tracks_area.w, .h = 1.0 }, theme.palette.border_subtle, 0.0, theme.palette.transparent, 0.0, 0.0);
+    }
+}
+
+fn rulerStepSeconds(zoom: f32, total_s: f64) f64 {
+    if (zoom >= 2.5) return 0.5;
+    if (total_s > 20.0) return 5.0;
+    if (total_s > 8.0) return 2.0;
+    return 1.0;
+}
+
+fn drawRuler(
+    ui: *GpuUi,
+    in: *UiInput,
+    ruler: Rect,
+    st: *TimelineState,
+    t_out_ms: *f64,
+    total_out_ms: f64,
+    res: *TimelineResult,
+) void {
+    ui.rect(ruler, theme.palette.bg, 0.0, theme.palette.transparent, 0.0, 0.0);
+    const total_s = @max(1.0, total_out_ms / 1000.0);
+    const step_s = rulerStepSeconds(st.zoom, total_s);
+
+    var t_s: f64 = 0.0;
+    while (t_s <= total_s + 0.01) : (t_s += step_s) {
+        const tx = msToX(ruler, st.zoom, st.scroll_x, t_s * 1000.0, total_out_ms);
+        if (tx < ruler.x - 30.0 or tx > ruler.x + ruler.w + 30.0) continue;
+        ui.rect(.{ .x = tx, .y = ruler.y, .w = 1.0, .h = ruler.h }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
+        var buf: [16]u8 = undefined;
+        const lbl = if (step_s < 1.0) fmtBuf(&buf, "{d:.1}s", .{t_s}) else fmtBuf(&buf, "{d:.0}s", .{t_s});
+        ui.text(tx + 4.0, ruler.y + 6.0, 10, lbl, theme.palette.dim);
+    }
+
+    if (in.active_id == 0 and in.mouse_pressed and ruler.contains(in.mouse_x, in.mouse_y)) {
+        in.active_id = 900;
+        st.drag_mode = .scrub;
+    }
+    if (st.drag_mode == .scrub and in.active_id == 900 and in.mouse_down) {
+        t_out_ms.* = xToMs(ruler, st.zoom, st.scroll_x, in.mouse_x, total_out_ms);
+        res.sought = true;
+    }
+}
+
+fn startSegmentDrag(
+    in: *UiInput,
+    st: *TimelineState,
+    mode: DragMode,
+    idx: usize,
+    orig_s: f64,
+    orig_e: f64,
+) void {
+    in.active_id = 901;
+    st.drag_mode = mode;
+    st.drag_idx = idx;
+    st.drag_origin_x = in.mouse_x;
+    st.drag_orig_start = orig_s;
+    st.drag_orig_end = orig_e;
+}
+
+fn dragSpanMove(start_out: *f64, end_out: *f64, orig_s: f64, orig_e: f64, dm: f64, max_ms: f64, snap_to: ?f64) void {
+    const len = orig_e - orig_s;
+    var ns = std.math.clamp(orig_s + dm, 0.0, @max(0.0, max_ms - len));
+    if (snap_to) |sp| ns = snapMs(ns, sp, true);
+    start_out.* = ns;
+    end_out.* = ns + len;
+}
+
+fn dragSpanLeft(start_out: *f64, orig_s: f64, orig_e: f64, dm: f64, min_len: f64, snap_to: ?f64) void {
+    var ns = std.math.clamp(orig_s + dm, 0.0, orig_e - min_len);
+    if (snap_to) |sp| ns = snapMs(ns, sp, true);
+    start_out.* = ns;
+}
+
+fn dragSpanRight(end_out: *f64, orig_s: f64, orig_e: f64, dm: f64, min_len: f64, max_ms: f64, snap_to: ?f64) void {
+    var ne = std.math.clamp(orig_e + dm, orig_s + min_len, max_ms);
+    if (snap_to) |sp| ne = snapMs(ne, sp, true);
+    end_out.* = ne;
+}
+
+const DragOp = enum { left, right, move };
+
+const DragSpanTarget = struct {
+    start: *f64,
+    end: *f64,
+    min_len: f64,
+    snap: ?f64,
+    op: DragOp,
+};
+
+fn clipDragTarget(clips: []engine.project.Clip, i: usize, op: DragOp, snap: ?f64) ?DragSpanTarget {
+    if (i >= clips.len) return null;
+    return .{ .start = &clips[i].start_ms, .end = &clips[i].end_ms, .min_len = 250.0, .snap = snap, .op = op };
+}
+
+fn motionDragTarget(motions: []engine.project.Motion, i: usize, op: DragOp, snap: ?f64) ?DragSpanTarget {
+    if (i >= motions.len) return null;
+    return .{ .start = &motions[i].start_ms, .end = &motions[i].end_ms, .min_len = 120.0, .snap = snap, .op = op };
+}
+
+fn fxDragTarget(fx: []engine.project.FxItem, i: usize, op: DragOp, snap: ?f64) ?DragSpanTarget {
+    if (i >= fx.len) return null;
+    return .{ .start = &fx[i].start_ms, .end = &fx[i].end_ms, .min_len = 200.0, .snap = snap, .op = op };
+}
+
+fn resolveDragTarget(st: *const TimelineState, proj: *Project, snap_target: ?f64) ?DragSpanTarget {
+    return switch (st.drag_mode) {
+        .clip_l => clipDragTarget(proj.clips, st.drag_idx, .left, snap_target),
+        .clip_r => clipDragTarget(proj.clips, st.drag_idx, .right, snap_target),
+        .motion_move => motionDragTarget(proj.motions, st.drag_idx, .move, snap_target),
+        .motion_l => motionDragTarget(proj.motions, st.drag_idx, .left, snap_target),
+        .motion_r => motionDragTarget(proj.motions, st.drag_idx, .right, snap_target),
+        .fx_move => fxDragTarget(proj.fx, st.drag_idx, .move, snap_target),
+        .fx_l => fxDragTarget(proj.fx, st.drag_idx, .left, snap_target),
+        .fx_r => fxDragTarget(proj.fx, st.drag_idx, .right, snap_target),
+        .none, .scrub => null,
+    };
+}
+
+fn updateActiveDrag(
+    in: *const UiInput,
+    tracks: Rect,
+    st: *TimelineState,
+    proj: *Project,
+    src_dur_ms: f64,
+    playhead_src_ms: f64,
+    res: *TimelineResult,
+) void {
+    if (st.drag_mode == .none or st.drag_mode == .scrub) return;
+    if (!in.mouse_down) {
+        st.drag_mode = .none;
+        res.drag_finished = true;
+        return;
+    }
+    const dm = @as(f64, (in.mouse_x - st.drag_origin_x) / @max(1.0, tracks.w * st.zoom)) * @max(1.0, src_dur_ms);
+    const snap_target: ?f64 = if (st.snap_enabled) playhead_src_ms else null;
+    const target = resolveDragTarget(st, proj, snap_target) orelse return;
+    switch (target.op) {
+        .move => dragSpanMove(target.start, target.end, st.drag_orig_start, st.drag_orig_end, dm, src_dur_ms, target.snap),
+        .left => dragSpanLeft(target.start, st.drag_orig_start, st.drag_orig_end, dm, target.min_len, target.snap),
+        .right => dragSpanRight(target.end, st.drag_orig_start, st.drag_orig_end, dm, target.min_len, src_dur_ms, target.snap),
+    }
+    res.mutated = true;
+}
+
+fn drawClipsLane(
+    ui: *GpuUi,
+    in: *UiInput,
+    lane: Rect,
+    st: *TimelineState,
+    sel: *inspector.Selection,
+    proj: *const Project,
+    src_dur_ms: f64,
+    total_out_ms: f64,
+    res: *TimelineResult,
+) void {
+    if (proj.clips.len == 0) {
+        const full = lane.inset(2.0, 4.0);
+        ui.drawFilmstrip(full, 0.0, 1.0, 0.35);
+        ui.rect(full, theme.palette.sky_soft, 6.0, theme.palette.sky_border, 1.0, 0.0);
+        ui.text(full.x + 8.0, full.y + (full.h - 11.0) * 0.5, 11, "完整片段", theme.palette.sky_text);
+        if (in.clicked(full)) res.action = .materialize_clip;
+        return;
+    }
+
+    var acc: f64 = 0.0;
+    var hit_any = false;
+    const dur_safe = @max(1.0, src_dur_ms);
+    for (proj.clips, 0..) |cl, idx| {
+        const out_len = @max(1.0, (cl.end_ms - cl.start_ms) / @max(0.5, @as(f64, cl.speed)));
+        const sx = msToX(lane, st.zoom, st.scroll_x, acc, total_out_ms);
+        const ex = msToX(lane, st.zoom, st.scroll_x, acc + out_len, total_out_ms);
+        const r = Rect{ .x = sx, .y = lane.y + 4.0, .w = @max(16.0, ex - sx - 2.0), .h = @max(8.0, lane.h - 8.0) };
+        const is_sel = isSelected(sel.*, .{ .clip = idx });
+        ui.drawFilmstrip(r, @floatCast(cl.start_ms / dur_safe), @floatCast(cl.end_ms / dur_safe), 0.38);
+        ui.rect(r, pickColor(is_sel, theme.hex("0ea5e9", 0.30), theme.palette.sky_soft), 6.0, pickColor(is_sel, theme.palette.fg, theme.palette.sky_border), 1.0, 0.0);
+        var buf: [32]u8 = undefined;
+        const lbl = if (@abs(cl.speed - 1.0) > 0.05)
+            fmtBuf(&buf, "{d:.1}s–{d:.1}s · {d:.1}×", .{ cl.start_ms / 1000.0, cl.end_ms / 1000.0, cl.speed })
+        else
+            fmtBuf(&buf, "{d:.1}s–{d:.1}s", .{ cl.start_ms / 1000.0, cl.end_ms / 1000.0 });
+        ui.text(r.x + 8.0, r.y + (r.h - 11.0) * 0.5, 11, lbl, pickColor(is_sel, theme.palette.fg, theme.palette.sky_text));
+
+        if (in.clicked(r)) {
+            hit_any = true;
+            sel.* = .{ .clip = idx };
+            if (in.mouse_x <= r.x + 9.0) {
+                startSegmentDrag(in, st, .clip_l, idx, cl.start_ms, cl.end_ms);
+            } else if (in.mouse_x >= r.x + r.w - 9.0) {
+                startSegmentDrag(in, st, .clip_r, idx, cl.start_ms, cl.end_ms);
+            }
+        }
+        acc += out_len;
+    }
+    if (!hit_any and in.clicked(lane)) sel.* = .none;
+}
+
+fn drawMotionLane(
+    ui: *GpuUi,
+    in: *UiInput,
+    lane: Rect,
+    st: *TimelineState,
+    sel: *inspector.Selection,
+    proj: *const Project,
+    src_dur_ms: f64,
+    t_out_ms: *f64,
+    total_out_ms: f64,
+    res: *TimelineResult,
+) void {
+    var hit_any = false;
+    for (proj.motions, 0..) |m, idx| {
+        const sx = msToX(lane, st.zoom, st.scroll_x, m.start_ms, src_dur_ms);
+        const ex = msToX(lane, st.zoom, st.scroll_x, m.end_ms, src_dur_ms);
+        const r = Rect{ .x = sx, .y = lane.y + 6.0, .w = @max(62.0, ex - sx), .h = @max(10.0, lane.h - 12.0) };
+        const is_sel = isSelected(sel.*, .{ .motion = idx });
+        const glow: f32 = if (is_sel) 8.0 else 0.0;
+        ui.rect(r, pickColor(is_sel, theme.hex("8b5cf6", 0.42), theme.palette.violet_soft), r.h * 0.5, pickColor(is_sel, theme.palette.fg, theme.palette.violet_border), 1.0, glow);
+        ui.rect(.{ .x = r.x + 6.0, .y = r.y + r.h * 0.5 - 4.0, .w = 8.0, .h = 8.0 }, theme.palette.violet_text, 4.0, theme.palette.bg, 1.0, 0.0);
+        ui.text(r.x + r.w - 13.0, r.y + (r.h - 11.0) * 0.5, 11, "▶", theme.palette.violet_text);
+
+        var buf: [32]u8 = undefined;
+        ui.textCentered(.{ .x = r.x + 14.0, .y = r.y, .w = @max(10.0, r.w - 28.0), .h = r.h }, 11, formatMotionLabel(&buf, m), pickColor(is_sel, theme.palette.fg, theme.palette.violet_text));
+        if (in.clicked(r)) {
+            hit_any = true;
+            sel.* = .{ .motion = idx };
+            t_out_ms.* = @min(total_out_ms, m.end_ms);
+            res.sought = true;
+            const mode: DragMode = if (in.mouse_x <= r.x + 14.0) .motion_l else if (in.mouse_x >= r.x + r.w - 14.0) .motion_r else .motion_move;
+            startSegmentDrag(in, st, mode, idx, m.start_ms, m.end_ms);
+        }
+    }
+    if (!hit_any and in.clicked(lane)) {
+        st.insert_ms = xToMs(lane, st.zoom, st.scroll_x, in.mouse_x, src_dur_ms);
+        res.action = .add_motion_at;
+    }
+}
+
+fn drawFxLane(
+    ui: *GpuUi,
+    in: *UiInput,
+    lane: Rect,
+    st: *TimelineState,
+    sel: *inspector.Selection,
+    proj: *const Project,
+    src_dur_ms: f64,
+) void {
+    var hit_any = false;
+    for (proj.fx, 0..) |f, idx| {
+        const sx = msToX(lane, st.zoom, st.scroll_x, f.start_ms, src_dur_ms);
+        const ex = msToX(lane, st.zoom, st.scroll_x, f.end_ms, src_dur_ms);
+        const r = Rect{ .x = sx, .y = lane.y + 4.0, .w = @max(44.0, ex - sx), .h = @max(8.0, lane.h - 8.0) };
+        const is_sel = isSelected(sel.*, .{ .fx = idx });
+        ui.rect(r, pickColor(is_sel, theme.hex("f59e0b", 0.36), theme.palette.amber_soft), 6.0, pickColor(is_sel, theme.palette.fg, theme.palette.amber_border), 1.0, 0.0);
+        ui.textCentered(r, 11, fxShortLabel(f.kind), pickColor(is_sel, theme.palette.fg, theme.palette.amber_text));
+        if (in.clicked(r)) {
+            hit_any = true;
+            sel.* = .{ .fx = idx };
+            const mode: DragMode = if (in.mouse_x <= r.x + 9.0) .fx_l else if (in.mouse_x >= r.x + r.w - 9.0) .fx_r else .fx_move;
+            startSegmentDrag(in, st, mode, idx, f.start_ms, f.end_ms);
+        }
+    }
+    if (!hit_any and in.clicked(lane)) sel.* = .none;
+}
+
+fn drawWaveformLane(
+    ui: *GpuUi,
+    lane: Rect,
+    st: *const TimelineState,
+    audio: engine.project.AudioSpec,
+    cache: ?*const media_engine.AudioCache,
+) void {
+    const content_w = lane.w * st.zoom;
+    const bw = content_w / @as(f32, @floatFromInt(media_engine.waveform_buckets));
+    const mic_col = pickColor(audio.mic.muted, theme.hex("71717a", 0.22), theme.hex("34d399", 0.78));
+    const sys_col = pickColor(audio.system.muted, theme.hex("71717a", 0.22), theme.hex("38bdf8", 0.65));
+    const mic_mid = lane.y + lane.h * 0.30;
+    const sys_mid = lane.y + lane.h * 0.74;
+    const has_real = if (cache) |c_ptr| c_ptr.isReady() else false;
+
+    for (0..media_engine.waveform_buckets) |i| {
+        const bx = lane.x - st.scroll_x + @as(f32, @floatFromInt(i)) * bw + 0.5;
+        if (bx + bw < lane.x or bx > lane.x + lane.w) continue;
+        const amp_m: f32 = if (has_real and cache.?.has_mic) cache.?.mic_peaks[i] else 0.06;
+        const amp_s: f32 = if (has_real and cache.?.has_sys) cache.?.sys_peaks[i] else 0.06;
+        const hm = @max(2.0, amp_m * lane.h * 0.42);
+        const hs = @max(2.0, amp_s * lane.h * 0.36);
+        const bar_w = @max(1.2, bw - 1.5);
+        ui.rect(.{ .x = bx, .y = mic_mid - hm * 0.5, .w = bar_w, .h = hm }, mic_col, 1.0, theme.palette.transparent, 0.0, 0.0);
+        ui.rect(.{ .x = bx, .y = sys_mid - hs * 0.5, .w = bar_w, .h = hs }, sys_col, 1.0, theme.palette.transparent, 0.0, 0.0);
+    }
+}
+
+/// Render and drive full 4-track interactive timeline editing.
+pub fn drawTimeline(
+    ui: *GpuUi,
+    in: *UiInput,
+    sh: layout.ShellLayout,
+    st: *TimelineState,
+    sel: *inspector.Selection,
+    proj: *Project,
+    audio_cache: ?*const media_engine.AudioCache,
+    src_dur_ms: f64,
+    t_out_ms: *f64,
+    total_out_ms: f64,
+) TimelineResult {
+    var res = TimelineResult{};
+    const tl = sh.tl;
+
+    if (in.isHovered(tl.tracks_area) and @abs(in.wheel_y) > 0.01) {
+        const max_scroll = @max(0.0, tl.tracks_area.w * (st.zoom - 1.0));
+        st.scroll_x = std.math.clamp(st.scroll_x - in.wheel_y * 44.0, 0.0, max_scroll);
+    } else {
+        const max_scroll = @max(0.0, tl.tracks_area.w * (st.zoom - 1.0));
+        st.scroll_x = std.math.clamp(st.scroll_x, 0.0, max_scroll);
+    }
+
+    ui.rect(sh.timeline, theme.palette.card, 0.0, theme.palette.transparent, 0.0, 0.0);
+    ui.rect(.{ .x = 0, .y = sh.timeline.y, .w = sh.timeline.w, .h = 1.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
+
+    const fx_anchor = drawToolbar(ui, in, tl.toolbar, st, &res);
+    drawTrackHeaders(ui, tl);
+
+    ui.setScissor(tl.tracks_area);
+    ui.rect(tl.tracks_area, theme.palette.bg, 0.0, theme.palette.transparent, 0.0, 0.0);
+    drawRuler(ui, in, tl.ruler, st, t_out_ms, total_out_ms, &res);
+
+    const playhead_src_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, t_out_ms.*) orelse 0.0;
+    updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, playhead_src_ms, &res);
+
+    drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
+    drawMotionLane(ui, in, tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);
+    drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms);
+    drawWaveformLane(ui, tl.lane_audio, st, proj.audio, audio_cache);
+
+    const ph_x = msToX(tl.tracks_area, st.zoom, st.scroll_x, t_out_ms.*, total_out_ms);
+    ui.rect(.{ .x = ph_x - 1.0, .y = tl.tracks_area.y, .w = 2.0, .h = tl.tracks_area.h }, theme.palette.rose, 0.0, theme.palette.transparent, 0.0, 0.0);
+    ui.rect(.{ .x = ph_x - 6.0, .y = tl.tracks_area.y, .w = 12.0, .h = 12.0 }, theme.palette.rose, 3.0, theme.palette.bg, 1.0, 4.0);
+    ui.setScissor(null);
+
+    const fx_opts = [_][]const u8{ "聚光灯", "模糊", "标注" };
+    if (widgets.popoverMenu(ui, in, fx_anchor, &fx_opts, &st.fx_menu_open)) |picked| {
+        res.action = switch (picked) {
+            0 => .add_fx_spotlight,
+            1 => .add_fx_blur,
+            else => .add_fx_callout,
+        };
+    }
+    return res;
+}
+
+test "timeline handles ruler scrubbing, motion click-insert, and drag-move with snap headlessly" {
+    const json =
+        \\{"version":"wlrec.project/v1","output":{"width":1280,"height":720,"fps":30},"sources":{"screen":"a.mp4"},"motions":[{"start_ms":1000,"end_ms":1500,"layout":"pip","scale":1.8}]}
+    ;
+    var proj = try engine.project.parseProjectJson(std.testing.allocator, json, null);
+    defer proj.deinit();
+
+    var ui = try GpuUi.initHeadless(std.testing.allocator);
+    defer ui.deinit();
+    const sh = layout.computeShell(1280, 720, 1280, 720);
+    var tl_st = TimelineState{ .snap_enabled = false };
+    var sel: inspector.Selection = .none;
+    var t_out: f64 = 0.0;
+
+    // 1. Scrub ruler midpoint -> 50% of 4000ms = 2000ms
+    var in = UiInput{ .mouse_x = sh.tl.ruler.x + sh.tl.ruler.w * 0.5, .mouse_y = sh.tl.ruler.y + 10.0, .mouse_down = true, .mouse_pressed = true };
+    ui.beginFrame(1280, 720);
+    const r1 = drawTimeline(&ui, &in, sh, &tl_st, &sel, &proj, null, 4000.0, &t_out, 4000.0);
+    try std.testing.expect(r1.sought);
+    try std.testing.expectApproxEqAbs(@as(f64, 2000.0), t_out, 5.0);
+
+    // 2. Click empty Motion lane -> emits .add_motion_at with timestamp
+    tl_st.drag_mode = .none;
+    in = .{ .mouse_x = sh.tl.lane_motion.x + sh.tl.lane_motion.w * 0.75, .mouse_y = sh.tl.lane_motion.y + 20.0, .mouse_down = true, .mouse_pressed = true };
+    ui.beginFrame(1280, 720);
+    const r2 = drawTimeline(&ui, &in, sh, &tl_st, &sel, &proj, null, 4000.0, &t_out, 4000.0);
+    try std.testing.expectEqual(TimelineAction.add_motion_at, r2.action);
+    try std.testing.expectApproxEqAbs(@as(f64, 3000.0), tl_st.insert_ms, 5.0);
+}

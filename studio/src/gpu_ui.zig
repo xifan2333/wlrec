@@ -170,6 +170,20 @@ const glyph_frag_src: [:0]const u8 =
     \\
 ;
 
+const tex_frag_src: [:0]const u8 =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_uv;
+    \\in vec4 v_color;
+    \\uniform sampler2D u_atlas;
+    \\out vec4 fragColor;
+    \\void main() {
+    \\  vec4 tex = texture(u_atlas, v_uv);
+    \\  fragColor = vec4(tex.rgb * v_color.rgb, tex.a * v_color.a);
+    \\}
+    \\
+;
+
 const max_rects: usize = 8192;
 const max_glyphs: usize = 16384;
 
@@ -246,6 +260,12 @@ pub const GpuUi = struct {
     glyphs: std.ArrayList(GlyphInstance) = .empty,
     font: font_atlas.FontAtlas,
 
+    tex_prog: c.GLuint = 0,
+    tex_u_vp: c.GLint = -1,
+    tex_u_atlas: c.GLint = -1,
+    filmstrip_tex: c.GLuint = 0,
+    has_filmstrip: bool = false,
+
     vp_w: f32 = 1280.0,
     vp_h: f32 = 720.0,
     draw_calls: u32 = 0,
@@ -257,12 +277,21 @@ pub const GpuUi = struct {
         errdefer c.glDeleteProgram(rect_prog);
         const glyph_prog = try linkProgram(glyph_vert_src, glyph_frag_src);
         errdefer c.glDeleteProgram(glyph_prog);
+        const tex_prog = try linkProgram(glyph_vert_src, tex_frag_src);
+        errdefer c.glDeleteProgram(tex_prog);
 
         var font = try font_atlas.FontAtlas.init(allocator, true);
         errdefer font.deinit();
 
         const rv = createInstancedVao(RectInstance, max_rects, 5);
         const gv = createInstancedVao(GlyphInstance, max_glyphs, 3);
+        var film_tex: c.GLuint = 0;
+        c.glGenTextures(1, &film_tex);
+        c.glBindTexture(c.GL_TEXTURE_2D, film_tex);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
 
         return .{
             .allocator = allocator,
@@ -277,6 +306,10 @@ pub const GpuUi = struct {
             .glyph_u_vp = c.glGetUniformLocation(glyph_prog, "u_viewport"),
             .glyph_u_atlas = c.glGetUniformLocation(glyph_prog, "u_atlas"),
             .font = font,
+            .tex_prog = tex_prog,
+            .tex_u_vp = c.glGetUniformLocation(tex_prog, "u_viewport"),
+            .tex_u_atlas = c.glGetUniformLocation(tex_prog, "u_atlas"),
+            .filmstrip_tex = film_tex,
         };
     }
 
@@ -299,6 +332,38 @@ pub const GpuUi = struct {
         c.glDeleteVertexArrays(1, &self.glyph_vao);
         c.glDeleteBuffers(1, &self.glyph_vbo);
         c.glDeleteProgram(self.glyph_prog);
+        c.glDeleteProgram(self.tex_prog);
+        if (self.filmstrip_tex != 0) c.glDeleteTextures(1, &self.filmstrip_tex);
+    }
+
+    pub fn uploadFilmstrip(self: *GpuUi, width: u32, height: u32, pixels: []const u8) void {
+        self.has_filmstrip = width > 0 and height > 0;
+        if (!self.gl_ready or !self.has_filmstrip) return;
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.filmstrip_tex);
+        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, @intCast(width), @intCast(height), 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, pixels.ptr);
+    }
+
+    pub fn drawFilmstrip(self: *GpuUi, box: Rect, uv_start: f32, uv_end: f32, alpha: f32) void {
+        if (!self.has_filmstrip) return;
+        self.flushBatches();
+        if (!self.gl_ready) return;
+        const quad = GlyphInstance{
+            .rect = .{ box.x, box.y, box.w, box.h },
+            .uv = .{ std.math.clamp(uv_start, 0.0, 1.0), 0.0, std.math.clamp(uv_end, 0.0, 1.0), 1.0 },
+            .color = .{ 1.0, 1.0, 1.0, alpha },
+        };
+        c.glUseProgram(self.tex_prog);
+        c.glUniform2f(self.tex_u_vp, self.vp_w, self.vp_h);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, self.filmstrip_tex);
+        c.glUniform1i(self.tex_u_atlas, 0);
+        c.glBindVertexArray(self.glyph_vao);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, self.glyph_vbo);
+        c.glBufferSubData(c.GL_ARRAY_BUFFER, 0, @sizeOf(GlyphInstance), &quad);
+        c.glDrawArraysInstanced(c.GL_TRIANGLES, 0, 6, 1);
+        self.draw_calls += 1;
     }
 
     pub fn beginFrame(self: *GpuUi, w: f32, h: f32) void {
@@ -401,6 +466,25 @@ pub const GpuUi = struct {
         const tx = @round(box.x + (box.w - tw) * 0.5);
         const ty = @round(box.y + (box.h - @as(f32, @floatFromInt(px))) * 0.5);
         self.text(tx, ty, px, str, color);
+    }
+
+    pub fn icon(self: *GpuUi, x: f32, y_top: f32, px: u16, cp: u21, color: Color) void {
+        const g = self.font.getIconGlyph(cp, px);
+        if (g.w <= 0.0 or g.h <= 0.0 or self.glyphs.items.len >= max_glyphs) return;
+        const gx = @round(x + (@as(f32, @floatFromInt(px)) - g.w) * 0.5);
+        const gy = @round(y_top + (@as(f32, @floatFromInt(px)) - g.h) * 0.5);
+        self.glyphs.append(self.allocator, .{
+            .rect = .{ gx, gy, g.w, g.h },
+            .uv = .{ g.u0, g.v0, g.u1, g.v1 },
+            .color = color,
+        }) catch |err| {
+            std.log.warn("gpu_ui: icon append failed: {s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn iconCentered(self: *GpuUi, box: Rect, px: u16, cp: u21, color: Color) void {
+        const pf: f32 = @floatFromInt(px);
+        self.icon(box.x + (box.w - pf) * 0.5, box.y + (box.h - pf) * 0.5, px, cp, color);
     }
 
     pub fn setScissor(self: *GpuUi, maybe_clip: ?Rect) void {

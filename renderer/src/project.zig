@@ -580,18 +580,27 @@ pub fn parseProjectJson(
         .track = try resolveOptionalPath(alloc, base_dir, raw.sources.track),
     };
 
+    const background = try parseBackground(alloc, base_dir, raw);
+    const frame = try parseFrame(raw);
+    const clips = try parseClips(alloc, raw);
+    const motions = try parseMotions(alloc, raw);
+    const fx = try parseFx(alloc, raw);
+    const camera = try parseCamera(raw);
+    const cursor = try parseCursor(raw);
+    const audio = try parseAudio(raw);
+
     return .{
         .arena = arena,
         .output = output,
         .sources = sources,
-        .background = try parseBackground(alloc, base_dir, raw),
-        .frame = try parseFrame(raw),
-        .clips = try parseClips(alloc, raw),
-        .motions = try parseMotions(alloc, raw),
-        .fx = try parseFx(alloc, raw),
-        .camera = try parseCamera(raw),
-        .cursor = try parseCursor(raw),
-        .audio = try parseAudio(raw),
+        .background = background,
+        .frame = frame,
+        .clips = clips,
+        .motions = motions,
+        .fx = fx,
+        .camera = camera,
+        .cursor = cursor,
+        .audio = audio,
     };
 }
 

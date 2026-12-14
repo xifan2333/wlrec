@@ -9,10 +9,12 @@ pub const FontError = error{
 
 pub const atlas_size: usize = 1024;
 const max_faces: usize = 4;
+const lucide_ttf = @embedFile("lucide_ttf");
 
 pub const GlyphKey = struct {
     cp: u21,
     px: u16,
+    is_icon: bool = false,
 };
 
 pub const GlyphMetric = struct {
@@ -146,12 +148,13 @@ fn uploadGlyphBitmap(tex: c.GLuint, slot: PackSlot, bmp: *const c.FT_Bitmap, bw:
     }
 }
 
-/// Dynamic multi-face FreeType + Fontconfig UTF-8 glyph atlas (Latin + CJK fallback).
+/// Dynamic multi-face FreeType + Fontconfig UTF-8 glyph atlas (Latin + CJK fallback + embedded Lucide icons).
 pub const FontAtlas = struct {
     allocator: std.mem.Allocator,
     ft_lib: c.FT_Library,
     faces: [max_faces]c.FT_Face = @splat(null),
     face_count: usize = 0,
+    icon_face: c.FT_Face = null,
     tex: c.GLuint = 0,
     gl_enabled: bool,
     packer: ShelfPacker = .{ .width = atlas_size, .height = atlas_size },
@@ -171,12 +174,21 @@ pub const FontAtlas = struct {
             }
         }
 
+        var icon_face: c.FT_Face = null;
+        if (c.FT_New_Memory_Face(ft_lib, lucide_ttf.ptr, @intCast(lucide_ttf.len), 0, &icon_face) != 0) {
+            return FontError.FontLoadFailed;
+        }
+        errdefer if (icon_face != null) {
+            _ = c.FT_Done_Face(icon_face);
+        };
+
         const tex: c.GLuint = if (gl_enabled) try createEmptyAtlasTexture(allocator) else 0;
         return .{
             .allocator = allocator,
             .ft_lib = ft_lib,
             .faces = faces,
             .face_count = count,
+            .icon_face = icon_face,
             .tex = tex,
             .gl_enabled = gl_enabled,
             .cache = std.AutoHashMap(GlyphKey, GlyphMetric).init(allocator),
@@ -188,6 +200,10 @@ pub const FontAtlas = struct {
         if (self.gl_enabled and self.tex != 0) {
             c.glDeleteTextures(1, &self.tex);
             self.tex = 0;
+        }
+        if (self.icon_face != null) {
+            _ = c.FT_Done_Face(self.icon_face);
+            self.icon_face = null;
         }
         for (0..self.face_count) |i| {
             if (self.faces[i] != null) {
@@ -210,17 +226,12 @@ pub const FontAtlas = struct {
         return .{ .face = self.faces[0], .glyph_idx = 0 };
     }
 
-    pub fn getGlyph(self: *FontAtlas, cp: u21, px: u16) GlyphMetric {
-        const key = GlyphKey{ .cp = cp, .px = px };
-        if (self.cache.get(key)) |m| return m;
-
-        const sel = self.selectFace(cp);
-        _ = c.FT_Set_Pixel_Sizes(sel.face, 0, px);
-        if (c.FT_Load_Glyph(sel.face, sel.glyph_idx, c.FT_LOAD_RENDER | c.FT_LOAD_NO_BITMAP) != 0) {
-            return .{ .advance = @floatFromInt(px / 2) };
+    fn rasterizeGlyph(self: *FontAtlas, key: GlyphKey, face: c.FT_Face, glyph_idx: c.FT_UInt) GlyphMetric {
+        _ = c.FT_Set_Pixel_Sizes(face, 0, key.px);
+        if (c.FT_Load_Glyph(face, glyph_idx, c.FT_LOAD_RENDER | c.FT_LOAD_NO_BITMAP) != 0) {
+            return .{ .advance = @floatFromInt(key.px / 2) };
         }
-
-        const slot = sel.face.*.glyph;
+        const slot = face.*.glyph;
         const bmp = slot.*.bitmap;
         const bw: usize = @intCast(bmp.width);
         const bh: usize = @intCast(bmp.rows);
@@ -231,7 +242,6 @@ pub const FontAtlas = struct {
             .bearing_y = @floatFromInt(slot.*.bitmap_top),
             .advance = @as(f32, @floatFromInt(slot.*.advance.x)) / 64.0,
         };
-
         if (bw > 0 and bh > 0) {
             if (self.packer.alloc(bw, bh)) |pack| {
                 if (self.gl_enabled) uploadGlyphBitmap(self.tex, pack, &bmp, bw, bh);
@@ -246,6 +256,20 @@ pub const FontAtlas = struct {
             std.log.warn("font_atlas: cache insert failed: {s}", .{@errorName(err)});
         };
         return metric;
+    }
+
+    pub fn getGlyph(self: *FontAtlas, cp: u21, px: u16) GlyphMetric {
+        const key = GlyphKey{ .cp = cp, .px = px, .is_icon = false };
+        if (self.cache.get(key)) |m| return m;
+        const sel = self.selectFace(cp);
+        return self.rasterizeGlyph(key, sel.face, sel.glyph_idx);
+    }
+
+    pub fn getIconGlyph(self: *FontAtlas, cp: u21, px: u16) GlyphMetric {
+        const key = GlyphKey{ .cp = cp, .px = px, .is_icon = true };
+        if (self.cache.get(key)) |m| return m;
+        const idx = c.FT_Get_Char_Index(self.icon_face, cp);
+        return self.rasterizeGlyph(key, self.icon_face, idx);
     }
 
     pub fn measureWidth(self: *FontAtlas, text: []const u8, px: u16) f32 {
@@ -276,4 +300,8 @@ test "ShelfPacker wraps shelves deterministically and FontAtlas measures Latin a
     const w_zh = atlas.measureWidth("背景 摄像头 光标 音频", 14);
     try std.testing.expect(w_en > 40.0);
     try std.testing.expect(w_zh > 60.0);
+
+    // Embedded Lucide icon font rasterizes crisp vector icon glyphs offline
+    const play_g = atlas.getIconGlyph(0xe140, 16);
+    try std.testing.expect(play_g.w >= 8.0 and play_g.h >= 8.0);
 }
