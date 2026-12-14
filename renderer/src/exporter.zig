@@ -3,6 +3,7 @@ const c = @import("c");
 const project = @import("project.zig");
 const eval = @import("eval.zig");
 const decoder = @import("decoder.zig");
+const callout_raster = @import("callout_raster.zig");
 const gl_compositor = @import("gl_compositor.zig");
 const audio_clip = @import("audio_clip.zig");
 
@@ -31,11 +32,18 @@ pub const EncoderChoice = enum {
     }
 };
 
+pub const ExportProgress = struct {
+    frames_done: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    total_frames: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
 pub const ExportOptions = struct {
     project_path: []const u8,
     output_path: []const u8,
     encoder: EncoderChoice = .auto,
     qp: u8 = 23,
+    progress: ?*ExportProgress = null,
 };
 
 pub const ExportStats = struct {
@@ -50,11 +58,12 @@ pub const ExportError = error{
     ProjectReadFailed,
     TrackReadFailed,
     EmptyTimeline,
+    Cancelled,
     EncoderInitFailed,
     MuxInitFailed,
     EncodeFailed,
     MuxWriteFailed,
-} || project.ProjectError || decoder.DecoderError || gl_compositor.GlError || audio_clip.AudioExportError;
+} || project.ProjectError || decoder.DecoderError || callout_raster.RasterError || gl_compositor.GlError || audio_clip.AudioExportError;
 
 fn dummyFree(opaque_ptr: ?*anyopaque, data: [*c]u8) callconv(.c) void {
     _ = opaque_ptr;
@@ -562,7 +571,43 @@ fn uploadSourceFrames(
     }
 }
 
-fn renderVideoLoop(
+fn projectHasCallouts(proj: *const project.Project) bool {
+    for (proj.fx) |f| {
+        if (f.kind == .callout) return true;
+    }
+    return false;
+}
+
+fn uploadCalloutOverlay(
+    maybe_raster: *?callout_raster.CalloutRasterizer,
+    gl: *gl_compositor.GlCompositor,
+    width: u32,
+    height: u32,
+    uniforms: *const eval.FrameUniforms,
+) ExportError!void {
+    if (uniforms.callout_count == 0) {
+        gl.clearOverlay();
+        return;
+    }
+    if (maybe_raster.*) |*r| {
+        if (try r.render(width, height, uniforms.callouts[0..uniforms.callout_count])) {
+            gl.uploadOverlay(r.width, r.height, r.pixels, r.seq);
+            return;
+        }
+    }
+    gl.clearOverlay();
+}
+
+fn isExportCancelled(progress: ?*ExportProgress) bool {
+    const p = progress orelse return false;
+    return p.cancel.load(.acquire);
+}
+
+fn reportFrameProgress(progress: ?*ExportProgress, done: u64) void {
+    if (progress) |p| p.frames_done.store(done, .release);
+}
+
+const VideoLoopCtx = struct {
     proj: *const project.Project,
     track: []const project.TrackEvent,
     screen: *decoder.VideoReader,
@@ -571,43 +616,71 @@ fn renderVideoLoop(
     backend: *VideoEncoderBackend,
     out_fmt: *c.AVFormatContext,
     video_stream: *c.AVStream,
-    total_frames: u64,
+    progress: ?*ExportProgress,
     stats: *ExportStats,
-) ExportError!void {
-    var pkt: ?*c.AVPacket = c.av_packet_alloc() orelse return ExportError.OutOfMemory;
-    defer c.av_packet_free(&pkt);
 
-    const cam_w: u32 = if (maybe_cam.*) |*cm| cm.width else 0;
-    const cam_h: u32 = if (maybe_cam.*) |*cm| cm.height else 0;
-    const fps_f: f64 = @floatFromInt(proj.output.fps);
-
-    for (0..total_frames) |fi| {
-        const t_out_ms = (@as(f64, @floatFromInt(fi)) * 1000.0) / fps_f;
+    fn renderOneFrame(self: *VideoLoopCtx, fi: u64, pkt: *c.AVPacket, maybe_raster: *?callout_raster.CalloutRasterizer) ExportError!bool {
+        if (isExportCancelled(self.progress)) return ExportError.Cancelled;
+        const cam_w: u32 = if (self.maybe_cam.*) |*cm| cm.width else 0;
+        const cam_h: u32 = if (self.maybe_cam.*) |*cm| cm.height else 0;
+        const t_out_ms = (@as(f64, @floatFromInt(fi)) * 1000.0) / @as(f64, @floatFromInt(self.proj.output.fps));
         const uniforms = eval.evalFrame(
-            proj,
-            track,
-            screen.duration_ms,
-            screen.width,
-            screen.height,
+            self.proj,
+            self.track,
+            self.screen.duration_ms,
+            self.screen.width,
+            self.screen.height,
             cam_w,
             cam_h,
             t_out_ms,
-        ) orelse break;
+        ) orelse return false;
 
-        uploadSourceFrames(screen, maybe_cam, proj.camera.enabled, gl, uniforms.t_src_ms);
-        gl.renderToFbo(backend.fbo(), proj.output.width, proj.output.height, proj, &uniforms);
-        try backend.submitRendered(@intCast(fi), out_fmt, video_stream, pkt.?, stats);
-        stats.frames_rendered += 1;
+        uploadSourceFrames(self.screen, self.maybe_cam, self.proj.camera.enabled, self.gl, uniforms.t_src_ms);
+        try uploadCalloutOverlay(maybe_raster, self.gl, self.proj.output.width, self.proj.output.height, &uniforms);
+        self.gl.renderToFbo(self.backend.fbo(), self.proj.output.width, self.proj.output.height, self.proj, &uniforms);
+        try self.backend.submitRendered(@intCast(fi), self.out_fmt, self.video_stream, pkt, self.stats);
+        self.stats.frames_rendered += 1;
+        reportFrameProgress(self.progress, self.stats.frames_rendered);
+        return true;
+    }
+};
+
+fn renderVideoLoop(allocator: std.mem.Allocator, ctx: *VideoLoopCtx, total_frames: u64) ExportError!void {
+    var pkt: ?*c.AVPacket = c.av_packet_alloc() orelse return ExportError.OutOfMemory;
+    defer c.av_packet_free(&pkt);
+
+    var maybe_raster: ?callout_raster.CalloutRasterizer = if (projectHasCallouts(ctx.proj))
+        try callout_raster.CalloutRasterizer.init(allocator)
+    else
+        null;
+    defer if (maybe_raster) |*r| r.deinit();
+
+    if (ctx.progress) |p| p.total_frames.store(total_frames, .release);
+
+    for (0..total_frames) |fi| {
+        if (!try ctx.renderOneFrame(fi, pkt.?, &maybe_raster)) break;
     }
 
-    if (c.avcodec_send_frame(backend.codecCtx(), null) < 0) return ExportError.EncodeFailed;
-    try writeVideoPackets(backend.codecCtx(), out_fmt, video_stream, pkt.?, stats);
+    if (c.avcodec_send_frame(ctx.backend.codecCtx(), null) < 0) return ExportError.EncodeFailed;
+    try writeVideoPackets(ctx.backend.codecCtx(), ctx.out_fmt, ctx.video_stream, pkt.?, ctx.stats);
 }
 
 fn openOptionalCamera(allocator: std.mem.Allocator, proj: *const project.Project) ExportError!?decoder.VideoReader {
     if (!proj.camera.enabled) return null;
     const path = proj.sources.camera orelse return null;
     return try decoder.VideoReader.init(allocator, path);
+}
+
+fn uploadOptionalBgImage(
+    allocator: std.mem.Allocator,
+    proj: *const project.Project,
+    gl: *gl_compositor.GlCompositor,
+) ExportError!void {
+    if (proj.background.mode != .image) return;
+    const path = proj.background.image orelse return;
+    var img = try decoder.StillImage.load(allocator, path);
+    defer img.deinit();
+    gl.uploadBgImage(img.width, img.height, img.pixels, 1);
 }
 
 fn writeContainerHeader(out_fmt: *c.AVFormatContext, path_z: [:0]const u8) ExportError!void {
@@ -631,6 +704,7 @@ fn runMuxedExport(
 ) ExportError!ExportStats {
     var gl = try gl_compositor.GlCompositor.init(allocator, null);
     defer gl.deinit();
+    try uploadOptionalBgImage(allocator, proj, &gl);
 
     const mux = try openOutputMuxer(allocator, opts.output_path);
     defer allocator.free(mux.path_z);
@@ -657,7 +731,14 @@ fn runMuxedExport(
     if (c.avcodec_parameters_from_context(v_stream.*.codecpar, backend.codecCtx()) < 0) return ExportError.MuxInitFailed;
     v_stream.*.time_base = backend.codecCtx().*.time_base;
 
-    var audio = try audio_clip.AudioCopier.init(allocator, proj.sources.screen, out_fmt.?, proj.clips);
+    var audio = try audio_clip.AudioCopier.init(
+        allocator,
+        proj.sources.screen,
+        out_fmt.?,
+        proj.clips,
+        proj.audio,
+        screen.duration_ms,
+    );
     defer audio.deinit();
 
     try writeContainerHeader(out_fmt.?, mux.path_z);
@@ -666,13 +747,47 @@ fn runMuxedExport(
         .audio_tracks = audio.track_count,
         .backend = backend.name(),
     };
-    try renderVideoLoop(proj, track, screen, maybe_cam, &gl, &backend, out_fmt.?, v_stream, total_frames, &stats);
+    var loop_ctx = VideoLoopCtx{
+        .proj = proj,
+        .track = track,
+        .screen = screen,
+        .maybe_cam = maybe_cam,
+        .gl = &gl,
+        .backend = &backend,
+        .out_fmt = out_fmt.?,
+        .video_stream = v_stream,
+        .progress = opts.progress,
+        .stats = &stats,
+    };
+    try renderVideoLoop(allocator, &loop_ctx, total_frames);
     try audio.exportAll(out_fmt.?, proj.clips);
     if (c.av_write_trailer(out_fmt.?) < 0) return ExportError.MuxWriteFailed;
     return stats;
 }
 
-/// Export a `wlrec.project/v1` JSON project to an H.264 + AAC container file.
+/// Export an already-loaded `Project` (used in-process by `wlrec-studio` and by `exportProject`).
+pub fn exportLoadedProject(
+    allocator: std.mem.Allocator,
+    proj: *const project.Project,
+    opts: ExportOptions,
+) ExportError!ExportStats {
+    var track = try loadOptionalTrack(allocator, proj.sources.track);
+    defer track.deinit();
+
+    var screen = try decoder.VideoReader.init(allocator, proj.sources.screen);
+    defer screen.deinit();
+
+    var maybe_cam = try openOptionalCamera(allocator, proj);
+    defer if (maybe_cam) |*cm| cm.deinit();
+
+    const out_dur_ms = eval.totalOutputDurationMs(proj.clips, screen.duration_ms);
+    if (out_dur_ms <= 0.0) return ExportError.EmptyTimeline;
+    const total_frames: u64 = @max(1, @as(u64, @intFromFloat(@ceil(out_dur_ms * @as(f64, @floatFromInt(proj.output.fps)) / 1000.0))));
+
+    return runMuxedExport(allocator, opts, proj, track.events, &screen, &maybe_cam, total_frames);
+}
+
+/// Export a `wlrec.project/v1` JSON project file to an H.264 + AAC container file.
 pub fn exportProject(allocator: std.mem.Allocator, opts: ExportOptions) ExportError!ExportStats {
     const json_bytes = readWholeFile(allocator, opts.project_path, 8 * 1024 * 1024) catch {
         return ExportError.ProjectReadFailed;
@@ -682,20 +797,7 @@ pub fn exportProject(allocator: std.mem.Allocator, opts: ExportOptions) ExportEr
     var proj = try project.parseProjectJson(allocator, json_bytes, std.fs.path.dirname(opts.project_path));
     defer proj.deinit();
 
-    var track = try loadOptionalTrack(allocator, proj.sources.track);
-    defer track.deinit();
-
-    var screen = try decoder.VideoReader.init(allocator, proj.sources.screen);
-    defer screen.deinit();
-
-    var maybe_cam = try openOptionalCamera(allocator, &proj);
-    defer if (maybe_cam) |*cm| cm.deinit();
-
-    const out_dur_ms = eval.totalOutputDurationMs(proj.clips, screen.duration_ms);
-    if (out_dur_ms <= 0.0) return ExportError.EmptyTimeline;
-    const total_frames: u64 = @max(1, @as(u64, @intFromFloat(@ceil(out_dur_ms * @as(f64, @floatFromInt(proj.output.fps)) / 1000.0))));
-
-    return runMuxedExport(allocator, opts, &proj, track.events, &screen, &maybe_cam, total_frames);
+    return exportLoadedProject(allocator, &proj, opts);
 }
 
 test "EncoderChoice parses valid modes and rejects unknown names" {
