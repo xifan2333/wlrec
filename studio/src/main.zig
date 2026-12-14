@@ -75,17 +75,23 @@ fn saveProjectFile(allocator: std.mem.Allocator, path: []const u8, proj: *const 
 
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
-    const fd = c.open(path_z.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o644));
-    if (fd < 0) return error.FileSaveFailed;
-    defer _ = c.close(fd);
+    const tmp_z = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp", .{path}, 0);
+    defer allocator.free(tmp_z);
 
-    const data = out.written();
-    var written: usize = 0;
-    while (written < data.len) {
-        const n = c.write(fd, data[written..].ptr, data.len - written);
-        if (n <= 0) return error.FileSaveFailed;
-        written += @intCast(n);
+    const fd = c.open(tmp_z.ptr, c.O_WRONLY | c.O_CREAT | c.O_TRUNC | c.O_CLOEXEC, @as(c_uint, 0o644));
+    if (fd < 0) return error.FileSaveFailed;
+    errdefer _ = c.unlink(tmp_z.ptr);
+    {
+        defer _ = c.close(fd);
+        const data = out.written();
+        var written: usize = 0;
+        while (written < data.len) {
+            const n = c.write(fd, data[written..].ptr, data.len - written);
+            if (n <= 0) return error.FileSaveFailed;
+            written += @intCast(n);
+        }
     }
+    if (c.rename(tmp_z.ptr, path_z.ptr) != 0) return error.FileSaveFailed;
 }
 
 const SdlWindow = struct {
@@ -107,10 +113,12 @@ const SdlWindow = struct {
 
         const gl_ctx = c.SDL_GL_CreateContext(win) orelse return error.GlContextFailed;
         _ = c.SDL_GL_SetSwapInterval(1);
+        _ = c.SDL_StartTextInput(win);
         return .{ .window = win, .gl_ctx = gl_ctx };
     }
 
     fn deinit(self: *SdlWindow) void {
+        _ = c.SDL_StopTextInput(self.window);
         _ = c.SDL_GL_DestroyContext(self.gl_ctx);
         c.SDL_DestroyWindow(self.window);
         c.SDL_Quit();
@@ -178,10 +186,17 @@ fn handleKeyEvent(
     allocator: std.mem.Allocator,
     project_path: []const u8,
     ev: c.SDL_KeyboardEvent,
+    in: *widgets.UiInput,
     st: *shell_ui.ShellState,
     proj: *const engine.project.Project,
     total_out_ms: f64,
 ) void {
+    if (st.inspector.hex_field.focused) {
+        if (ev.key == c.SDLK_BACKSPACE) in.backspace = true;
+        if (ev.key == c.SDLK_RETURN or ev.key == c.SDLK_KP_ENTER) in.enter = true;
+        if (ev.key == c.SDLK_ESCAPE) st.inspector.hex_field.focused = false;
+        return;
+    }
     const step_ms = 1000.0 / @as(f64, @floatFromInt(@max(proj.output.fps, 1)));
     switch (ev.key) {
         c.SDLK_SPACE => st.playing = !st.playing,
@@ -245,7 +260,10 @@ fn pollSdlEvents(
                 }
             },
             c.SDL_EVENT_MOUSE_WHEEL => in.wheel_y += ev.wheel.y,
-            c.SDL_EVENT_KEY_DOWN => handleKeyEvent(allocator, project_path, ev.key, st, proj, total_out_ms),
+            c.SDL_EVENT_TEXT_INPUT => {
+                if (ev.text.text != null) in.pushText(std.mem.span(ev.text.text));
+            },
+            c.SDL_EVENT_KEY_DOWN => handleKeyEvent(allocator, project_path, ev.key, in, st, proj, total_out_ms),
             else => {},
         }
     }
@@ -314,25 +332,30 @@ fn renderWorkstationFrame(
     uploadLiveStageTextures(media, pipeline, &uniforms, cw, ch);
 
     ui.beginFrame(win_w, win_h);
-    if (shell_ui.drawTopBar(ui, in, sh, st, &media.proj) == .save) {
-        saveProjectFile(allocator, project_path, &media.proj) catch |err| {
+    var blocked_in = widgets.UiInput{};
+    const bg_in: *widgets.UiInput = if (st.export_modal_open) &blocked_in else in;
+
+    if (shell_ui.drawTopBar(ui, bg_in, sh, st, &media.proj) == .save) {
+        if (saveProjectFile(allocator, project_path, &media.proj)) {
+            st.dirty = false;
+        } else |err| {
             std.log.err("wlrec-studio: save failed: {s}", .{@errorName(err)});
-        };
-        st.dirty = false;
+        }
     }
     shell_ui.drawStageBackdrop(ui, sh, &uniforms, media.proj.background.mode);
     ui.drawStage(sh.canvas, pipeline, &media.proj, &uniforms);
-    shell_ui.drawTransportBar(ui, in, sh, st, media.proj.output.fps, total_out_ms);
+    shell_ui.drawTransportBar(ui, bg_in, sh, st, media.proj.output.fps, total_out_ms);
 
-    const insp_res = inspector.drawInspector(ui, in, sh, &st.inspector, &media.proj);
+    const insp_res = inspector.drawInspector(ui, bg_in, sh, &st.inspector, &media.proj);
     if (insp_res.mutated) st.dirty = true;
 
-    shell_ui.drawTimelineShell(ui, in, sh, st, &media.proj, media.screen.duration_ms, total_out_ms);
+    shell_ui.drawTimelineShell(ui, bg_in, sh, st, &media.proj, media.screen.duration_ms, total_out_ms);
     shell_ui.drawExportModal(ui, in, win_w, win_h, st, &media.proj);
     ui.flushBatches();
 }
 
 fn runWorkstation(allocator: std.mem.Allocator, project_path: []const u8) !void {
+    c.av_log_set_level(c.AV_LOG_ERROR);
     var media = try MediaSession.init(allocator, project_path);
     defer media.deinit();
 
@@ -402,7 +425,7 @@ pub fn main(init: std.process.Init) !void {
             try printUsage(stdout);
             try stdout.flush();
         },
-        .open => |project_path| try runWorkstation(arena, project_path),
+        .open => |project_path| try runWorkstation(init.gpa, project_path),
     }
 }
 

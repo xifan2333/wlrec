@@ -40,12 +40,14 @@ pub const InspectorState = struct {
     selection: Selection = .none,
     active_stop: u8 = 0,
     hsv: theme.Hsv = .{ .h = 242.0, .s = 0.62, .v = 0.50 },
+    hex_field: widgets.HexField = .{},
     hsv_synced: bool = false,
     scroll_y: f32 = 0.0,
 
     pub fn syncHsvFromProject(self: *InspectorState, bg: engine.project.BackgroundSpec) void {
         const col = if (self.active_stop == 0) bg.color_start else bg.color_end;
         self.hsv = theme.rgbToHsv(col);
+        self.hex_field.syncFromRgb(col);
         self.hsv_synced = true;
     }
 };
@@ -191,7 +193,7 @@ fn drawBgColorCard(
 
     if (!st.hsv_synced) st.syncHsvFromProject(bg.*);
     const active_rgb = if (st.active_stop == 0) &bg.color_start else &bg.color_end;
-    cy += widgets.colorPicker2D(ui, in, 100, ix, cy, iw, &st.hsv, active_rgb, mutated);
+    cy += widgets.colorPicker2D(ui, in, 100, 101, ix, cy, iw, &st.hsv, &st.hex_field, active_rgb, mutated);
     drawPresetSwatches(ui, in, ix, cy + 4.0, iw, st, bg, mutated);
     cy += 34.0;
 

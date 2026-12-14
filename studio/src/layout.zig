@@ -71,13 +71,13 @@ pub const tl_fx_h: f32 = 40.0;
 
 /// Compute exact pixel bounds for every region of the native workstation shell.
 pub fn computeShell(win_w: f32, win_h: f32, out_w: u32, out_h: u32) ShellLayout {
-    const w = @max(640.0, win_w);
-    const h = @max(480.0, win_h);
+    const w = @max(320.0, win_w);
+    const h = @max(240.0, win_h);
 
     const top_bar = Rect{ .x = 0, .y = 0, .w = w, .h = top_bar_h };
-    const tl_y = @max(top_bar_h + 180.0, h - timeline_h);
-    const actual_tl_h = h - tl_y;
-    const mid_h = tl_y - top_bar_h;
+    const actual_tl_h = @min(timeline_h, @max(110.0, (h - top_bar_h) * 0.36));
+    const tl_y = h - actual_tl_h;
+    const mid_h = @max(80.0, tl_y - top_bar_h);
 
     const insp_w = @min(inspector_w, w * 0.40);
     const stage_w = w - insp_w;
@@ -108,8 +108,8 @@ pub fn computeShell(win_w: f32, win_h: f32, out_w: u32, out_h: u32) ShellLayout 
     const canvas_avail = Rect{
         .x = stage.x + 18.0,
         .y = stage.y + canvas_pad_top,
-        .w = @max(120.0, stage.w - 36.0),
-        .h = @max(90.0, stage.h - canvas_pad_top - canvas_pad_bot),
+        .w = @max(80.0, stage.w - 36.0),
+        .h = @max(48.0, stage.h - canvas_pad_top - canvas_pad_bot),
     };
     const aw: f32 = @floatFromInt(@max(out_w, 1));
     const ah: f32 = @floatFromInt(@max(out_h, 1));
@@ -122,11 +122,15 @@ pub fn computeShell(win_w: f32, win_h: f32, out_w: u32, out_h: u32) ShellLayout 
     const headers_col = Rect{ .x = 0, .y = tracks_y, .w = tl_header_w, .h = tracks_h };
     const tracks_area = Rect{ .x = tl_header_w, .y = tracks_y, .w = @max(0.0, w - tl_header_w), .h = tracks_h };
 
+    const lane_scale = @min(1.0, @max(0.35, (tracks_h - tl_ruler_h) / (tl_clips_h + tl_motion_h + tl_fx_h + 44.0)));
+    const ch = @floor(tl_clips_h * lane_scale);
+    const mh = @floor(tl_motion_h * lane_scale);
+    const fh = @floor(tl_fx_h * lane_scale);
     const y_clips = tracks_y + tl_ruler_h;
-    const y_motion = y_clips + tl_clips_h;
-    const y_fx = y_motion + tl_motion_h;
-    const y_audio = y_fx + tl_fx_h;
-    const audio_h = @max(16.0, tracks_y + tracks_h - y_audio);
+    const y_motion = y_clips + ch;
+    const y_fx = y_motion + mh;
+    const y_audio = y_fx + fh;
+    const audio_h = @max(1.0, tracks_y + tracks_h - y_audio);
 
     return .{
         .top_bar = top_bar,
@@ -143,9 +147,9 @@ pub fn computeShell(win_w: f32, win_h: f32, out_w: u32, out_h: u32) ShellLayout 
             .headers_col = headers_col,
             .tracks_area = tracks_area,
             .ruler = .{ .x = tracks_area.x, .y = tracks_y, .w = tracks_area.w, .h = tl_ruler_h },
-            .lane_clips = .{ .x = tracks_area.x, .y = y_clips, .w = tracks_area.w, .h = tl_clips_h },
-            .lane_motion = .{ .x = tracks_area.x, .y = y_motion, .w = tracks_area.w, .h = tl_motion_h },
-            .lane_fx = .{ .x = tracks_area.x, .y = y_fx, .w = tracks_area.w, .h = tl_fx_h },
+            .lane_clips = .{ .x = tracks_area.x, .y = y_clips, .w = tracks_area.w, .h = ch },
+            .lane_motion = .{ .x = tracks_area.x, .y = y_motion, .w = tracks_area.w, .h = mh },
+            .lane_fx = .{ .x = tracks_area.x, .y = y_fx, .w = tracks_area.w, .h = fh },
             .lane_audio = .{ .x = tracks_area.x, .y = y_audio, .w = tracks_area.w, .h = audio_h },
         },
     };
@@ -160,6 +164,11 @@ test "computeShell tiles top bar, stage, inspector, and 4 timeline lanes without
     try std.testing.expect(sh.canvas.w > 400.0 and sh.canvas.h > 220.0);
     try std.testing.expect(sh.canvas.y + sh.canvas.h <= sh.transport.y);
     try std.testing.expect(sh.tl.lane_audio.h >= 30.0);
+
+    // Short tiled Wayland pane keeps 4-track timeline inside viewport bounds
+    const short_sh = computeShell(1280, 420, 1920, 1080);
+    try std.testing.expect(short_sh.timeline.y + short_sh.timeline.h <= 420.5);
+    try std.testing.expect(short_sh.tl.lane_audio.y + short_sh.tl.lane_audio.h <= 420.5);
 
     try std.testing.expectEqual(AspectPreset.r16_9, AspectPreset.fromOutput(1920, 1080));
     try std.testing.expectEqual(AspectPreset.r9_16, AspectPreset.fromOutput(1080, 1920));

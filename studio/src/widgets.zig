@@ -15,12 +15,28 @@ pub const UiInput = struct {
     mouse_released: bool = false,
     wheel_y: f32 = 0.0,
     active_id: u32 = 0,
+    text_buf: [16]u8 = @splat(0),
+    text_len: usize = 0,
+    backspace: bool = false,
+    enter: bool = false,
+
+    pub fn pushText(self: *UiInput, bytes: []const u8) void {
+        const space = self.text_buf.len - self.text_len;
+        const n = @min(space, bytes.len);
+        if (n > 0) {
+            @memcpy(self.text_buf[self.text_len..][0..n], bytes[0..n]);
+            self.text_len += n;
+        }
+    }
 
     pub fn endFrame(self: *UiInput) void {
         if (self.mouse_released or !self.mouse_down) self.active_id = 0;
         self.mouse_pressed = false;
         self.mouse_released = false;
         self.wheel_y = 0.0;
+        self.text_len = 0;
+        self.backspace = false;
+        self.enter = false;
     }
 
     pub fn isHovered(self: *const UiInput, r: Rect) bool {
@@ -233,26 +249,100 @@ pub fn sliderRow(
     return changed;
 }
 
-/// Interactive 2D HSV Saturation-Value square + Rainbow Hue bar + Hex readout pill.
+pub const HexField = struct {
+    focused: bool = false,
+    buf: [7]u8 = "#000000".*,
+    len: usize = 7,
+
+    pub fn syncFromRgb(self: *HexField, rgb: engine.project.RgbColor) void {
+        self.buf = rgb.toHex();
+        self.len = 7;
+    }
+
+    fn commitHex(self: *HexField, hsv: *theme.Hsv, rgb: *engine.project.RgbColor, blur: bool) bool {
+        if (blur) self.focused = false;
+        if (self.len != 7) return false;
+        const parsed = engine.project.RgbColor.parseHex(self.buf[0..7]) catch return false;
+        rgb.* = parsed;
+        hsv.* = theme.rgbToHsv(parsed);
+        return true;
+    }
+
+    pub fn applyInput(self: *HexField, in: *const UiInput, hsv: *theme.Hsv, rgb: *engine.project.RgbColor) bool {
+        if (!self.focused) return false;
+        if (in.backspace and self.len > 1) self.len -= 1;
+        for (in.text_buf[0..in.text_len]) |ch| {
+            if (std.ascii.isHex(ch) and self.len < 7) {
+                self.buf[self.len] = std.ascii.toLower(ch);
+                self.len += 1;
+            }
+        }
+        if (in.enter or in.text_len > 0) return self.commitHex(hsv, rgb, in.enter);
+        return false;
+    }
+};
+
+fn drawHexInputRow(
+    ui: *GpuUi,
+    in: *const UiInput,
+    x: f32,
+    y: f32,
+    w: f32,
+    hex_field: *HexField,
+    hsv: *theme.Hsv,
+    rgb: *engine.project.RgbColor,
+    changed: *bool,
+) void {
+    const sw = Rect{ .x = x, .y = y, .w = 26.0, .h = 26.0 };
+    ui.rect(sw, theme.fromRgb(rgb.*, 1.0), 5.0, theme.palette.white_hairline, 1.0, 0.0);
+
+    const hex_box = Rect{ .x = x + 34.0, .y = y, .w = w - 34.0, .h = 26.0 };
+    if (in.mouse_pressed) {
+        const hit = hex_box.contains(in.mouse_x, in.mouse_y);
+        if (hit and !hex_field.focused) {
+            hex_field.syncFromRgb(rgb.*);
+            hex_field.focused = true;
+        } else if (!hit and hex_field.focused) {
+            hex_field.focused = false;
+            hex_field.syncFromRgb(rgb.*);
+        }
+    }
+    if (hex_field.applyInput(in, hsv, rgb)) changed.* = true;
+    if (!hex_field.focused) hex_field.syncFromRgb(rgb.*);
+
+    const border = if (hex_field.focused) theme.palette.border_strong else theme.palette.border;
+    ui.rect(hex_box, theme.palette.input_bg, 5.0, border, 1.0, 0.0);
+    const slice = hex_field.buf[0..hex_field.len];
+    ui.text(hex_box.x + 8.0, hex_box.y + 7.0, 12, slice, theme.palette.fg);
+    if (hex_field.focused) {
+        const caret_x = hex_box.x + 9.0 + ui.font.measureWidth(slice, 12);
+        ui.rect(.{ .x = caret_x, .y = hex_box.y + 5.0, .w = 1.5, .h = 16.0 }, theme.palette.fg, 0.0, theme.palette.transparent, 0.0, 0.0);
+    }
+}
+
+/// Interactive 2D HSV Saturation-Value square + Rainbow Hue bar + editable Hex input.
 /// Returns total vertical height consumed.
 pub fn colorPicker2D(
     ui: *GpuUi,
     in: *UiInput,
-    base_id: u32,
-    x: f32,
-    y: f32,
+    sv_id: u32,
+    hue_id: u32,
+    box_x: f32,
+    box_y: f32,
     w: f32,
     hsv: *theme.Hsv,
+    hex_field: *HexField,
     rgb: *engine.project.RgbColor,
     changed: *bool,
 ) f32 {
-    const sv_box = Rect{ .x = x, .y = y, .w = w, .h = 104.0 };
+    const sv_box = Rect{ .x = box_x, .y = box_y, .w = w, .h = 104.0 };
     ui.hsvSvBox(sv_box, hsv.h, 6.0);
 
     if (in.active_id == 0 and in.mouse_pressed and sv_box.contains(in.mouse_x, in.mouse_y)) {
-        in.active_id = base_id;
+        in.active_id = sv_id;
+        hex_field.focused = false;
     }
-    if (in.active_id == base_id and in.mouse_down) {
+    if (in.active_id == sv_id and in.mouse_down) {
         hsv.s = std.math.clamp((in.mouse_x - sv_box.x) / @max(sv_box.w, 1.0), 0.0, 1.0);
         hsv.v = 1.0 - std.math.clamp((in.mouse_y - sv_box.y) / @max(sv_box.h, 1.0), 0.0, 1.0);
         rgb.* = theme.hsvToRgb(hsv.*);
@@ -263,14 +353,15 @@ pub fn colorPicker2D(
     const cy = sv_box.y + (1.0 - std.math.clamp(hsv.v, 0.0, 1.0)) * sv_box.h;
     ui.rect(.{ .x = cx - 6.0, .y = cy - 6.0, .w = 12.0, .h = 12.0 }, theme.palette.transparent, 6.0, theme.palette.fg, 2.0, 3.0);
 
-    const hue_box = Rect{ .x = x, .y = y + 114.0, .w = w, .h = 12.0 };
-    const hue_hit = Rect{ .x = x - 2.0, .y = hue_box.y - 4.0, .w = w + 4.0, .h = 20.0 };
+    const hue_box = Rect{ .x = box_x, .y = box_y + 114.0, .w = w, .h = 12.0 };
+    const hue_hit = Rect{ .x = box_x - 2.0, .y = hue_box.y - 4.0, .w = w + 4.0, .h = 20.0 };
     ui.hsvHueBar(hue_box);
 
     if (in.active_id == 0 and in.mouse_pressed and hue_hit.contains(in.mouse_x, in.mouse_y)) {
-        in.active_id = base_id + 1;
+        in.active_id = hue_id;
+        hex_field.focused = false;
     }
-    if (in.active_id == base_id + 1 and in.mouse_down) {
+    if (in.active_id == hue_id and in.mouse_down) {
         hsv.h = std.math.clamp((in.mouse_x - hue_box.x) / @max(hue_box.w, 1.0), 0.0, 0.999) * 360.0;
         rgb.* = theme.hsvToRgb(hsv.*);
         changed.* = true;
@@ -279,16 +370,7 @@ pub fn colorPicker2D(
     const hx = hue_box.x + std.math.clamp(hsv.h / 360.0, 0.0, 1.0) * hue_box.w;
     ui.rect(.{ .x = hx - 7.0, .y = hue_box.y - 1.0, .w = 14.0, .h = 14.0 }, theme.palette.fg, 7.0, theme.palette.bg, 2.0, 3.0);
 
-    // Swatch + Hex readout row
-    const row_y = y + 136.0;
-    const sw = Rect{ .x = x, .y = row_y, .w = 26.0, .h = 26.0 };
-    ui.rect(sw, theme.fromRgb(rgb.*, 1.0), 5.0, theme.palette.white_hairline, 1.0, 0.0);
-
-    const hex_box = Rect{ .x = x + 34.0, .y = row_y, .w = w - 34.0, .h = 26.0 };
-    ui.rect(hex_box, theme.palette.input_bg, 5.0, theme.palette.border, 1.0, 0.0);
-    const hex_str = rgb.toHex();
-    ui.text(hex_box.x + 8.0, hex_box.y + 7.0, 12, &hex_str, theme.palette.fg);
-
+    drawHexInputRow(ui, in, box_x, box_y + 136.0, w, hex_field, hsv, rgb, changed);
     return 168.0;
 }
 
@@ -336,6 +418,8 @@ pub fn popoverMenu(
     open: *bool,
 ) ?usize {
     if (!open.* or items.len == 0) return null;
+    // Flush prior scene batches so floating popover always paints above underlying text.
+    ui.flushBatches();
     const item_h: f32 = 28.0;
     const pad: f32 = 4.0;
     const menu_w: f32 = 112.0;
@@ -389,15 +473,25 @@ test "widgets handle clicks, toggles, slider drag capture, 2D HSV picker, and 3x
     try std.testing.expectEqual(@as(u32, 42), in.active_id);
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), val, 0.02);
 
-    // 3. 2D HSV picker SV drag updates RGB cleanly
+    // 3. 2D HSV picker SV drag + editable Hex input updates RGB cleanly
     var hsv = theme.Hsv{ .h = 0.0, .s = 0.0, .v = 0.0 };
+    var hex_field = HexField{};
     var rgb = engine.project.RgbColor{ .r = 0, .g = 0, .b = 0 };
     var color_changed = false;
     in = .{ .mouse_x = 209, .mouse_y = 100, .mouse_down = true, .mouse_pressed = true };
-    const h_used = colorPicker2D(&ui, &in, 100, 10, 100, 200, &hsv, &rgb, &color_changed);
+    const h_used = colorPicker2D(&ui, &in, 100, 101, 10, 100, 200, &hsv, &hex_field, &rgb, &color_changed);
     try std.testing.expect(h_used > 160.0);
     try std.testing.expect(color_changed);
     try std.testing.expect(rgb.r > 0.95);
+
+    hex_field.focused = true;
+    hex_field.len = 1; // keep leading '#'
+    in = .{};
+    in.pushText("00ff80");
+    in.enter = true;
+    try std.testing.expect(hex_field.applyInput(&in, &hsv, &rgb));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), rgb.g, 1e-3);
+    try std.testing.expect(!hex_field.focused);
 
     // 4. 3x3 snap grid click selects top-left (0)
     var pos: u8 = 8;

@@ -93,10 +93,15 @@ pub fn drawTopBar(
         st.dirty = true;
     }
 
-    // Right actions: Save + Export
+    // Right actions: Undo/Redo shell + Save + Export
     var action: TopBarAction = .none;
     const exp_r = Rect{ .x = bar.w - 74.0, .y = 8.0, .w = 60.0, .h = 28.0 };
     const save_r = Rect{ .x = exp_r.x - 66.0, .y = 8.0, .w = 58.0, .h = 28.0 };
+    const redo_r = Rect{ .x = save_r.x - 38.0, .y = 8.0, .w = 28.0, .h = 28.0 };
+    const undo_r = Rect{ .x = redo_r.x - 32.0, .y = 8.0, .w = 28.0, .h = 28.0 };
+    _ = widgets.button(ui, in, undo_r, "↶", .default);
+    _ = widgets.button(ui, in, redo_r, "↷", .default);
+    ui.rect(.{ .x = save_r.x - 6.0, .y = 14.0, .w = 1.0, .h = 16.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
     if (widgets.button(ui, in, save_r, "保存", .default)) action = .save;
     if (widgets.button(ui, in, exp_r, "导出", .primary)) st.export_modal_open = true;
     return action;
@@ -386,6 +391,8 @@ pub fn drawTimelineShell(
 
 pub fn drawExportModal(ui: *GpuUi, in: *const UiInput, win_w: f32, win_h: f32, st: *ShellState, proj: *const Project) void {
     if (!st.export_modal_open) return;
+    // Flush prior workspace batches so modal backdrop & card paint cleanly above all scene text.
+    ui.flushBatches();
     ui.rect(.{ .x = 0, .y = 0, .w = win_w, .h = win_h }, theme.hex("000000", 0.68), 0.0, theme.palette.transparent, 0.0, 0.0);
 
     const mw: f32 = 340.0;

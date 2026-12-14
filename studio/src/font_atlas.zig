@@ -95,6 +95,10 @@ fn loadSystemFaces(ft: c.FT_Library, faces: *[max_faces]c.FT_Face) usize {
 }
 
 fn createEmptyAtlasTexture(allocator: std.mem.Allocator) FontError!c.GLuint {
+    const zeros = allocator.alloc(u8, atlas_size * atlas_size) catch return FontError.OutOfMemory;
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+
     var tex: c.GLuint = 0;
     c.glGenTextures(1, &tex);
     c.glBindTexture(c.GL_TEXTURE_2D, tex);
@@ -103,19 +107,16 @@ fn createEmptyAtlasTexture(allocator: std.mem.Allocator) FontError!c.GLuint {
     c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
     c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
     c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-
-    const zeros = allocator.alloc(u8, atlas_size * atlas_size) catch return FontError.OutOfMemory;
-    defer allocator.free(zeros);
-    @memset(zeros, 0);
     c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_R8, atlas_size, atlas_size, 0, c.GL_RED, c.GL_UNSIGNED_BYTE, zeros.ptr);
     return tex;
 }
 
 fn uploadGlyphBitmap(tex: c.GLuint, slot: PackSlot, bmp: *const c.FT_Bitmap, bw: usize, bh: usize) void {
-    if (bmp.*.buffer == null or bmp.*.pitch <= 0) return;
+    if (bmp.*.buffer == null or bmp.*.pixel_mode != c.FT_PIXEL_MODE_GRAY or bmp.*.pitch <= 0) return;
+    const pitch: usize = @intCast(bmp.*.pitch);
+    if (pitch < bw) return;
     c.glBindTexture(c.GL_TEXTURE_2D, tex);
     c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
-    const pitch: usize = @intCast(bmp.*.pitch);
     if (pitch == bw) {
         c.glTexSubImage2D(
             c.GL_TEXTURE_2D,
@@ -215,7 +216,7 @@ pub const FontAtlas = struct {
 
         const sel = self.selectFace(cp);
         _ = c.FT_Set_Pixel_Sizes(sel.face, 0, px);
-        if (c.FT_Load_Glyph(sel.face, sel.glyph_idx, c.FT_LOAD_RENDER) != 0) {
+        if (c.FT_Load_Glyph(sel.face, sel.glyph_idx, c.FT_LOAD_RENDER | c.FT_LOAD_NO_BITMAP) != 0) {
             return .{ .advance = @floatFromInt(px / 2) };
         }
 
