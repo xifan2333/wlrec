@@ -25,29 +25,18 @@ pub const GlError = error{
     ZeroCopyUnavailable,
 };
 
-// Headless FBO vertex shader (row 0 = top in VA-API / video memory).
-const vs_fbo_source: [:0]const u8 =
-    \\#version 300 es
-    \\out vec2 v_uv;
-    \\void main() {
-    \\  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-    \\  gl_Position = vec4(pos, 0.0, 1.0);
-    \\  v_uv = pos * 0.5 + 0.5;
-    \\}
-    \\
-;
-
-// Window surface vertex shader (OpenGL window origin = bottom-left, flip V so v_uv.y=0 at top).
-const vs_window_source: [:0]const u8 =
-    \\#version 300 es
-    \\out vec2 v_uv;
-    \\void main() {
-    \\  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-    \\  gl_Position = vec4(pos, 0.0, 1.0);
-    \\  v_uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);
-    \\}
-    \\
-;
+fn vertexShaderSource(comptime flip_y: bool) [:0]const u8 {
+    return "#version 300 es\n" ++
+        "out vec2 v_uv;\n" ++
+        "void main() {\n" ++
+        "  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);\n" ++
+        "  gl_Position = vec4(pos, 0.0, 1.0);\n" ++
+        (if (flip_y)
+            "  v_uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);\n"
+        else
+            "  v_uv = pos * 0.5 + 0.5;\n") ++
+        "}\n";
+}
 
 const compose_frag_source: [:0]const u8 = @embedFile("compose_frag");
 
@@ -211,7 +200,8 @@ pub const ComposePipeline = struct {
     has_overlay: bool = false,
 
     pub fn init(flip_y_for_window: bool) GlError!ComposePipeline {
-        const vs = try compileShader(c.GL_VERTEX_SHADER, if (flip_y_for_window) vs_window_source else vs_fbo_source);
+        const vs_src = if (flip_y_for_window) vertexShaderSource(true) else vertexShaderSource(false);
+        const vs = try compileShader(c.GL_VERTEX_SHADER, vs_src);
         defer c.glDeleteShader(vs);
         const fs = try compileShader(c.GL_FRAGMENT_SHADER, compose_frag_source);
         defer c.glDeleteShader(fs);

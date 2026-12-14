@@ -800,10 +800,25 @@ pub fn exportProject(allocator: std.mem.Allocator, opts: ExportOptions) ExportEr
     return exportLoadedProject(allocator, &proj, opts);
 }
 
-test "EncoderChoice parses valid modes and rejects unknown names" {
+test "EncoderChoice parsing and ExportProgress atomic state" {
     try std.testing.expectEqual(EncoderChoice.auto, EncoderChoice.parse("auto").?);
     try std.testing.expectEqual(EncoderChoice.vaapi, EncoderChoice.parse("vaapi").?);
     try std.testing.expectEqual(EncoderChoice.libx264, EncoderChoice.parse("libx264").?);
     try std.testing.expect(EncoderChoice.parse("nvenc") == null);
     try std.testing.expectEqualStrings("libx264", EncoderChoice.libx264.label());
+
+    var prog = ExportProgress{};
+    try std.testing.expect(!isExportCancelled(&prog));
+    prog.cancel.store(true, .release);
+    try std.testing.expect(isExportCancelled(&prog));
+    reportFrameProgress(&prog, 42);
+    try std.testing.expectEqual(@as(u64, 42), prog.frames_done.load(.acquire));
+
+    try std.testing.expectError(
+        ExportError.ProjectReadFailed,
+        exportProject(std.testing.allocator, .{
+            .project_path = "/tmp/wlrec_nonexistent_project.json",
+            .output_path = "/tmp/wlrec_nonexistent_out.mp4",
+        }),
+    );
 }

@@ -198,10 +198,7 @@ vec3 sampleScreenWithFx(vec2 p_card, vec2 scr_size) {
         }
     }
 
-    // 2. Cursor overlay
-    col = drawCursorOverlay(col, p_card, scr_size, focus, z);
-
-    // 3. Spotlight FX blocks (dim exterior, luminous rim)
+    // 2. Spotlight FX blocks (dim exterior, luminous rim)
     for (int i = 0; i < 8; i++) {
         if (i >= u_fx_count) break;
         vec4 meta = u_fx_meta[i];
@@ -217,6 +214,9 @@ vec3 sampleScreenWithFx(vec2 p_card, vec2 scr_size) {
         float rim = smoothstep(-2.0, -0.5, d) * (1.0 - smoothstep(-0.5, 1.0, d)) * meta.z;
         col = mix(col, vec3(1.0), rim * 0.35);
     }
+
+    // 3. Cursor overlay (kept crisp above spotlight dimming)
+    col = drawCursorOverlay(col, p_card, scr_size, focus, z);
 
     return col;
 }

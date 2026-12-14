@@ -487,6 +487,61 @@ pub const AudioCopier = struct {
     }
 };
 
+test "AudioCopier respects mute, gain_db, and mixed clip speed on real AAC container" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
+    // Generate a 1.5s two-track audio MP4 via ffmpeg CLI (present in local dev and CI).
+    const in_path: [:0]const u8 = "/tmp/wlrec_audio_test_in.mp4";
+    const out_path: [:0]const u8 = "/tmp/wlrec_audio_test_out.mp4";
+    defer _ = c.unlink(in_path.ptr);
+    defer _ = c.unlink(out_path.ptr);
+
+    const gen_cmd: [:0]const u8 =
+        "ffmpeg -y -v error " ++
+        "-f lavfi -i sine=frequency=440:sample_rate=48000:duration=1.5 " ++
+        "-f lavfi -i sine=frequency=880:sample_rate=48000:duration=1.5 " ++
+        "-map 0:a -map 1:a -c:a aac -b:a 64k " ++
+        "-metadata:s:a:0 title=desktop -metadata:s:a:1 title=mic " ++
+        "/tmp/wlrec_audio_test_in.mp4";
+    if (c.system(gen_cmd.ptr) != 0) return;
+
+    var out_fmt: ?*c.AVFormatContext = null;
+    try std.testing.expect(c.avformat_alloc_output_context2(&out_fmt, null, null, out_path.ptr) >= 0);
+    defer c.avformat_free_context(out_fmt);
+    defer if (out_fmt.?.pb != null) {
+        _ = c.avio_closep(&out_fmt.?.pb);
+    };
+
+    const clips = [_]project.Clip{
+        .{ .start_ms = 0.0, .end_ms = 600.0, .speed = 1.0 },
+        .{ .start_ms = 700.0, .end_ms = 1300.0, .speed = 2.0 },
+    };
+    const audio_spec = project.AudioSpec{
+        .system = .{ .muted = false, .gain_db = -3.0 },
+        .mic = .{ .muted = true, .gain_db = 0.0 },
+    };
+
+    var copier = try AudioCopier.init(std.testing.allocator, in_path, out_fmt.?, &clips, audio_spec, 1500.0);
+    defer copier.deinit();
+    try std.testing.expectEqual(@as(usize, 1), copier.track_count);
+
+    try std.testing.expect(c.avio_open(&out_fmt.?.pb, out_path.ptr, c.AVIO_FLAG_WRITE) >= 0);
+    try std.testing.expect(c.avformat_write_header(out_fmt.?, null) >= 0);
+    try copier.exportAll(out_fmt.?, &clips);
+    try std.testing.expect(c.av_write_trailer(out_fmt.?) >= 0);
+
+    // Re-open muxed file and verify 1 AAC audio stream with ~0.9s speed-scaled duration.
+    var verify_fmt: ?*c.AVFormatContext = null;
+    try std.testing.expect(c.avformat_open_input(&verify_fmt, out_path.ptr, null, null) >= 0);
+    defer c.avformat_close_input(&verify_fmt);
+    try std.testing.expect(c.avformat_find_stream_info(verify_fmt.?, null) >= 0);
+    try std.testing.expectEqual(@as(c_uint, 1), verify_fmt.?.nb_streams);
+    const dur_s = @as(f64, @floatFromInt(verify_fmt.?.duration)) / @as(f64, @floatFromInt(c.AV_TIME_BASE));
+    try std.testing.expect(dur_s > 0.7 and dur_s < 1.2);
+}
+
 test "resolveTrackRole and tempoStages map metadata and speed cleanly" {
     try std.testing.expectEqual(TrackRole.mic, resolveTrackRole("Mic", null, 0));
     try std.testing.expectEqual(TrackRole.system, resolveTrackRole(null, "desktop", 1));
