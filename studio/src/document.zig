@@ -93,9 +93,33 @@ pub const Document = struct {
         var next = try engine.project.parseProjectJson(self.allocator, json_bytes, null);
         errdefer next.deinit();
 
+        // Pre-reserve all list capacities before transferring `next` ownership so no OOM can double-free.
+        try self.clips.ensureTotalCapacity(self.allocator, next.clips.len);
+        try self.motions.ensureTotalCapacity(self.allocator, next.motions.len);
+        try self.fx.ensureTotalCapacity(self.allocator, next.fx.len);
+        try self.fx_texts.ensureTotalCapacity(self.allocator, next.fx.len);
+
         self.proj.deinit();
         self.proj = next;
-        try self.populateListsFromParsed();
+        self.clips.clearRetainingCapacity();
+        self.motions.clearRetainingCapacity();
+        self.fx.clearRetainingCapacity();
+        self.fx_texts.clearRetainingCapacity();
+        self.clips.appendSliceAssumeCapacity(self.proj.clips);
+        self.motions.appendSliceAssumeCapacity(self.proj.motions);
+        for (self.proj.fx) |item| {
+            var slot = TextSlot{};
+            slot.set(item.text);
+            self.fx_texts.appendAssumeCapacity(slot);
+            self.fx.appendAssumeCapacity(item);
+        }
+        self.syncView();
+    }
+
+    pub fn ensureInitialClip(self: *Document, src_dur_ms: f64) !void {
+        if (self.clips.items.len > 0 or src_dur_ms <= 0.0) return;
+        try self.clips.append(self.allocator, .{ .start_ms = 0.0, .end_ms = src_dur_ms, .speed = 1.0 });
+        self.syncView();
     }
 
     pub fn splitClipAt(self: *Document, t_out_ms: f64, src_dur_ms: f64) !?usize {

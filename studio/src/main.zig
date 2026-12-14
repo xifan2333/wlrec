@@ -160,6 +160,8 @@ const Workstation = struct {
     screen: *media_engine.AsyncVideoTrack,
     camera: ?*media_engine.AsyncVideoTrack,
     audio_cache: *media_engine.AudioCache,
+    filmstrip: *media_engine.FilmstripCache,
+    filmstrip_uploaded: bool = false,
     audio_player: media_engine.AudioPlayer,
     bg_img: ?engine.decoder.StillImage,
     callouts: ?engine.callout_raster.CalloutRasterizer,
@@ -189,6 +191,9 @@ const Workstation = struct {
         const audio_cache = try media_engine.AudioCache.initAsync(allocator, doc.proj.sources.screen);
         errdefer audio_cache.deinit();
 
+        const filmstrip = try media_engine.FilmstripCache.initAsync(allocator, doc.proj.sources.screen);
+        errdefer filmstrip.deinit();
+
         var bg_img = loadOptionalBgImage(allocator, doc.proj.background.image);
         errdefer if (bg_img) |*bi| bi.deinit();
 
@@ -204,6 +209,7 @@ const Workstation = struct {
             .screen = screen,
             .camera = camera,
             .audio_cache = audio_cache,
+            .filmstrip = filmstrip,
             .audio_player = media_engine.AudioPlayer.init(),
             .bg_img = bg_img,
             .callouts = engine.callout_raster.CalloutRasterizer.init(allocator) catch null,
@@ -217,6 +223,7 @@ const Workstation = struct {
         if (self.callouts) |*r| r.deinit();
         if (self.bg_img) |*bi| bi.deinit();
         self.audio_player.deinit();
+        self.filmstrip.deinit();
         self.audio_cache.deinit();
         if (self.camera) |cm| cm.deinit();
         self.screen.deinit();
@@ -295,18 +302,25 @@ const Workstation = struct {
             self.st.t_out_ms = @min(self.totalOutMs(), self.doc.proj.motions[idx].end_ms);
             self.audio_player.reset(self.st.t_out_ms);
             self.commitHistory();
-        } else |_| {}
+        } else |err| {
+            std.log.warn("wlrec-studio: addMotion failed: {s}", .{@errorName(err)});
+        }
     }
 
     fn addFxKind(self: *Workstation, kind: engine.project.FxKind) void {
         if (self.doc.addFx(kind, self.currentSrcMs(), self.screen.duration_ms)) |idx| {
             self.st.inspector.selection = .{ .fx = idx };
             self.commitHistory();
-        } else |_| {}
+        } else |err| {
+            std.log.warn("wlrec-studio: addFx failed: {s}", .{@errorName(err)});
+        }
     }
 
     fn applyAutoMotions(self: *Workstation) void {
-        self.doc.applyAutoMotions(self.track.events, self.screen.duration_ms) catch return;
+        self.doc.applyAutoMotions(self.track.events, self.screen.duration_ms) catch |err| {
+            std.log.warn("wlrec-studio: auto motions failed: {s}", .{@errorName(err)});
+            return;
+        };
         if (self.doc.proj.motions.len > 0) self.st.inspector.selection = .{ .motion = 0 };
         self.commitHistory();
     }
@@ -354,6 +368,14 @@ const Workstation = struct {
     fn dispatchTimelineAction(self: *Workstation, act: timeline.TimelineAction) void {
         switch (act) {
             .none => {},
+            .materialize_clip => {
+                self.doc.ensureInitialClip(self.screen.duration_ms) catch |err| {
+                    std.log.warn("wlrec-studio: ensureInitialClip failed: {s}", .{@errorName(err)});
+                    return;
+                };
+                if (self.doc.proj.clips.len > 0) self.st.inspector.selection = .{ .clip = 0 };
+                self.commitHistory();
+            },
             .split_clip => self.splitAtPlayhead(),
             .add_motion => self.addMotionAt(self.currentSrcMs(), false),
             .add_motion_at => self.addMotionAt(self.st.timeline.insert_ms, false),
@@ -368,6 +390,7 @@ const Workstation = struct {
     fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction) void {
         switch (act) {
             .none => {},
+            .aspect_changed => self.commitHistory(),
             .undo => self.performUndo(),
             .redo => self.performRedo(),
             .save => self.save(),
@@ -461,6 +484,10 @@ const Workstation = struct {
 
         const sh = layout.computeShell(win_w, win_h, self.doc.proj.output.width, self.doc.proj.output.height);
         self.uploadStageTextures(pipeline, &uniforms, @intFromFloat(@max(1.0, sh.canvas.w)), @intFromFloat(@max(1.0, sh.canvas.h)));
+        if (!self.filmstrip_uploaded and self.filmstrip.isReady()) {
+            ui.uploadFilmstrip(media_engine.filmstrip_w, media_engine.filmstrip_h, self.filmstrip.pixels);
+            self.filmstrip_uploaded = true;
+        }
 
         ui.beginFrame(win_w, win_h);
         var blocked = widgets.UiInput{};

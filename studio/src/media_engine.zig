@@ -146,6 +146,7 @@ fn buildStereoS16Filter(dec: *const c.AVCodecContext) ?struct {
     par.*.sample_rate = dec.*.sample_rate;
     par.*.time_base = c.AVRational{ .num = 1, .den = @max(1, dec.*.sample_rate) };
     if (c.av_channel_layout_copy(&par.*.ch_layout, &dec.*.ch_layout) < 0) return null;
+    defer c.av_channel_layout_uninit(&par.*.ch_layout);
     if (c.av_buffersrc_parameters_set(in_ctx, par) < 0) return null;
     if (c.avfilter_init_str(in_ctx, null) < 0) return null;
 
@@ -447,6 +448,89 @@ pub const AudioPlayer = struct {
         }
         _ = c.SDL_PutAudioStreamData(s, &out_buf[0], @intCast(out_buf.len * @sizeOf(i16)));
         self.cursor_ms += @as(f64, @floatFromInt(chunk_frames)) * step_ms;
+    }
+};
+
+pub const filmstrip_tiles: usize = 8;
+pub const filmstrip_tile_w: u32 = 120;
+pub const filmstrip_tile_h: u32 = 68;
+pub const filmstrip_w: u32 = filmstrip_tile_w * filmstrip_tiles;
+pub const filmstrip_h: u32 = filmstrip_tile_h;
+
+fn downsampleRgbaTile(
+    src: []const u8,
+    sw: u32,
+    sh: u32,
+    dst: []u8,
+    tile_idx: usize,
+) void {
+    if (sw == 0 or sh == 0) return;
+    const dst_stride: usize = @as(usize, filmstrip_w) * 4;
+    const tile_x0: usize = tile_idx * @as(usize, filmstrip_tile_w);
+    for (0..filmstrip_tile_h) |ty| {
+        const sy: usize = (@as(usize, ty) * @as(usize, sh)) / @as(usize, filmstrip_tile_h);
+        for (0..filmstrip_tile_w) |tx| {
+            const sx: usize = (@as(usize, tx) * @as(usize, sw)) / @as(usize, filmstrip_tile_w);
+            const si = (sy * @as(usize, sw) + sx) * 4;
+            const di = ty * dst_stride + (tile_x0 + tx) * 4;
+            if (si + 4 <= src.len and di + 4 <= dst.len) {
+                @memcpy(dst[di..][0..4], src[si..][0..4]);
+            }
+        }
+    }
+}
+
+/// Async background filmstrip thumbnail extractor producing one horizontal 8-tile RGBA8 strip.
+pub const FilmstripCache = struct {
+    allocator: std.mem.Allocator,
+    path: []u8,
+    pixels: []u8,
+    ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+
+    pub fn initAsync(allocator: std.mem.Allocator, screen_path: []const u8) !*FilmstripCache {
+        const path = try allocator.dupe(u8, screen_path);
+        errdefer allocator.free(path);
+        const pixels = try allocator.alloc(u8, @as(usize, filmstrip_w) * @as(usize, filmstrip_h) * 4);
+        errdefer allocator.free(pixels);
+        @memset(pixels, 0);
+
+        const self = try allocator.create(FilmstripCache);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .path = path,
+            .pixels = pixels,
+        };
+        self.thread = try std.Thread.spawn(.{}, extractMain, .{self});
+        return self;
+    }
+
+    pub fn deinit(self: *FilmstripCache) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.allocator.free(self.pixels);
+        self.allocator.free(self.path);
+        self.allocator.destroy(self);
+    }
+
+    pub fn isReady(self: *const FilmstripCache) bool {
+        return self.ready.load(.acquire);
+    }
+
+    fn extractMain(self: *FilmstripCache) void {
+        var reader = engine.decoder.VideoReader.init(self.allocator, self.path) catch return;
+        defer reader.deinit();
+        const dur = @max(1.0, reader.duration_ms);
+        for (0..filmstrip_tiles) |ti| {
+            if (self.stop.load(.acquire)) return;
+            const frac = (@as(f64, @floatFromInt(ti)) + 0.5) / @as(f64, @floatFromInt(filmstrip_tiles));
+            if (reader.frameAtMs(dur * frac)) |frame| {
+                downsampleRgbaTile(frame.pixels, frame.width, frame.height, self.pixels, ti);
+            }
+        }
+        self.ready.store(true, .release);
     }
 };
 

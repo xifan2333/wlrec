@@ -28,6 +28,7 @@ pub const DragMode = enum {
 
 pub const TimelineAction = enum {
     none,
+    materialize_clip,
     split_clip,
     add_motion,
     add_motion_at,
@@ -256,9 +257,9 @@ const DragSpanTarget = struct {
     op: DragOp,
 };
 
-fn clipDragTarget(clips: []engine.project.Clip, i: usize, op: DragOp) ?DragSpanTarget {
+fn clipDragTarget(clips: []engine.project.Clip, i: usize, op: DragOp, snap: ?f64) ?DragSpanTarget {
     if (i >= clips.len) return null;
-    return .{ .start = &clips[i].start_ms, .end = &clips[i].end_ms, .min_len = 250.0, .snap = null, .op = op };
+    return .{ .start = &clips[i].start_ms, .end = &clips[i].end_ms, .min_len = 250.0, .snap = snap, .op = op };
 }
 
 fn motionDragTarget(motions: []engine.project.Motion, i: usize, op: DragOp, snap: ?f64) ?DragSpanTarget {
@@ -266,21 +267,21 @@ fn motionDragTarget(motions: []engine.project.Motion, i: usize, op: DragOp, snap
     return .{ .start = &motions[i].start_ms, .end = &motions[i].end_ms, .min_len = 120.0, .snap = snap, .op = op };
 }
 
-fn fxDragTarget(fx: []engine.project.FxItem, i: usize, op: DragOp) ?DragSpanTarget {
+fn fxDragTarget(fx: []engine.project.FxItem, i: usize, op: DragOp, snap: ?f64) ?DragSpanTarget {
     if (i >= fx.len) return null;
-    return .{ .start = &fx[i].start_ms, .end = &fx[i].end_ms, .min_len = 200.0, .snap = null, .op = op };
+    return .{ .start = &fx[i].start_ms, .end = &fx[i].end_ms, .min_len = 200.0, .snap = snap, .op = op };
 }
 
 fn resolveDragTarget(st: *const TimelineState, proj: *Project, snap_target: ?f64) ?DragSpanTarget {
     return switch (st.drag_mode) {
-        .clip_l => clipDragTarget(proj.clips, st.drag_idx, .left),
-        .clip_r => clipDragTarget(proj.clips, st.drag_idx, .right),
+        .clip_l => clipDragTarget(proj.clips, st.drag_idx, .left, snap_target),
+        .clip_r => clipDragTarget(proj.clips, st.drag_idx, .right, snap_target),
         .motion_move => motionDragTarget(proj.motions, st.drag_idx, .move, snap_target),
         .motion_l => motionDragTarget(proj.motions, st.drag_idx, .left, snap_target),
         .motion_r => motionDragTarget(proj.motions, st.drag_idx, .right, snap_target),
-        .fx_move => fxDragTarget(proj.fx, st.drag_idx, .move),
-        .fx_l => fxDragTarget(proj.fx, st.drag_idx, .left),
-        .fx_r => fxDragTarget(proj.fx, st.drag_idx, .right),
+        .fx_move => fxDragTarget(proj.fx, st.drag_idx, .move, snap_target),
+        .fx_l => fxDragTarget(proj.fx, st.drag_idx, .left, snap_target),
+        .fx_r => fxDragTarget(proj.fx, st.drag_idx, .right, snap_target),
         .none, .scrub => null,
     };
 }
@@ -318,23 +319,29 @@ fn drawClipsLane(
     st: *TimelineState,
     sel: *inspector.Selection,
     proj: *const Project,
+    src_dur_ms: f64,
     total_out_ms: f64,
+    res: *TimelineResult,
 ) void {
     if (proj.clips.len == 0) {
         const full = lane.inset(2.0, 4.0);
+        ui.drawFilmstrip(full, 0.0, 1.0, 0.35);
         ui.rect(full, theme.palette.sky_soft, 6.0, theme.palette.sky_border, 1.0, 0.0);
         ui.text(full.x + 8.0, full.y + (full.h - 11.0) * 0.5, 11, "完整片段", theme.palette.sky_text);
+        if (in.clicked(full)) res.action = .materialize_clip;
         return;
     }
 
     var acc: f64 = 0.0;
     var hit_any = false;
+    const dur_safe = @max(1.0, src_dur_ms);
     for (proj.clips, 0..) |cl, idx| {
         const out_len = @max(1.0, (cl.end_ms - cl.start_ms) / @max(0.5, @as(f64, cl.speed)));
         const sx = msToX(lane, st.zoom, st.scroll_x, acc, total_out_ms);
         const ex = msToX(lane, st.zoom, st.scroll_x, acc + out_len, total_out_ms);
         const r = Rect{ .x = sx, .y = lane.y + 4.0, .w = @max(16.0, ex - sx - 2.0), .h = @max(8.0, lane.h - 8.0) };
         const is_sel = isSelected(sel.*, .{ .clip = idx });
+        ui.drawFilmstrip(r, @floatCast(cl.start_ms / dur_safe), @floatCast(cl.end_ms / dur_safe), 0.38);
         ui.rect(r, pickColor(is_sel, theme.hex("0ea5e9", 0.30), theme.palette.sky_soft), 6.0, pickColor(is_sel, theme.palette.fg, theme.palette.sky_border), 1.0, 0.0);
         var buf: [32]u8 = undefined;
         const lbl = if (@abs(cl.speed - 1.0) > 0.05)
@@ -489,7 +496,7 @@ pub fn drawTimeline(
     const playhead_src_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, t_out_ms.*) orelse 0.0;
     updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, playhead_src_ms, &res);
 
-    drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, total_out_ms);
+    drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
     drawMotionLane(ui, in, tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);
     drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms);
     drawWaveformLane(ui, tl.lane_audio, st, proj.audio, audio_cache);

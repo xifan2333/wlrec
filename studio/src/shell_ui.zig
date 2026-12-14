@@ -16,6 +16,7 @@ const Project = engine.project.Project;
 
 pub const TopBarAction = enum {
     none,
+    aspect_changed,
     undo,
     redo,
     save,
@@ -84,15 +85,16 @@ pub fn drawTopBar(
     const aspects = [_]layout.AspectPreset{ .r16_9, .r9_16, .r1_1, .r4_3 };
     const aspect_labels = [_][]const u8{ "16:9", "9:16", "1:1", "4:3" };
     const cur_aspect = layout.AspectPreset.fromOutput(proj.output.width, proj.output.height);
+    var action: TopBarAction = .none;
     if (widgets.segmentedRow(ui, in, aspect_r, &aspect_labels, @backingInt(cur_aspect), true)) |picked| {
         const dims = aspects[picked].dimensions();
         proj.output.width = dims.w;
         proj.output.height = dims.h;
         st.dirty = true;
+        action = .aspect_changed;
     }
 
     // Right actions: Undo/Redo + Save + Export
-    var action: TopBarAction = .none;
     const exp_r = Rect{ .x = bar.w - 82.0, .y = 8.0, .w = 68.0, .h = 28.0 };
     const save_r = Rect{ .x = exp_r.x - 74.0, .y = 8.0, .w = 66.0, .h = 28.0 };
     const redo_r = Rect{ .x = save_r.x - 38.0, .y = 8.0, .w = 28.0, .h = 28.0 };

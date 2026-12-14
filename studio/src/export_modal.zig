@@ -103,6 +103,7 @@ pub const ExportModal = struct {
         self.progress.total_frames.store(0, .release);
         self.progress.cancel.store(false, .release);
         self.status.store(@backingInt(JobStatus.running), .release);
+        errdefer self.status.store(@backingInt(JobStatus.failed), .release);
         self.thread = try std.Thread.spawn(.{}, workerMain, .{payload});
     }
 
