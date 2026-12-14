@@ -3,6 +3,7 @@ const engine = @import("engine");
 const theme = @import("theme.zig");
 const layout = @import("layout.zig");
 const gpu_ui = @import("gpu_ui.zig");
+const icons = @import("icons.zig");
 const widgets = @import("widgets.zig");
 
 const Rect = theme.Rect;
@@ -91,7 +92,7 @@ fn drawContextHeader(
     ui.text(hdr.x + 28.0, cy - 7.0, 13, title, theme.palette.fg);
 
     const close_btn = Rect{ .x = hdr.x + hdr.w - 34.0, .y = cy - 12.0, .w = 24.0, .h = 24.0 };
-    if (widgets.button(ui, in, close_btn, "×", .ghost)) {
+    if (widgets.iconButton(ui, in, close_btn, icons.close, 14, .ghost)) {
         st.selection = .none;
         st.scroll_y = 0.0;
     }
@@ -132,7 +133,7 @@ fn drawStopSelector(
     ui.rect(.{ .x = b1.x + 8.0, .y = b1.y + 6.0, .w = 14.0, .h = 14.0 }, theme.fromRgb(bg.color_end, 1.0), 3.0, theme.palette.white_hairline, 1.0, 0.0);
 
     const swap_r = Rect{ .x = x + w - 28.0, .y = y, .w = 28.0, .h = 26.0 };
-    if (widgets.button(ui, in, swap_r, "⇄", .ghost)) {
+    if (widgets.iconButton(ui, in, swap_r, icons.swap, 13, .ghost)) {
         const tmp = bg.color_start;
         bg.color_start = bg.color_end;
         bg.color_end = tmp;
@@ -350,6 +351,7 @@ fn drawAudioCard(
     x: f32,
     y: f32,
     w: f32,
+    icon_cp: u21,
     label: []const u8,
     accent: theme.Color,
     track: *engine.project.AudioTrackGain,
@@ -359,11 +361,12 @@ fn drawAudioCard(
     const ix = x + 12.0;
     const iw = w - 24.0;
 
-    ui.rect(.{ .x = ix, .y = y + 15.0, .w = 8.0, .h = 8.0 }, accent, 4.0, theme.palette.transparent, 0.0, 0.0);
-    ui.text(ix + 14.0, y + 12.0, 12, label, theme.palette.fg);
+    ui.icon(ix, y + 12.0, 14, icon_cp, accent);
+    ui.text(ix + 20.0, y + 12.0, 12, label, theme.palette.fg);
 
-    const mute_r = Rect{ .x = ix + iw - 42.0, .y = y + 8.0, .w = 42.0, .h = 24.0 };
-    if (widgets.button(ui, in, mute_r, if (track.muted) "静音" else "开", if (track.muted) .danger else .default)) {
+    const mute_r = Rect{ .x = ix + iw - 28.0, .y = y + 8.0, .w = 28.0, .h = 24.0 };
+    const mute_icon = if (track.muted) icons.volume_off else icons.volume_on;
+    if (widgets.iconButton(ui, in, mute_r, mute_icon, 14, if (track.muted) .danger else .default)) {
         track.muted = !track.muted;
         mutated.* = true;
     }
@@ -376,8 +379,8 @@ fn drawAudioCard(
 }
 
 fn drawAudPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
-    drawAudioCard(ui, in, 401, x, y0, w, "麦克风", theme.palette.emerald, &proj.audio.mic, mutated);
-    drawAudioCard(ui, in, 402, x, y0 + 100.0, w, "系统声", theme.palette.sky, &proj.audio.system, mutated);
+    drawAudioCard(ui, in, 401, x, y0, w, icons.mic, "麦克风", theme.palette.emerald, &proj.audio.mic, mutated);
+    drawAudioCard(ui, in, 402, x, y0 + 100.0, w, icons.monitor, "系统声", theme.palette.sky, &proj.audio.system, mutated);
     return 188.0;
 }
 
@@ -466,7 +469,7 @@ fn drawMotionCtxPanel(
     }
     y += 80.0;
 
-    if (widgets.button(ui, in, .{ .x = x, .y = y, .w = w, .h = 32.0 }, "删除", .danger)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = y, .w = w, .h = 32.0 }, icons.trash, theme.palette.danger_text, "删除", .danger)) {
         res.action = .delete_selected;
     }
     return (y + 32.0) - y0;
@@ -516,7 +519,7 @@ fn drawFxCtxPanel(
     }
 
     const del_y = y0 + card_h + 12.0;
-    if (widgets.button(ui, in, .{ .x = x, .y = del_y, .w = w, .h = 32.0 }, "删除", .danger)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = del_y, .w = w, .h = 32.0 }, icons.trash, theme.palette.danger_text, "删除", .danger)) {
         res.action = .delete_selected;
     }
     return (del_y + 32.0) - y0;
@@ -554,10 +557,10 @@ fn drawClipCtxPanel(
 
     const by = y0 + 106.0;
     const half_w = (w - 8.0) * 0.5;
-    if (widgets.button(ui, in, .{ .x = x, .y = by, .w = half_w, .h = 32.0 }, "切分", .default)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = half_w, .h = 32.0 }, icons.scissors, theme.palette.sky, "切分", .default)) {
         res.action = .split_clip;
     }
-    if (widgets.button(ui, in, .{ .x = x + half_w + 8.0, .y = by, .w = half_w, .h = 32.0 }, "删除", .danger)) {
+    if (widgets.iconTextButton(ui, in, .{ .x = x + half_w + 8.0, .y = by, .w = half_w, .h = 32.0 }, icons.trash, theme.palette.danger_text, "删除", .danger)) {
         res.action = .delete_selected;
     }
     return (by + 32.0) - y0;

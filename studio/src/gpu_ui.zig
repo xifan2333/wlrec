@@ -403,6 +403,25 @@ pub const GpuUi = struct {
         self.text(tx, ty, px, str, color);
     }
 
+    pub fn icon(self: *GpuUi, x: f32, y_top: f32, px: u16, cp: u21, color: Color) void {
+        const g = self.font.getIconGlyph(cp, px);
+        if (g.w <= 0.0 or g.h <= 0.0 or self.glyphs.items.len >= max_glyphs) return;
+        const gx = @round(x + (@as(f32, @floatFromInt(px)) - g.w) * 0.5);
+        const gy = @round(y_top + (@as(f32, @floatFromInt(px)) - g.h) * 0.5);
+        self.glyphs.append(self.allocator, .{
+            .rect = .{ gx, gy, g.w, g.h },
+            .uv = .{ g.u0, g.v0, g.u1, g.v1 },
+            .color = color,
+        }) catch |err| {
+            std.log.warn("gpu_ui: icon append failed: {s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn iconCentered(self: *GpuUi, box: Rect, px: u16, cp: u21, color: Color) void {
+        const pf: f32 = @floatFromInt(px);
+        self.icon(box.x + (box.w - pf) * 0.5, box.y + (box.h - pf) * 0.5, px, cp, color);
+    }
+
     pub fn setScissor(self: *GpuUi, maybe_clip: ?Rect) void {
         self.flushBatches();
         if (!self.gl_ready) return;

@@ -3,6 +3,7 @@ const engine = @import("engine");
 const theme = @import("theme.zig");
 const layout = @import("layout.zig");
 const gpu_ui = @import("gpu_ui.zig");
+const icons = @import("icons.zig");
 const widgets = @import("widgets.zig");
 const inspector = @import("inspector.zig");
 
@@ -69,8 +70,9 @@ pub fn drawTopBar(
     ui.rect(.{ .x = 0, .y = bar.h - 1.0, .w = bar.w, .h = 1.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
 
     // Brand badge + filename
-    ui.rect(.{ .x = 14.0, .y = 10.0, .w = 24.0, .h = 24.0 }, theme.palette.primary_bg, 6.0, theme.palette.transparent, 0.0, 0.0);
-    ui.rect(.{ .x = 21.0, .y = 17.0, .w = 10.0, .h = 10.0 }, theme.palette.bg, 5.0, theme.palette.transparent, 0.0, 0.0);
+    const brand_box = Rect{ .x = 14.0, .y = 10.0, .w = 24.0, .h = 24.0 };
+    ui.rect(brand_box, theme.palette.primary_bg, 6.0, theme.palette.transparent, 0.0, 0.0);
+    ui.iconCentered(brand_box, 14, icons.circle_dot, theme.palette.bg);
     ui.text(46.0, 15.0, 13, "wlrec studio", theme.palette.fg);
     const brand_w = ui.font.measureWidth("wlrec studio", 13);
     ui.text(46.0 + brand_w + 8.0, 15.0, 13, "/", theme.palette.dim);
@@ -93,17 +95,17 @@ pub fn drawTopBar(
         st.dirty = true;
     }
 
-    // Right actions: Undo/Redo shell + Save + Export
+    // Right actions: Undo/Redo + Save + Export
     var action: TopBarAction = .none;
-    const exp_r = Rect{ .x = bar.w - 74.0, .y = 8.0, .w = 60.0, .h = 28.0 };
-    const save_r = Rect{ .x = exp_r.x - 66.0, .y = 8.0, .w = 58.0, .h = 28.0 };
+    const exp_r = Rect{ .x = bar.w - 82.0, .y = 8.0, .w = 68.0, .h = 28.0 };
+    const save_r = Rect{ .x = exp_r.x - 74.0, .y = 8.0, .w = 66.0, .h = 28.0 };
     const redo_r = Rect{ .x = save_r.x - 38.0, .y = 8.0, .w = 28.0, .h = 28.0 };
     const undo_r = Rect{ .x = redo_r.x - 32.0, .y = 8.0, .w = 28.0, .h = 28.0 };
-    _ = widgets.button(ui, in, undo_r, "↶", .default);
-    _ = widgets.button(ui, in, redo_r, "↷", .default);
+    _ = widgets.iconButton(ui, in, undo_r, icons.undo, 14, .default);
+    _ = widgets.iconButton(ui, in, redo_r, icons.redo, 14, .default);
     ui.rect(.{ .x = save_r.x - 6.0, .y = 14.0, .w = 1.0, .h = 16.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
-    if (widgets.button(ui, in, save_r, "保存", .default)) action = .save;
-    if (widgets.button(ui, in, exp_r, "导出", .primary)) st.export_modal_open = true;
+    if (widgets.iconTextButton(ui, in, save_r, icons.save, theme.palette.muted, "保存", .default)) action = .save;
+    if (widgets.iconTextButton(ui, in, exp_r, icons.export_up, theme.palette.primary_fg, "导出", .primary)) st.export_modal_open = true;
     return action;
 }
 
@@ -152,14 +154,14 @@ pub fn drawTransportBar(
     const b_play = Rect{ .x = tr.x + 38.0, .y = tr.y + 4.0, .w = 28.0, .h = 28.0 };
     const b_next = Rect{ .x = tr.x + 70.0, .y = tr.y + 4.0, .w = 28.0, .h = 28.0 };
 
-    if (widgets.button(ui, in, b_prev, "<", .ghost)) {
+    if (widgets.iconButton(ui, in, b_prev, icons.skip_back, 14, .ghost)) {
         st.playing = false;
         st.t_out_ms = @max(0.0, st.t_out_ms - step_ms);
     }
-    if (widgets.button(ui, in, b_play, if (st.playing) "||" else ">", .primary)) {
+    if (widgets.iconButton(ui, in, b_play, if (st.playing) icons.pause else icons.play, 14, .primary)) {
         st.playing = !st.playing;
     }
-    if (widgets.button(ui, in, b_next, ">", .ghost)) {
+    if (widgets.iconButton(ui, in, b_next, icons.skip_forward, 14, .ghost)) {
         st.playing = false;
         st.t_out_ms = @min(total_out_ms, st.t_out_ms + step_ms);
     }
@@ -184,23 +186,23 @@ fn drawTimelineToolbar(ui: *GpuUi, in: *const UiInput, tb: Rect, st: *ShellState
     const by = tb.y + 6.0;
     const bh: f32 = 24.0;
 
-    _ = widgets.button(ui, in, .{ .x = x, .y = by, .w = 48.0, .h = bh }, "切分", .default);
-    x += 56.0;
-    _ = widgets.button(ui, in, .{ .x = x, .y = by, .w = 48.0, .h = bh }, "动作", .violet);
-    x += 54.0;
-    _ = widgets.button(ui, in, .{ .x = x, .y = by, .w = 48.0, .h = bh }, "复位", .default);
-    x += 54.0;
-    _ = widgets.button(ui, in, .{ .x = x, .y = by, .w = 48.0, .h = bh }, "自动", .default);
-    x += 56.0;
+    _ = widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.sky, "切分", .default);
+    x += 68.0;
+    _ = widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.motion, theme.palette.violet_text, "动作", .violet);
+    x += 66.0;
+    _ = widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.reset, theme.palette.violet, "复位", .default);
+    x += 66.0;
+    _ = widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.sparkles, theme.palette.amber, "自动", .default);
+    x += 68.0;
 
-    const fx_anchor = Rect{ .x = x, .y = by, .w = 54.0, .h = bh };
-    if (widgets.button(ui, in, fx_anchor, "效果 ▾", .amber)) {
+    const fx_anchor = Rect{ .x = x, .y = by, .w = 64.0, .h = bh };
+    if (widgets.iconTextButton(ui, in, fx_anchor, icons.fx, theme.palette.amber_text, "效果", .amber)) {
         st.fx_menu_open = !st.fx_menu_open;
     }
 
-    const fit_r = Rect{ .x = tb.x + tb.w - 58.0, .y = by, .w = 46.0, .h = bh };
+    const fit_r = Rect{ .x = tb.x + tb.w - 64.0, .y = by, .w = 52.0, .h = bh };
     const snap_r = Rect{ .x = fit_r.x - 36.0, .y = by, .w = 28.0, .h = bh };
-    if (widgets.button(ui, in, snap_r, "∩", if (st.snap_enabled) .primary else .default)) {
+    if (widgets.iconButton(ui, in, snap_r, icons.magnet, 13, if (st.snap_enabled) .primary else .default)) {
         st.snap_enabled = !st.snap_enabled;
     }
     _ = widgets.button(ui, in, fit_r, "适配", .default);
@@ -211,16 +213,16 @@ fn drawTrackHeaders(ui: *GpuUi, tl: layout.TimelineLayout) void {
     ui.rect(tl.headers_col, theme.hex("09090b", 0.8), 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = tl.headers_col.x + tl.headers_col.w - 1.0, .y = tl.headers_col.y, .w = 1.0, .h = tl.headers_col.h }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
 
-    const rows = [_]struct { r: Rect, lbl: []const u8, col: theme.Color }{
-        .{ .r = tl.lane_clips, .lbl = "Clips", .col = theme.palette.sky },
-        .{ .r = tl.lane_motion, .lbl = "Motion", .col = theme.palette.violet },
-        .{ .r = tl.lane_fx, .lbl = "FX", .col = theme.palette.amber },
-        .{ .r = tl.lane_audio, .lbl = "Audio", .col = theme.palette.emerald },
+    const rows = [_]struct { r: Rect, icon_cp: u21, lbl: []const u8, col: theme.Color }{
+        .{ .r = tl.lane_clips, .icon_cp = icons.film, .lbl = "Clips", .col = theme.palette.sky },
+        .{ .r = tl.lane_motion, .icon_cp = icons.motion, .lbl = "Motion", .col = theme.palette.violet },
+        .{ .r = tl.lane_fx, .icon_cp = icons.fx, .lbl = "FX", .col = theme.palette.amber },
+        .{ .r = tl.lane_audio, .icon_cp = icons.waveform, .lbl = "Audio", .col = theme.palette.emerald },
     };
     for (rows) |row| {
         const cy = row.r.y + row.r.h * 0.5;
-        ui.rect(.{ .x = 12.0, .y = cy - 3.5, .w = 7.0, .h = 7.0 }, row.col, 3.5, theme.palette.transparent, 0.0, 0.0);
-        ui.text(24.0, cy - 6.0, 11, row.lbl, theme.palette.fg_secondary);
+        ui.icon(10.0, cy - 6.5, 13, row.icon_cp, row.col);
+        ui.text(28.0, cy - 6.0, 11, row.lbl, theme.palette.fg_secondary);
         ui.rect(.{ .x = 0, .y = row.r.y, .w = tl.headers_col.w + tl.tracks_area.w, .h = 1.0 }, theme.palette.border_subtle, 0.0, theme.palette.transparent, 0.0, 0.0);
     }
 }
@@ -407,7 +409,7 @@ pub fn drawExportModal(ui: *GpuUi, in: *const UiInput, win_w: f32, win_h: f32, s
 
     const close_x = Rect{ .x = box.x + mw - 38.0, .y = box.y + 14.0, .w = 24.0, .h = 24.0 };
     const close_btn = Rect{ .x = box.x + mw - 78.0, .y = box.y + mh - 44.0, .w = 58.0, .h = 28.0 };
-    if (widgets.button(ui, in, close_x, "×", .ghost) or widgets.button(ui, in, close_btn, "关闭", .default)) {
+    if (widgets.iconButton(ui, in, close_x, icons.close, 14, .ghost) or widgets.button(ui, in, close_btn, "关闭", .default)) {
         st.export_modal_open = false;
     }
 }

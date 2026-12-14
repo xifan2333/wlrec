@@ -47,6 +47,9 @@ pub fn build(b: *std.Build) void {
     });
     root_mod.addImport("c", c_mod);
     root_mod.addImport("engine", engine_mod);
+    root_mod.addAnonymousImport("lucide_ttf", .{
+        .root_source_file = b.path("assets/lucide-subset.ttf"),
+    });
     linkSystemLibs(root_mod);
 
     const exe = b.addExecutable(.{
@@ -68,6 +71,9 @@ pub fn build(b: *std.Build) void {
     });
     unit_mod.addImport("c", c_mod);
     unit_mod.addImport("engine", engine_mod);
+    unit_mod.addAnonymousImport("lucide_ttf", .{
+        .root_source_file = b.path("assets/lucide-subset.ttf"),
+    });
     linkSystemLibs(unit_mod);
 
     const unit_tests = b.addTest(.{ .root_module = unit_mod });
