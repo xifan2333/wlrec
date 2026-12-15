@@ -350,38 +350,59 @@ pub const Draft = struct {
     }
 
     pub fn writeJson(self: *const Draft, writer: anytype) !void {
-        try writer.print("{{\n  \"version\": \"{s}\",\n", .{draft_version});
-        try writer.print("  \"duration\": {d},\n", .{self.totalDurationUs()});
-        try writer.print("  \"canvas_config\": {{\"width\": {d}, \"height\": {d}, \"fps\": {d}}},\n", .{
-            self.canvas_config.width,
-            self.canvas_config.height,
-            self.canvas_config.fps,
-        });
-        try writer.print("  \"tracks\": [\n", .{});
-        for (self.tracks.items, 0..) |tr, ti| {
-            if (ti > 0) try writer.writeAll(",\n");
-            try writer.print("    {{\"id\": \"{s}\", \"type\": \"{s}\", \"name\": \"{s}\", \"muted\": {}, \"locked\": {}, \"hidden\": {}, \"segments\": [", .{
-                tr.id,
-                @tagName(tr.kind),
-                tr.name,
-                tr.muted,
-                tr.locked,
-                tr.hidden,
-            });
-            for (tr.segments.items, 0..) |seg, si| {
-                if (si > 0) try writer.writeAll(", ");
-                try writer.print("{{\"id\": \"{s}\", \"material_id\": \"{s}\", \"target_timerange\": {{\"start\": {d}, \"duration\": {d}}}, \"speed\": {d:.3}, \"volume\": {d:.3}}}", .{
-                    seg.id,
-                    seg.material_id,
-                    seg.target_timerange.start,
-                    seg.target_timerange.duration,
-                    seg.speed,
-                    seg.volume,
-                });
-            }
-            try writer.writeAll("]}");
+        const JsonTrack = struct {
+            id: []const u8,
+            type: TrackKind,
+            name: []const u8,
+            muted: bool,
+            locked: bool,
+            hidden: bool,
+            segments: []const Segment,
+        };
+        const JsonMaterials = struct {
+            videos: []const VideoMaterial,
+            audios: []const AudioMaterial,
+            colors: []const ColorMaterial,
+            texts: []const TextMaterial,
+            effects: []const EffectMaterial,
+        };
+        const JsonDraft = struct {
+            version: []const u8,
+            duration: i64,
+            canvas_config: CanvasConfig,
+            materials: JsonMaterials,
+            tracks: []const JsonTrack,
+        };
+
+        const tracks_view = try self.allocator.alloc(JsonTrack, self.tracks.items.len);
+        defer self.allocator.free(tracks_view);
+        for (self.tracks.items, 0..) |tr, i| {
+            tracks_view[i] = .{
+                .id = tr.id,
+                .type = tr.kind,
+                .name = tr.name,
+                .muted = tr.muted,
+                .locked = tr.locked,
+                .hidden = tr.hidden,
+                .segments = tr.segments.items,
+            };
         }
-        try writer.writeAll("\n  ]\n}\n");
+
+        const payload = JsonDraft{
+            .version = draft_version,
+            .duration = self.totalDurationUs(),
+            .canvas_config = self.canvas_config,
+            .materials = .{
+                .videos = self.materials.videos.items,
+                .audios = self.materials.audios.items,
+                .colors = self.materials.colors.items,
+                .texts = self.materials.texts.items,
+                .effects = self.materials.effects.items,
+            },
+            .tracks = tracks_view,
+        };
+        try std.json.Stringify.value(payload, .{ .whitespace = .indent_2 }, writer);
+        try writer.writeByte('\n');
     }
 };
 
