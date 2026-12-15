@@ -30,6 +30,7 @@ pub const ContextMenuState = struct {
     anchor_x: f32 = 0.0,
     anchor_y: f32 = 0.0,
     target_idx: usize = 0,
+    opened_this_frame: bool = false,
 
     pub fn isOpen(self: *const ContextMenuState) bool {
         return self.kind != .none;
@@ -40,11 +41,13 @@ pub const ContextMenuState = struct {
         self.anchor_x = x;
         self.anchor_y = y;
         self.target_idx = idx;
+        self.opened_this_frame = true;
     }
 
     pub fn togglePopover(self: *ContextMenuState, kind: MenuKind, x: f32, y: f32) void {
         if (self.kind == kind) {
             self.kind = .none;
+            self.opened_this_frame = false;
         } else {
             self.openAt(kind, x, y, 0);
         }
@@ -52,8 +55,36 @@ pub const ContextMenuState = struct {
 
     pub fn close(self: *ContextMenuState) void {
         self.kind = .none;
+        self.opened_this_frame = false;
     }
 };
+
+/// OpenScreen-style ultra-slim floating icon rail pinned to the right edge of the stage.
+pub fn drawFloatingRail(ui: *GpuUi, in: *const UiInput, stage: Rect, st: *ContextMenuState) void {
+    const rail_w: f32 = 40.0;
+    const rail_h: f32 = 126.0;
+    const rail = Rect{
+        .x = @round(stage.x + stage.w - rail_w - 14.0),
+        .y = @round(stage.y + (stage.h - rail_h) * 0.5),
+        .w = rail_w,
+        .h = rail_h,
+    };
+    ui.rect(rail, theme.hex("18181b", 0.88), 12.0, theme.palette.border, 1.0, 14.0);
+
+    const items = [_]struct { kind: MenuKind, icon: u21 }{
+        .{ .kind = .popover_bg, .icon = icons.image },
+        .{ .kind = .popover_cursor, .icon = icons.cursor },
+        .{ .kind = .popover_audio, .icon = icons.volume_on },
+    };
+    for (items, 0..) |item, i| {
+        const fi: f32 = @floatFromInt(i);
+        const btn = Rect{ .x = rail.x + 4.0, .y = rail.y + 6.0 + fi * 40.0, .w = 32.0, .h = 32.0 };
+        const style: widgets.ButtonStyle = if (st.kind == item.kind) .selected else .ghost;
+        if (widgets.iconButton(ui, in, btn, item.icon, 16, style)) {
+            st.togglePopover(item.kind, rail.x - 306.0, rail.y);
+        }
+    }
+}
 
 fn fmtBuf(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch "";
@@ -228,8 +259,10 @@ pub fn drawContextMenu(
     const dims = menuDimensions(st.kind, proj);
     const box = clampedBox(st.anchor_x, st.anchor_y, dims.w, dims.h, win_w, win_h);
 
-    // Dismiss on click outside
-    if ((in.mouse_pressed or in.rmb_pressed) and !box.contains(in.mouse_x, in.mouse_y) and in.active_id == 0) {
+    // Dismiss on click outside (skip on the same frame the menu was opened)
+    const just_opened = st.opened_this_frame;
+    st.opened_this_frame = false;
+    if (!just_opened and (in.mouse_pressed or in.rmb_pressed) and !box.contains(in.mouse_x, in.mouse_y) and in.active_id == 0) {
         st.close();
         return res;
     }
@@ -290,9 +323,13 @@ test "context_menu opens camera menu, mutates Z-order, and dismisses on outside 
     st.openAt(.camera, 100.0, 100.0, 0);
     try std.testing.expect(st.isOpen());
 
-    // Click outside dismisses menu
+    // Same-frame outside click must NOT dismiss a freshly opened menu
     var in = UiInput{ .mouse_x = 10.0, .mouse_y = 10.0, .mouse_pressed = true };
     ui.beginFrame(1280, 720);
+    _ = drawContextMenu(&ui, &in, 1280, 720, &st, &insp_st, &proj, null);
+    try std.testing.expect(st.isOpen());
+
+    // Subsequent frame outside click dismisses menu
     _ = drawContextMenu(&ui, &in, 1280, 720, &st, &insp_st, &proj, null);
     try std.testing.expect(!st.isOpen());
 }

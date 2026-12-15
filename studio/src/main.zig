@@ -511,6 +511,7 @@ const Workstation = struct {
         ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
 
         self.drawWorkspacePanels(ui, bg_in, sh, &uniforms, total_ms);
+        context_menu.drawFloatingRail(ui, if (self.exp_modal.open) &blocked else in, sh.stage, &self.st.menu);
 
         if (!self.exp_modal.open and self.st.menu.isOpen()) {
             const fx_slot = if (self.st.menu.kind == .fx) self.doc.fxTextSlot(self.st.menu.target_idx) else null;
