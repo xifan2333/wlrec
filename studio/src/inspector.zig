@@ -505,6 +505,58 @@ fn editCalloutTextField(
     }
 }
 
+fn drawCalloutStyleControls(
+    ui: *GpuUi,
+    in: *UiInput,
+    ix: f32,
+    cy: *f32,
+    iw: f32,
+    f: *engine.project.FxItem,
+    res: *InspectorResult,
+) void {
+    var fs_buf: [16]u8 = undefined;
+    const fs_t = fmtBuf(&fs_buf, "{d:.0} px", .{f.font_size});
+    if (widgets.sliderRow(ui, in, 603, .{ .x = ix, .y = cy.*, .w = iw, .h = 34.0 }, "字号", fs_t, &f.font_size, 16.0, 96.0, theme.palette.amber)) {
+        res.mutated = true;
+    }
+    cy.* += 40.0;
+
+    const fam_opts = [_][]const u8{ "无衬线", "等宽", "衬线" };
+    if (widgets.segmentedRow(ui, in, .{ .x = ix, .y = cy.*, .w = iw, .h = 26.0 }, &fam_opts, @intFromEnum(f.font_family), false)) |picked| {
+        f.font_family = @enumFromInt(@as(u8, @intCast(picked)));
+        res.mutated = true;
+    }
+    cy.* += 34.0;
+
+    const bg_opts = [_][]const u8{ "深色底", "浅色底", "无底" };
+    if (widgets.segmentedRow(ui, in, .{ .x = ix, .y = cy.*, .w = iw, .h = 26.0 }, &bg_opts, @intFromEnum(f.bg_style), false)) |picked| {
+        f.bg_style = @enumFromInt(@as(u8, @intCast(picked)));
+        res.mutated = true;
+    }
+    cy.* += 34.0;
+
+    const swatches = [_]engine.project.RgbColor{
+        .{ .r = 0.98, .g = 0.98, .b = 0.98 }, // 白
+        .{ .r = 0.08, .g = 0.09, .b = 0.11 }, // 黑
+        .{ .r = 0.98, .g = 0.75, .b = 0.14 }, // 琥珀黄
+        .{ .r = 0.22, .g = 0.74, .b = 0.97 }, // 天蓝
+        .{ .r = 0.20, .g = 0.83, .b = 0.60 }, // 翡翠绿
+        .{ .r = 0.98, .g = 0.44, .b = 0.52 }, // 玫红
+    };
+    const gap: f32 = 6.0;
+    const sw = (iw - gap * 5.0) / 6.0;
+    for (swatches, 0..) |col, i| {
+        const fi: f32 = @floatFromInt(i);
+        const r = Rect{ .x = ix + fi * (sw + gap), .y = cy.*, .w = sw, .h = 20.0 };
+        ui.rect(r, theme.fromRgb(col, 1.0), 4.0, theme.palette.white_hairline, 1.0, 0.0);
+        if (in.clicked(r)) {
+            f.text_color = col;
+            res.mutated = true;
+        }
+    }
+    cy.* += 28.0;
+}
+
 pub fn drawFxCtxPanel(
     ui: *GpuUi,
     in: *UiInput,
@@ -519,7 +571,7 @@ pub fn drawFxCtxPanel(
     const ix = x + 12.0;
     const iw = w - 24.0;
     const has_text = f.kind == .callout;
-    const card_h: f32 = if (has_text) 144.0 else 104.0;
+    const card_h: f32 = if (has_text) 280.0 else 104.0;
     widgets.cardBox(ui, .{ .x = x, .y = y0, .w = w, .h = card_h }, theme.palette.amber_border);
 
     var cy = y0 + 12.0;
@@ -533,6 +585,7 @@ pub fn drawFxCtxPanel(
             ui.text(box.x + 8.0, box.y + 6.0, 12, if (f.text.len > 0) f.text else "标注", theme.palette.fg);
         }
         cy += 46.0;
+        drawCalloutStyleControls(ui, in, ix, &cy, iw, f, res);
     }
 
     const strength_lbl: []const u8 = switch (f.kind) {
