@@ -1,0 +1,427 @@
+//! Unified "Everything is a Track" NLE Draft model aligned with JianYing / CapCut
+//! `draft_content.json` conventions (`canvas_config`, `materials`, `tracks[].segments[]`,
+//! integer microsecond `Timerange`).
+
+const std = @import("std");
+const project = @import("project.zig");
+
+pub const draft_version = "wlrec.draft/v1";
+
+pub const DraftError = error{
+    OutOfMemory,
+    InvalidJson,
+    UnsupportedVersion,
+    InvalidTimerange,
+    InvalidDimensions,
+};
+
+/// Integer microsecond time range on either the output timeline or inside a source media file.
+pub const Timerange = struct {
+    start: i64,
+    duration: i64,
+
+    pub fn end(self: Timerange) i64 {
+        return self.start + self.duration;
+    }
+
+    pub fn fromMs(start_ms: f64, end_ms: f64) Timerange {
+        const s: i64 = @intFromFloat(@round(@max(0.0, start_ms) * 1000.0));
+        const e: i64 = @intFromFloat(@round(@max(start_ms, end_ms) * 1000.0));
+        return .{ .start = s, .duration = @max(0, e - s) };
+    }
+};
+
+pub const CanvasConfig = struct {
+    width: u32 = 1920,
+    height: u32 = 1080,
+    fps: u32 = 30,
+};
+
+pub const VideoMaterialKind = enum { video, photo };
+
+pub const VideoMaterial = struct {
+    id: []const u8,
+    kind: VideoMaterialKind = .video,
+    path: []const u8,
+    duration: i64 = 0,
+    cursor_track: ?[]const u8 = null,
+};
+
+pub const AudioMaterial = struct {
+    id: []const u8,
+    path: []const u8,
+    duration: i64 = 0,
+};
+
+pub const ColorMaterialKind = enum { solid, gradient };
+
+pub const ColorMaterial = struct {
+    id: []const u8,
+    kind: ColorMaterialKind = .gradient,
+    color_start: [7]u8 = "#312e81".*,
+    color_end: [7]u8 = "#0f172a".*,
+    angle_deg: f32 = 135.0,
+};
+
+pub const TextMaterialKind = enum { callout, subtitle };
+
+pub const TextMaterial = struct {
+    id: []const u8,
+    kind: TextMaterialKind = .callout,
+    text: []const u8 = "",
+    font_size: f32 = 32.0,
+    text_color: [7]u8 = "#fafafa".*,
+    bg_style: project.CalloutBgStyle = .dark,
+    font_family: project.FontFamily = .sans,
+};
+
+pub const EffectKind = enum { spotlight, blur, motion };
+
+pub const EffectMaterial = struct {
+    id: []const u8,
+    kind: EffectKind,
+    strength: f32 = 0.75,
+    fade_us: i64 = 60_000,
+    scale: f32 = 1.0,
+    tilt_deg: f32 = 0.0,
+    focus_x: ?f32 = null,
+    focus_y: ?f32 = null,
+    ease: project.EaseKind = .spring,
+};
+
+pub const MaterialPool = struct {
+    videos: std.ArrayList(VideoMaterial) = .empty,
+    audios: std.ArrayList(AudioMaterial) = .empty,
+    colors: std.ArrayList(ColorMaterial) = .empty,
+    texts: std.ArrayList(TextMaterial) = .empty,
+    effects: std.ArrayList(EffectMaterial) = .empty,
+
+    pub fn deinit(self: *MaterialPool, allocator: std.mem.Allocator) void {
+        self.videos.deinit(allocator);
+        self.audios.deinit(allocator);
+        self.colors.deinit(allocator);
+        self.texts.deinit(allocator);
+        self.effects.deinit(allocator);
+    }
+};
+
+pub const TrackKind = enum {
+    background,
+    video,
+    cursor,
+    motion,
+    fx,
+    text,
+    audio,
+};
+
+pub const Segment = struct {
+    id: []const u8,
+    material_id: []const u8,
+    target_timerange: Timerange,
+    source_timerange: ?Timerange = null,
+    speed: f32 = 1.0,
+    volume: f32 = 1.0,
+    rect: [4]f32 = .{ 0.0, 0.0, 1.0, 1.0 },
+    radius: f32 = 0.0,
+    alpha: f32 = 1.0,
+    mirror: bool = false,
+    visible: bool = true,
+};
+
+pub const Track = struct {
+    id: []const u8,
+    kind: TrackKind,
+    name: []const u8,
+    muted: bool = false,
+    locked: bool = false,
+    hidden: bool = false,
+    segments: std.ArrayList(Segment) = .empty,
+
+    pub fn deinit(self: *Track, allocator: std.mem.Allocator) void {
+        self.segments.deinit(allocator);
+    }
+};
+
+pub const Draft = struct {
+    allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    canvas_config: CanvasConfig = .{},
+    materials: MaterialPool = .{},
+    /// Ordered bottom-to-top: array index defines compositor Z-order.
+    tracks: std.ArrayList(Track) = .empty,
+    next_id: u64 = 1,
+
+    pub fn init(allocator: std.mem.Allocator, canvas: CanvasConfig) Draft {
+        return .{
+            .allocator = allocator,
+            .arena = std.heap.ArenaAllocator.init(allocator),
+            .canvas_config = canvas,
+        };
+    }
+
+    pub fn deinit(self: *Draft) void {
+        for (self.tracks.items) |*tr| tr.deinit(self.allocator);
+        self.tracks.deinit(self.allocator);
+        self.materials.deinit(self.allocator);
+        self.arena.deinit();
+    }
+
+    pub fn allocId(self: *Draft, prefix: []const u8) ![]const u8 {
+        const id = self.next_id;
+        self.next_id += 1;
+        return std.fmt.allocPrint(self.arena.allocator(), "{s}_{d}", .{ prefix, id });
+    }
+
+    pub fn addTrack(self: *Draft, kind: TrackKind, name: []const u8) !usize {
+        const id = try self.allocId("trk");
+        const dup_name = try self.arena.allocator().dupe(u8, name);
+        try self.tracks.append(self.allocator, .{ .id = id, .kind = kind, .name = dup_name });
+        return self.tracks.items.len - 1;
+    }
+
+    pub fn totalDurationUs(self: *const Draft) i64 {
+        var max_end: i64 = 0;
+        for (self.tracks.items) |tr| {
+            for (tr.segments.items) |seg| {
+                if (seg.target_timerange.end() > max_end) max_end = seg.target_timerange.end();
+            }
+        }
+        return max_end;
+    }
+
+    /// Split any segment on `track_idx` covering output timestamp `at_us` into two segments.
+    /// Works identically across video, audio, text, motion, fx, cursor, and background tracks.
+    pub fn splitSegment(self: *Draft, track_idx: usize, at_us: i64) !?usize {
+        if (track_idx >= self.tracks.items.len) return null;
+        const tr = &self.tracks.items[track_idx];
+        const min_part_us: i64 = 50_000;
+
+        for (tr.segments.items, 0..) |seg, i| {
+            const tr_s = seg.target_timerange.start;
+            const tr_e = seg.target_timerange.end();
+            if (at_us <= tr_s + min_part_us or at_us >= tr_e - min_part_us) continue;
+
+            const left_dur = at_us - tr_s;
+            const right_dur = tr_e - at_us;
+            var right = seg;
+            right.id = try self.allocId("seg");
+            right.target_timerange = .{ .start = at_us, .duration = right_dur };
+
+            if (seg.source_timerange) |src| {
+                const spd: f64 = @max(0.25, @as(f64, seg.speed));
+                const left_src_dur: i64 = @intFromFloat(@round(@as(f64, @floatFromInt(left_dur)) * spd));
+                tr.segments.items[i].source_timerange = .{ .start = src.start, .duration = left_src_dur };
+                right.source_timerange = .{ .start = src.start + left_src_dur, .duration = @max(0, src.duration - left_src_dur) };
+            }
+            tr.segments.items[i].target_timerange.duration = left_dur;
+            try tr.segments.insert(self.allocator, i + 1, right);
+            return i + 1;
+        }
+        return null;
+    }
+
+    /// Delete `seg_idx` from `track_idx`. When `ripple` is true (magnetic main track),
+    /// downstream segments shift left to close the gap.
+    pub fn deleteSegment(self: *Draft, track_idx: usize, seg_idx: usize, ripple: bool) bool {
+        if (track_idx >= self.tracks.items.len) return false;
+        const tr = &self.tracks.items[track_idx];
+        if (seg_idx >= tr.segments.items.len) return false;
+        const removed = tr.segments.orderedRemove(seg_idx);
+        if (ripple) {
+            const shift = removed.target_timerange.duration;
+            for (tr.segments.items[seg_idx..]) |*s| {
+                s.target_timerange.start = @max(0, s.target_timerange.start - shift);
+            }
+        }
+        return true;
+    }
+
+    /// Convert a legacy `Project` into an "Everything is a Track" `Draft` ordered bottom-to-top:
+    /// Background -> Screen Video -> Camera Video -> Cursor -> Motion -> FX -> Text -> Audio.
+    pub fn fromProject(allocator: std.mem.Allocator, proj: *const project.Project, src_dur_ms: f64) !Draft {
+        var d = Draft.init(allocator, .{
+            .width = proj.output.width,
+            .height = proj.output.height,
+            .fps = proj.output.fps,
+        });
+        errdefer d.deinit();
+
+        const total_us: i64 = @intFromFloat(@round(@max(1000.0, src_dur_ms) * 1000.0));
+        const aa = d.arena.allocator();
+
+        // 1. Background track (bottom-most layer)
+        if (proj.background.mode != .none) {
+            const bg_trk = try d.addTrack(.background, "背景");
+            const mat_id = try d.allocId("bg");
+            if (proj.background.mode == .image and proj.background.image != null) {
+                try d.materials.videos.append(allocator, .{
+                    .id = mat_id,
+                    .kind = .photo,
+                    .path = try aa.dupe(u8, proj.background.image.?),
+                    .duration = total_us,
+                });
+            } else {
+                try d.materials.colors.append(allocator, .{
+                    .id = mat_id,
+                    .kind = if (proj.background.mode == .solid) .solid else .gradient,
+                    .color_start = proj.background.color_start.toHex(),
+                    .color_end = proj.background.color_end.toHex(),
+                    .angle_deg = proj.background.angle_deg,
+                });
+            }
+            try d.tracks.items[bg_trk].segments.append(allocator, .{
+                .id = try d.allocId("seg"),
+                .material_id = mat_id,
+                .target_timerange = .{ .start = 0, .duration = total_us },
+            });
+        }
+
+        // 2. Screen video track
+        const scr_trk = try d.addTrack(.video, "录屏");
+        const scr_mat = try d.allocId("vid");
+        try d.materials.videos.append(allocator, .{
+            .id = scr_mat,
+            .kind = .video,
+            .path = try aa.dupe(u8, proj.sources.screen),
+            .duration = total_us,
+            .cursor_track = if (proj.sources.track) |tp| try aa.dupe(u8, tp) else null,
+        });
+        const scr_rect = proj.frame.rect orelse [4]f32{ 0.06, 0.06, 0.88, 0.88 };
+        if (proj.clips.len == 0) {
+            try d.tracks.items[scr_trk].segments.append(allocator, .{
+                .id = try d.allocId("seg"),
+                .material_id = scr_mat,
+                .target_timerange = .{ .start = 0, .duration = total_us },
+                .source_timerange = .{ .start = 0, .duration = total_us },
+                .rect = scr_rect,
+                .radius = proj.frame.radius,
+            });
+        } else {
+            var acc_us: i64 = 0;
+            for (proj.clips) |cl| {
+                const src_r = Timerange.fromMs(cl.start_ms, cl.end_ms);
+                const out_dur: i64 = @intFromFloat(@round(@as(f64, @floatFromInt(src_r.duration)) / @max(0.5, @as(f64, cl.speed))));
+                try d.tracks.items[scr_trk].segments.append(allocator, .{
+                    .id = try d.allocId("seg"),
+                    .material_id = scr_mat,
+                    .target_timerange = .{ .start = acc_us, .duration = out_dur },
+                    .source_timerange = src_r,
+                    .speed = cl.speed,
+                    .rect = scr_rect,
+                    .radius = proj.frame.radius,
+                });
+                acc_us += out_dur;
+            }
+        }
+
+        // 3. Camera video track (independent track; Z-order controlled by track position)
+        if (proj.camera.enabled and proj.sources.camera != null) {
+            const cam_trk = try d.addTrack(.video, "人像");
+            const cam_mat = try d.allocId("cam");
+            try d.materials.videos.append(allocator, .{
+                .id = cam_mat,
+                .kind = .video,
+                .path = try aa.dupe(u8, proj.sources.camera.?),
+                .duration = total_us,
+            });
+            try d.tracks.items[cam_trk].segments.append(allocator, .{
+                .id = try d.allocId("seg"),
+                .material_id = cam_mat,
+                .target_timerange = .{ .start = 0, .duration = d.totalDurationUs() },
+                .source_timerange = .{ .start = 0, .duration = total_us },
+                .rect = proj.camera.rect orelse [4]f32{ 0.72, 0.68, 0.24, 0.28 },
+                .radius = proj.camera.radius,
+                .mirror = proj.camera.mirror,
+            });
+        }
+
+        // 4. Cursor track (dedicated track when cursor trajectory exists)
+        if (proj.cursor.enabled and proj.sources.track != null) {
+            const cur_trk = try d.addTrack(.cursor, "光标");
+            try d.tracks.items[cur_trk].segments.append(allocator, .{
+                .id = try d.allocId("seg"),
+                .material_id = scr_mat,
+                .target_timerange = .{ .start = 0, .duration = d.totalDurationUs() },
+            });
+        }
+
+        return d;
+    }
+
+    pub fn writeJson(self: *const Draft, writer: anytype) !void {
+        try writer.print("{{\n  \"version\": \"{s}\",\n", .{draft_version});
+        try writer.print("  \"duration\": {d},\n", .{self.totalDurationUs()});
+        try writer.print("  \"canvas_config\": {{\"width\": {d}, \"height\": {d}, \"fps\": {d}}},\n", .{
+            self.canvas_config.width,
+            self.canvas_config.height,
+            self.canvas_config.fps,
+        });
+        try writer.print("  \"tracks\": [\n", .{});
+        for (self.tracks.items, 0..) |tr, ti| {
+            if (ti > 0) try writer.writeAll(",\n");
+            try writer.print("    {{\"id\": \"{s}\", \"type\": \"{s}\", \"name\": \"{s}\", \"muted\": {}, \"locked\": {}, \"hidden\": {}, \"segments\": [", .{
+                tr.id,
+                @tagName(tr.kind),
+                tr.name,
+                tr.muted,
+                tr.locked,
+                tr.hidden,
+            });
+            for (tr.segments.items, 0..) |seg, si| {
+                if (si > 0) try writer.writeAll(", ");
+                try writer.print("{{\"id\": \"{s}\", \"material_id\": \"{s}\", \"target_timerange\": {{\"start\": {d}, \"duration\": {d}}}, \"speed\": {d:.3}, \"volume\": {d:.3}}}", .{
+                    seg.id,
+                    seg.material_id,
+                    seg.target_timerange.start,
+                    seg.target_timerange.duration,
+                    seg.speed,
+                    seg.volume,
+                });
+            }
+            try writer.writeAll("]}");
+        }
+        try writer.writeAll("\n  ]\n}\n");
+    }
+};
+
+test "Draft models background, screen, camera, cursor as tracks and supports multi-split & ripple delete" {
+    const json =
+        \\{
+        \\  "version": "wlrec.project/v1",
+        \\  "output": { "width": 1920, "height": 1080, "fps": 30 },
+        \\  "sources": { "screen": "screen.mp4", "camera": "cam.mp4", "track": "track.jsonl" },
+        \\  "camera": { "enabled": true, "shape": "rect" }
+        \\}
+    ;
+    var proj = try project.parseProjectJson(std.testing.allocator, json, null);
+    defer proj.deinit();
+
+    var d = try Draft.fromProject(std.testing.allocator, &proj, 4000.0);
+    defer d.deinit();
+
+    // 4 tracks: background, screen video, camera video, cursor
+    try std.testing.expectEqual(@as(usize, 4), d.tracks.items.len);
+    try std.testing.expectEqual(TrackKind.background, d.tracks.items[0].kind);
+    try std.testing.expectEqual(TrackKind.video, d.tracks.items[1].kind);
+    try std.testing.expectEqual(TrackKind.video, d.tracks.items[2].kind);
+    try std.testing.expectEqual(TrackKind.cursor, d.tracks.items[3].kind);
+
+    // Split screen video track twice -> 3 segments
+    const s1 = (try d.splitSegment(1, 1_000_000)).?;
+    try std.testing.expectEqual(@as(usize, 1), s1);
+    const s2 = (try d.splitSegment(1, 2_500_000)).?;
+    try std.testing.expectEqual(@as(usize, 2), s2);
+    try std.testing.expectEqual(@as(usize, 3), d.tracks.items[1].segments.items.len);
+
+    // Ripple-delete middle segment (1.0s..2.5s) -> 3rd segment shifts left to 1.0s
+    try std.testing.expect(d.deleteSegment(1, 1, true));
+    try std.testing.expectEqual(@as(usize, 2), d.tracks.items[1].segments.items.len);
+    try std.testing.expectEqual(@as(i64, 1_000_000), d.tracks.items[1].segments.items[1].target_timerange.start);
+
+    // Serialize Draft JSON cleanly
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try d.writeJson(&out.writer);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"target_timerange\"") != null);
+}
