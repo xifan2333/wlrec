@@ -62,9 +62,11 @@ const UniformLocs = struct {
     bg_blur: c.GLint,
     screen_rect: c.GLint,
     screen_style: c.GLint,
+    screen_aspect: c.GLint,
     zoom: c.GLint,
     cam_rect: c.GLint,
     cam_style: c.GLint,
+    cam_behind: c.GLint,
     cursor: c.GLint,
     fx_count: c.GLint,
     fx_rect: c.GLint,
@@ -171,9 +173,11 @@ fn queryUniformLocs(prog: c.GLuint) UniformLocs {
         .bg_blur = c.glGetUniformLocation(prog, "u_bg_blur"),
         .screen_rect = c.glGetUniformLocation(prog, "u_screen_rect"),
         .screen_style = c.glGetUniformLocation(prog, "u_screen_style"),
+        .screen_aspect = c.glGetUniformLocation(prog, "u_screen_aspect"),
         .zoom = c.glGetUniformLocation(prog, "u_zoom"),
         .cam_rect = c.glGetUniformLocation(prog, "u_cam_rect"),
         .cam_style = c.glGetUniformLocation(prog, "u_cam_style"),
+        .cam_behind = c.glGetUniformLocation(prog, "u_cam_behind"),
         .cursor = c.glGetUniformLocation(prog, "u_cursor"),
         .fx_count = c.glGetUniformLocation(prog, "u_fx_count"),
         .fx_rect = c.glGetUniformLocation(prog, "u_fx_rect"),
@@ -345,6 +349,7 @@ pub const ComposePipeline = struct {
             uniforms.screen_alpha,
             uniforms.tilt_rad,
         );
+        c.glUniform1f(self.locs.screen_aspect, uniforms.screen_aspect);
         c.glUniform3fv(self.locs.zoom, 1, &uniforms.zoom[0]);
 
         c.glUniform4fv(self.locs.cam_rect, 1, &uniforms.cam_rect[0]);
@@ -355,6 +360,7 @@ pub const ComposePipeline = struct {
             if (proj.camera.mirror) 1.0 else 0.0,
             uniforms.cam_aspect,
         );
+        c.glUniform1i(self.locs.cam_behind, if (uniforms.cam_behind) 1 else 0);
         c.glUniform4fv(self.locs.cursor, 1, &uniforms.cursor[0]);
         self.bindFxUniforms(uniforms);
         c.glUniform1f(self.locs.has_overlay, if (self.has_overlay) 1.0 else 0.0);

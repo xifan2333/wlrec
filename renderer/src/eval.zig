@@ -19,6 +19,11 @@ pub const MotionState = struct {
     fullcam: f32 = 0.0,
     split: f32 = 0.0,
     cam_alpha: f32 = 1.0,
+    custom_screen_rect: ?[4]f32 = null,
+    custom_screen_blend: f32 = 0.0,
+    custom_cam_rect: ?[4]f32 = null,
+    custom_cam_blend: f32 = 0.0,
+    cam_behind: ?bool = null,
 };
 
 pub const FrameUniforms = struct {
@@ -26,11 +31,13 @@ pub const FrameUniforms = struct {
     motion: MotionState,
     screen_rect: [4]f32,
     screen_alpha: f32,
+    screen_aspect: f32 = 16.0 / 9.0,
     tilt_rad: f32,
     cam_rect: [4]f32,
     cam_radius: f32,
     cam_alpha: f32,
     cam_aspect: f32,
+    cam_behind: bool = false,
     zoom: [3]f32,
     cursor: [4]f32, // x, y, scale_mult (<=0 off), style (0=arrow, 1=dot)
     gpu_fx: [max_gpu_fx]GpuFxSlot = @splat(.{}),
@@ -183,6 +190,25 @@ fn nextMotionIndex(motions: []const project.Motion, last_start: f64, last_idx: u
     return best_idx;
 }
 
+fn blendCustomRect(
+    prev_rect: ?[4]f32,
+    prev_blend: f32,
+    target_rect: ?[4]f32,
+    p: f32,
+) struct { rect: ?[4]f32, blend: f32 } {
+    if (target_rect) |tr| {
+        if (prev_rect) |pr| {
+            return .{ .rect = lerpRect(pr, tr, p), .blend = std.math.clamp(lerp(prev_blend, 1.0, p), 0.0, 1.0) };
+        }
+        return .{ .rect = tr, .blend = std.math.clamp(p, 0.0, 1.0) };
+    }
+    if (prev_rect != null and prev_blend > 0.001) {
+        const next_b = std.math.clamp(lerp(prev_blend, 0.0, p), 0.0, 1.0);
+        return .{ .rect = if (next_b > 0.001) prev_rect else null, .blend = next_b };
+    }
+    return .{ .rect = null, .blend = 0.0 };
+}
+
 fn stepMotionState(st: MotionState, m: project.Motion, cur_x: f32, cur_y: f32, t_src_ms: f64) MotionState {
     const dur = @max(1.0, m.end_ms - m.start_ms);
     const p: f32 = if (t_src_ms >= m.end_ms) 1.0 else applyEase((t_src_ms - m.start_ms) / dur, m.ease);
@@ -190,6 +216,9 @@ fn stepMotionState(st: MotionState, m: project.Motion, cur_x: f32, cur_y: f32, t
     const tx = if (has_manual) m.x.? else cur_x;
     const ty = if (has_manual) m.y.? else cur_y;
     const tw = layoutWeights(m.layout);
+    const scr_c = blendCustomRect(st.custom_screen_rect, st.custom_screen_blend, m.screen_rect, p);
+    const cam_c = blendCustomRect(st.custom_cam_rect, st.custom_cam_blend, m.cam_rect, p);
+    const next_behind = if (m.cam_behind) |b| (if (p > 0.5) b else st.cam_behind) else st.cam_behind;
     return .{
         .layout = if (p > 0.5) m.layout else st.layout,
         .scale = @max(1.0, lerp(st.scale, m.scale, p)),
@@ -199,6 +228,11 @@ fn stepMotionState(st: MotionState, m: project.Motion, cur_x: f32, cur_y: f32, t
         .fullcam = std.math.clamp(lerp(st.fullcam, tw.fullcam, p), 0.0, 1.0),
         .split = std.math.clamp(lerp(st.split, tw.split, p), 0.0, 1.0),
         .cam_alpha = std.math.clamp(lerp(st.cam_alpha, tw.cam_alpha, p), 0.0, 1.0),
+        .custom_screen_rect = scr_c.rect,
+        .custom_screen_blend = scr_c.blend,
+        .custom_cam_rect = cam_c.rect,
+        .custom_cam_blend = cam_c.blend,
+        .cam_behind = next_behind,
     };
 }
 
@@ -259,6 +293,12 @@ fn computePipRectPx(
     spec: project.CameraSpec,
     scale: f32,
 ) struct { rect: [4]f32, radius: f32 } {
+    if (spec.rect) |cr| {
+        const cw = cr[2] * ow;
+        const ch = cr[3] * oh;
+        const r_px: f32 = if (spec.shape == .circle) @min(cw, ch) * 0.5 else spec.radius;
+        return .{ .rect = .{ cr[0] * ow, cr[1] * oh, cw, ch }, .radius = r_px };
+    }
     const shrink: f32 = if (spec.shrink_on_zoom and scale > 1.05) 0.72 else 1.0;
     const pip_w = ow * spec.size * shrink;
     const pip_h = switch (spec.shape) {
@@ -301,7 +341,7 @@ fn computeMorphedLayout(
 ) LayoutGeom {
     const ow: f32 = @floatFromInt(proj.output.width);
     const oh: f32 = @floatFromInt(proj.output.height);
-    const base_norm = computeBaseScreenRect(proj.output.width, proj.output.height, src_w, src_h, proj.frame.padding);
+    const base_norm = proj.frame.rect orelse computeBaseScreenRect(proj.output.width, proj.output.height, src_w, src_h, proj.frame.padding);
     const base_px = [4]f32{ base_norm[0] * ow, base_norm[1] * oh, base_norm[2] * ow, base_norm[3] * oh };
 
     const pad_px = @min(ow, oh) * proj.frame.padding;
@@ -322,7 +362,12 @@ fn computeMorphedLayout(
     };
 
     const scr_px = lerpRect(base_px, split_scr_px, motion.split);
-    const scr_norm = [4]f32{ scr_px[0] / ow, scr_px[1] / oh, scr_px[2] / ow, scr_px[3] / oh };
+    var scr_norm = [4]f32{ scr_px[0] / ow, scr_px[1] / oh, scr_px[2] / ow, scr_px[3] / oh };
+    if (motion.custom_screen_rect) |cr| {
+        if (motion.custom_screen_blend > 0.0) {
+            scr_norm = lerpRect(scr_norm, cr, motion.custom_screen_blend);
+        }
+    }
 
     if (!proj.camera.enabled or cam_w == 0 or cam_h == 0) {
         return .{
@@ -349,10 +394,16 @@ fn computeMorphedLayout(
     };
 
     const cam_px = lerpRect(lerpRect(pip.rect, split_cam_px, motion.split), base_px, motion.fullcam);
+    var cam_norm = [4]f32{ cam_px[0] / ow, cam_px[1] / oh, cam_px[2] / ow, cam_px[3] / oh };
+    if (motion.custom_cam_rect) |cr| {
+        if (motion.custom_cam_blend > 0.0) {
+            cam_norm = lerpRect(cam_norm, cr, motion.custom_cam_blend);
+        }
+    }
     const cam_rad = lerp(lerp(pip.radius, proj.frame.radius, motion.split), proj.frame.radius, motion.fullcam);
     return .{
         .screen_rect = scr_norm,
-        .cam_rect = .{ cam_px[0] / ow, cam_px[1] / oh, cam_px[2] / ow, cam_px[3] / oh },
+        .cam_rect = cam_norm,
         .cam_radius = cam_rad,
         .cam_alpha = motion.cam_alpha,
         .cam_aspect = cam_aspect,
@@ -428,16 +479,19 @@ pub fn evalFrame(
     else
         .{ 0.0, 0.0, 0.0, style_f };
 
+    const src_aspect: f32 = if (src_h > 0) @as(f32, @floatFromInt(src_w)) / @as(f32, @floatFromInt(src_h)) else 16.0 / 9.0;
     var res = FrameUniforms{
         .t_src_ms = t_src_ms,
         .motion = motion,
         .screen_rect = geom.screen_rect,
         .screen_alpha = std.math.clamp(1.0 - motion.fullcam, 0.0, 1.0),
+        .screen_aspect = src_aspect,
         .tilt_rad = motion.tilt_deg * (std.math.pi / 180.0),
         .cam_rect = geom.cam_rect,
         .cam_radius = geom.cam_radius,
         .cam_alpha = geom.cam_alpha,
         .cam_aspect = geom.cam_aspect,
+        .cam_behind = motion.cam_behind orelse proj.camera.behind,
         .zoom = .{ motion.scale, motion.x, motion.y },
         .cursor = cursor_uniform,
     };
@@ -640,4 +694,38 @@ test "split layout adapts between landscape left-right and portrait top-bottom" 
     try std.testing.expectApproxEqAbs(fp.screen_rect[2], fp.cam_rect[2], 1e-4);
     try std.testing.expect(fp.cam_rect[1] > fp.screen_rect[1] + fp.screen_rect[3]);
     try std.testing.expect(fp.cam_rect[3] > 0.45);
+}
+
+test "freeform global and per-motion rects interpolate smoothly with Z-order" {
+    const json =
+        \\{
+        \\  "version": "wlrec.project/v1",
+        \\  "output": { "width": 1080, "height": 1920, "fps": 30 },
+        \\  "sources": { "screen": "a.mp4", "camera": "c.mp4" },
+        \\  "frame": { "rect": [0.0, 0.0, 1.0, 0.4] },
+        \\  "camera": { "enabled": true, "rect": [0.0, 0.4, 1.0, 0.6], "behind": false },
+        \\  "motions": [
+        \\    { "start_ms": 200, "end_ms": 600, "layout": "pip", "ease": "linear", "screen_rect": [0.1, 0.1, 0.8, 0.3], "cam_rect": [0.0, 0.0, 1.0, 1.0], "cam_behind": true }
+        \\  ]
+        \\}
+    ;
+    var proj = try project.parseProjectJson(std.testing.allocator, json, null);
+    defer proj.deinit();
+
+    // Before motion: global freeform rects & default Z-order
+    const f0 = evalFrame(&proj, &.{}, 2000.0, 1920, 1080, 1280, 720, 100.0).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), f0.screen_rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), f0.cam_rect[3], 1e-4);
+    try std.testing.expect(!f0.cam_behind);
+
+    // Mid-motion (t=400 -> p=0.5): halfway between global and motion rects
+    const f_mid = evalFrame(&proj, &.{}, 2000.0, 1920, 1080, 1280, 720, 400.0).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), f_mid.screen_rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), f_mid.cam_rect[3], 1e-4);
+
+    // After motion: target freeform rects & swapped Z-order
+    const f1 = evalFrame(&proj, &.{}, 2000.0, 1920, 1080, 1280, 720, 800.0).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), f1.screen_rect[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), f1.cam_rect[3], 1e-4);
+    try std.testing.expect(f1.cam_behind);
 }
