@@ -378,7 +378,7 @@ const Workstation = struct {
             c.SDLK_SPACE => self.st.playing = !self.st.playing,
             c.SDLK_LEFT => self.stepFrame(-1.0),
             c.SDLK_RIGHT => self.stepFrame(1.0),
-            c.SDLK_B => self.splitAtPlayhead(),
+            c.SDLK_B, c.SDLK_S => self.splitAtPlayhead(),
             c.SDLK_A => self.addMotionAt(self.currentSrcMs(), false),
             c.SDLK_R => self.addMotionAt(self.currentSrcMs(), true),
             c.SDLK_DELETE, c.SDLK_BACKSPACE => self.deleteSelected(),
