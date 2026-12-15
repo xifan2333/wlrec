@@ -520,6 +520,10 @@ fn pollSdlEvents(ws: *Workstation, in: *widgets.UiInput, scale: f32) bool {
                     in.mouse_y = ev.button.y * scale;
                     in.mouse_down = true;
                     in.mouse_pressed = true;
+                } else if (ev.button.button == c.SDL_BUTTON_RIGHT) {
+                    in.mouse_x = ev.button.x * scale;
+                    in.mouse_y = ev.button.y * scale;
+                    in.rmb_pressed = true;
                 }
             },
             c.SDL_EVENT_MOUSE_BUTTON_UP => {
@@ -536,6 +540,9 @@ fn pollSdlEvents(ws: *Workstation, in: *widgets.UiInput, scale: f32) bool {
             else => {},
         }
     }
+    const mods = c.SDL_GetModState();
+    in.shift_down = (mods & c.SDL_KMOD_SHIFT) != 0;
+    in.ctrl_down = (mods & c.SDL_KMOD_CTRL) != 0;
     return true;
 }
 

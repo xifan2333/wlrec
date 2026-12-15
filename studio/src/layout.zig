@@ -79,19 +79,10 @@ pub fn computeShell(win_w: f32, win_h: f32, out_w: u32, out_h: u32) ShellLayout 
     const tl_y = h - actual_tl_h;
     const mid_h = @max(80.0, tl_y - top_bar_h);
 
-    const insp_w = @min(inspector_w, w * 0.40);
-    const stage_w = w - insp_w;
-    const stage = Rect{ .x = 0, .y = top_bar_h, .w = stage_w, .h = mid_h };
-    const inspector = Rect{ .x = stage_w, .y = top_bar_h, .w = insp_w, .h = mid_h };
-
-    const insp_hdr_h: f32 = 54.0;
-    const inspector_header = Rect{ .x = inspector.x, .y = inspector.y, .w = inspector.w, .h = insp_hdr_h };
-    const inspector_body = Rect{
-        .x = inspector.x,
-        .y = inspector.y + insp_hdr_h,
-        .w = inspector.w,
-        .h = @max(0.0, inspector.h - insp_hdr_h),
-    };
+    const stage = Rect{ .x = 0, .y = top_bar_h, .w = w, .h = mid_h };
+    const inspector = Rect{ .x = w, .y = top_bar_h, .w = 0, .h = mid_h };
+    const inspector_header = Rect{ .x = w, .y = top_bar_h, .w = 0, .h = 0 };
+    const inspector_body = Rect{ .x = w, .y = top_bar_h, .w = 0, .h = 0 };
 
     const transport_w: f32 = 258.0;
     const transport_h: f32 = 36.0;
@@ -155,11 +146,11 @@ pub fn computeShell(win_w: f32, win_h: f32, out_w: u32, out_h: u32) ShellLayout 
     };
 }
 
-test "computeShell tiles top bar, stage, inspector, and 4 timeline lanes without overlap" {
+test "computeShell tiles top bar, full-width stage, and 4 timeline lanes without overlap" {
     const sh = computeShell(1280, 720, 1920, 1080);
     try std.testing.expectApproxEqAbs(@as(f32, 44.0), sh.top_bar.h, 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, 320.0), sh.inspector.w, 1e-4);
-    try std.testing.expectApproxEqAbs(@as(f32, 960.0), sh.stage.w, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sh.inspector.w, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1280.0), sh.stage.w, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 234.0), sh.timeline.h, 1e-4);
     try std.testing.expect(sh.canvas.w > 400.0 and sh.canvas.h > 220.0);
     try std.testing.expect(sh.canvas.y + sh.canvas.h <= sh.transport.y);
