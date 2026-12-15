@@ -92,7 +92,6 @@ pub const BackgroundSpec = struct {
 };
 
 pub const FrameSpec = struct {
-    padding: f32 = 0.06,
     radius: f32 = 18.0,
     shadow: f32 = 0.85,
     rect: ?[4]f32 = null,
@@ -102,32 +101,6 @@ pub const Clip = struct {
     start_ms: f64,
     end_ms: f64,
     speed: f32 = 1.0,
-};
-
-pub const LayoutKind = enum {
-    pip,
-    fullcam,
-    split,
-    screen,
-
-    pub fn parse(raw: []const u8) ProjectError!LayoutKind {
-        const map = std.StaticStringMap(LayoutKind).initComptime(.{
-            .{ "pip", .pip },
-            .{ "fullcam", .fullcam },
-            .{ "split", .split },
-            .{ "screen", .screen },
-        });
-        return map.get(raw) orelse ProjectError.InvalidEnum;
-    }
-
-    pub fn toString(self: LayoutKind) []const u8 {
-        return switch (self) {
-            .pip => "pip",
-            .fullcam => "fullcam",
-            .split => "split",
-            .screen => "screen",
-        };
-    }
 };
 
 pub const EaseKind = enum {
@@ -159,7 +132,7 @@ pub const EaseKind = enum {
 pub const Motion = struct {
     start_ms: f64,
     end_ms: f64,
-    layout: LayoutKind = .pip,
+    transition_ms: f64 = 300.0,
     scale: f32 = 1.0,
     tilt_deg: f32 = 0.0,
     x: ?f32 = null,
@@ -169,6 +142,8 @@ pub const Motion = struct {
     screen_rect: ?[4]f32 = null,
     cam_rect: ?[4]f32 = null,
     cam_behind: ?bool = null,
+    cam_alpha: ?f32 = null,
+    screen_alpha: ?f32 = null,
 };
 
 pub const FxKind = enum {
@@ -232,13 +207,9 @@ pub const CameraShape = enum {
 
 pub const CameraSpec = struct {
     enabled: bool = true,
-    shape: CameraShape = .circle,
-    pos: u8 = 8,
-    size: f32 = 0.21,
+    shape: CameraShape = .rect,
     radius: f32 = 20.0,
-    margin: f32 = 0.035,
     mirror: bool = true,
-    shrink_on_zoom: bool = true,
     rect: ?[4]f32 = null,
     behind: bool = false,
 };
@@ -324,7 +295,6 @@ const RawProject = struct {
         blur_px: ?f32 = null,
     } = null,
     frame: ?struct {
-        padding: ?f32 = null,
         radius: ?f32 = null,
         shadow: ?f32 = null,
         rect: ?[4]f32 = null,
@@ -337,7 +307,7 @@ const RawProject = struct {
     motions: ?[]const struct {
         start_ms: f64,
         end_ms: f64,
-        layout: ?[]const u8 = null,
+        transition_ms: ?f64 = null,
         scale: ?f32 = null,
         tilt_deg: ?f32 = null,
         x: ?f32 = null,
@@ -347,6 +317,8 @@ const RawProject = struct {
         screen_rect: ?[4]f32 = null,
         cam_rect: ?[4]f32 = null,
         cam_behind: ?bool = null,
+        cam_alpha: ?f32 = null,
+        screen_alpha: ?f32 = null,
     } = null,
     fx: ?[]const struct {
         type: []const u8,
@@ -363,12 +335,8 @@ const RawProject = struct {
     camera: ?struct {
         enabled: ?bool = null,
         shape: ?[]const u8 = null,
-        pos: ?u8 = null,
-        size: ?f32 = null,
         radius: ?f32 = null,
-        margin: ?f32 = null,
         mirror: ?bool = null,
-        shrink_on_zoom: ?bool = null,
         rect: ?[4]f32 = null,
         behind: ?bool = null,
     } = null,
@@ -450,7 +418,6 @@ fn parseOptionalRect(maybe: ?[4]f32) ProjectError!?[4]f32 {
 fn parseFrame(raw: RawProject) ProjectError!FrameSpec {
     var frame = FrameSpec{};
     const f = raw.frame orelse return frame;
-    if (f.padding) |v| frame.padding = try validateRange(v, 0.0, 0.4);
     if (f.radius) |v| frame.radius = try validateRange(v, 0.0, 128.0);
     if (f.shadow) |v| frame.shadow = try validateRange(v, 0.0, 1.0);
     frame.rect = try parseOptionalRect(f.rect);
@@ -462,15 +429,8 @@ fn parseCamera(raw: RawProject) ProjectError!CameraSpec {
     const c_raw = raw.camera orelse return cam;
     if (c_raw.enabled) |v| cam.enabled = v;
     if (c_raw.shape) |v| cam.shape = try CameraShape.parse(v);
-    if (c_raw.pos) |v| {
-        if (v > 8) return ProjectError.InvalidRange;
-        cam.pos = v;
-    }
-    if (c_raw.size) |v| cam.size = try validateRange(v, 0.05, 0.5);
     if (c_raw.radius) |v| cam.radius = try validateRange(v, 0.0, 512.0);
-    if (c_raw.margin) |v| cam.margin = try validateRange(v, 0.0, 0.2);
     if (c_raw.mirror) |v| cam.mirror = v;
-    if (c_raw.shrink_on_zoom) |v| cam.shrink_on_zoom = v;
     cam.rect = try parseOptionalRect(c_raw.rect);
     if (c_raw.behind) |v| cam.behind = v;
     return cam;
@@ -522,12 +482,11 @@ fn parseOptionalCoord(val: ?f32) ProjectError!?f32 {
 
 fn parseOneMotion(m: anytype) ProjectError!Motion {
     try validateTimeSpan(m.start_ms, m.end_ms, ProjectError.InvalidMotion);
-    const layout = if (m.layout) |l| try LayoutKind.parse(l) else .pip;
     const ease = if (m.ease) |e| try EaseKind.parse(e) else .spring;
     return .{
         .start_ms = m.start_ms,
         .end_ms = m.end_ms,
-        .layout = layout,
+        .transition_ms = if (m.transition_ms) |v| try validateRangeF64(v, 0.0, 2000.0) else 300.0,
         .scale = try validateOptRange(m.scale, 1.0, 6.0, 1.0),
         .tilt_deg = try validateOptRange(m.tilt_deg, -25.0, 25.0, 0.0),
         .x = try parseOptionalCoord(m.x),
@@ -537,6 +496,8 @@ fn parseOneMotion(m: anytype) ProjectError!Motion {
         .screen_rect = try parseOptionalRect(m.screen_rect),
         .cam_rect = try parseOptionalRect(m.cam_rect),
         .cam_behind = m.cam_behind,
+        .cam_alpha = try parseOptionalCoord(m.cam_alpha),
+        .screen_alpha = try parseOptionalCoord(m.screen_alpha),
     };
 }
 
@@ -701,8 +662,8 @@ fn writeMotionsJson(writer: anytype, motions: []const Motion) !void {
     for (motions, 0..) |m, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.print(
-            "\n    {{\"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"layout\": \"{s}\", \"scale\": {d:.3}, \"tilt_deg\": {d:.2}, \"x\": ",
-            .{ m.start_ms, m.end_ms, m.layout.toString(), m.scale, m.tilt_deg },
+            "\n    {{\"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"transition_ms\": {d:.1}, \"scale\": {d:.3}, \"tilt_deg\": {d:.2}, \"x\": ",
+            .{ m.start_ms, m.end_ms, m.transition_ms, m.scale, m.tilt_deg },
         );
         try writeOptionalF32(writer, m.x);
         try writer.writeAll(", \"y\": ");
@@ -713,6 +674,10 @@ fn writeMotionsJson(writer: anytype, motions: []const Motion) !void {
         try writeOptionalRect(writer, m.cam_rect);
         try writer.writeAll(", \"cam_behind\": ");
         try writeOptionalBool(writer, m.cam_behind);
+        try writer.writeAll(", \"cam_alpha\": ");
+        try writeOptionalF32(writer, m.cam_alpha);
+        try writer.writeAll(", \"screen_alpha\": ");
+        try writeOptionalF32(writer, m.screen_alpha);
         try writer.writeByte('}');
     }
     if (motions.len > 0) try writer.writeAll("\n  ");
@@ -760,8 +725,8 @@ fn writeProjectAppearanceJson(writer: anytype, proj: *const Project) !void {
     try writeOptionalJsonString(writer, proj.background.image);
     try writer.print(", \"blur_px\": {d:.2}}},\n", .{proj.background.blur_px});
     try writer.print(
-        "  \"frame\": {{\"padding\": {d:.4}, \"radius\": {d:.2}, \"shadow\": {d:.3}, \"rect\": ",
-        .{ proj.frame.padding, proj.frame.radius, proj.frame.shadow },
+        "  \"frame\": {{\"radius\": {d:.2}, \"shadow\": {d:.3}, \"rect\": ",
+        .{ proj.frame.radius, proj.frame.shadow },
     );
     try writeOptionalRect(writer, proj.frame.rect);
     try writer.writeAll("},\n");
@@ -769,16 +734,12 @@ fn writeProjectAppearanceJson(writer: anytype, proj: *const Project) !void {
 
 fn writeProjectControlsJson(writer: anytype, proj: *const Project) !void {
     try writer.print(
-        "  \"camera\": {{\"enabled\": {}, \"shape\": \"{s}\", \"pos\": {}, \"size\": {d:.4}, \"radius\": {d:.2}, \"margin\": {d:.4}, \"mirror\": {}, \"shrink_on_zoom\": {}, \"rect\": ",
+        "  \"camera\": {{\"enabled\": {}, \"shape\": \"{s}\", \"radius\": {d:.2}, \"mirror\": {}, \"rect\": ",
         .{
             proj.camera.enabled,
             proj.camera.shape.toString(),
-            proj.camera.pos,
-            proj.camera.size,
             proj.camera.radius,
-            proj.camera.margin,
             proj.camera.mirror,
-            proj.camera.shrink_on_zoom,
         },
     );
     try writeOptionalRect(writer, proj.camera.rect);
@@ -892,16 +853,16 @@ test "parseProjectJson and writeProjectJson round-trip Motion, FX, Background, C
         \\  "output": { "width": 1920, "height": 1080, "fps": 60 },
         \\  "sources": { "screen": "screen.mp4", "camera": "cam.mp4", "track": "track.jsonl" },
         \\  "background": { "mode": "gradient", "color_start": "#ff0080", "color_end": "#0f172a", "angle_deg": 120, "blur_px": 4 },
-        \\  "frame": { "padding": 0.08, "radius": 24, "shadow": 0.7 },
+        \\  "frame": { "radius": 24, "shadow": 0.7 },
         \\  "clips": [{ "start_ms": 100, "end_ms": 5000, "speed": 1.5 }],
         \\  "motions": [
-        \\    { "start_ms": 500, "end_ms": 950, "layout": "split", "scale": 2.0, "tilt_deg": -6, "x": 0.4, "y": 0.6, "ease": "spring", "auto": true }
+        \\    { "start_ms": 500, "end_ms": 2500, "scale": 2.0, "tilt_deg": -6, "x": 0.4, "y": 0.6, "ease": "spring", "auto": true }
         \\  ],
         \\  "fx": [
         \\    { "type": "spotlight", "start_ms": 1000, "end_ms": 2500, "x": 0.2, "y": 0.2, "w": 0.4, "h": 0.4, "strength": 0.7, "fade_ms": 200 },
         \\    { "type": "callout", "start_ms": 2600, "end_ms": 4000, "x": 0.5, "y": 0.1, "w": 0.3, "h": 0.12, "text": "VA-API \"Zero-Copy\"" }
         \\  ],
-        \\  "camera": { "shape": "square", "pos": 2, "size": 0.25, "mirror": false, "shrink_on_zoom": true },
+        \\  "camera": { "shape": "square", "mirror": false },
         \\  "cursor": { "style": "dot", "size": 1.8, "smooth_ms": 45 },
         \\  "audio": { "system": { "muted": true, "gain_db": -6 }, "mic": { "muted": false, "gain_db": 3 } }
         \\}
@@ -915,12 +876,11 @@ test "parseProjectJson and writeProjectJson round-trip Motion, FX, Background, C
     try std.testing.expectApproxEqAbs(@as(f32, 120.0), proj.background.angle_deg, 1e-4);
     try std.testing.expectEqual(@as(usize, 1), proj.clips.len);
     try std.testing.expectApproxEqAbs(@as(f32, 1.5), proj.clips[0].speed, 1e-4);
-    try std.testing.expectEqual(LayoutKind.split, proj.motions[0].layout);
     try std.testing.expectEqual(EaseKind.spring, proj.motions[0].ease);
     try std.testing.expectEqual(FxKind.callout, proj.fx[1].kind);
     try std.testing.expectEqualStrings("VA-API \"Zero-Copy\"", proj.fx[1].text);
     try std.testing.expectEqual(CameraShape.square, proj.camera.shape);
-    try std.testing.expectEqual(@as(u8, 2), proj.camera.pos);
+    try std.testing.expect(!proj.camera.mirror);
     try std.testing.expect(proj.audio.system.muted);
     try std.testing.expectApproxEqAbs(@as(f32, 3.0), proj.audio.mic.gain_db, 1e-4);
 
@@ -933,7 +893,7 @@ test "parseProjectJson and writeProjectJson round-trip Motion, FX, Background, C
     defer proj2.deinit();
     try std.testing.expectEqualStrings(proj.sources.screen, proj2.sources.screen);
     try std.testing.expectEqualStrings(proj.fx[1].text, proj2.fx[1].text);
-    try std.testing.expectEqual(proj.camera.pos, proj2.camera.pos);
+    try std.testing.expectEqual(proj.camera.shape, proj2.camera.shape);
     try std.testing.expectApproxEqAbs(proj.motions[0].tilt_deg, proj2.motions[0].tilt_deg, 1e-2);
 
     // Reject unknown/legacy field (strict additionalProperties: false)
@@ -975,10 +935,10 @@ test "freeform frame/camera/motion rects and Z-order round-trip cleanly" {
         \\  "version": "wlrec.project/v1",
         \\  "output": { "width": 1080, "height": 1920, "fps": 30 },
         \\  "sources": { "screen": "a.mp4", "camera": "c.mp4" },
-        \\  "frame": { "padding": 0.04, "rect": [-0.1, 0.05, 1.2, 0.45] },
+        \\  "frame": { "rect": [-0.1, 0.05, 1.2, 0.45] },
         \\  "camera": { "enabled": true, "rect": [0.0, 0.48, 1.0, 0.52], "behind": true },
         \\  "motions": [
-        \\    { "start_ms": 100, "end_ms": 500, "layout": "pip", "screen_rect": [0.05, 0.05, 0.9, 0.4], "cam_rect": [0.1, 0.5, 0.8, 0.45], "cam_behind": false }
+        \\    { "start_ms": 100, "end_ms": 500, "screen_rect": [0.05, 0.05, 0.9, 0.4], "cam_rect": [0.1, 0.5, 0.8, 0.45], "cam_behind": false }
         \\  ]
         \\}
     ;
