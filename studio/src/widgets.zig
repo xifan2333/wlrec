@@ -13,6 +13,9 @@ pub const UiInput = struct {
     mouse_down: bool = false,
     mouse_pressed: bool = false,
     mouse_released: bool = false,
+    rmb_pressed: bool = false,
+    shift_down: bool = false,
+    ctrl_down: bool = false,
     wheel_y: f32 = 0.0,
     active_id: u32 = 0,
     text_buf: [16]u8 = @splat(0),
@@ -33,6 +36,7 @@ pub const UiInput = struct {
         if (self.mouse_released or !self.mouse_down) self.active_id = 0;
         self.mouse_pressed = false;
         self.mouse_released = false;
+        self.rmb_pressed = false;
         self.wheel_y = 0.0;
         self.text_len = 0;
         self.backspace = false;
@@ -45,6 +49,10 @@ pub const UiInput = struct {
 
     pub fn clicked(self: *const UiInput, r: Rect) bool {
         return self.active_id == 0 and self.mouse_pressed and r.contains(self.mouse_x, self.mouse_y);
+    }
+
+    pub fn rightClicked(self: *const UiInput, r: Rect) bool {
+        return self.active_id == 0 and self.rmb_pressed and r.contains(self.mouse_x, self.mouse_y);
     }
 };
 

@@ -57,6 +57,7 @@ pub const TimelineResult = struct {
     mutated: bool = false,
     drag_finished: bool = false,
     sought: bool = false,
+    right_clicked: inspector.Selection = .none,
 };
 
 fn fmtBuf(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -358,6 +359,10 @@ fn drawClipsLane(
             } else if (in.mouse_x >= r.x + r.w - 9.0) {
                 startSegmentDrag(in, st, .clip_r, idx, cl.start_ms, cl.end_ms);
             }
+        } else if (in.rightClicked(r)) {
+            hit_any = true;
+            sel.* = .{ .clip = idx };
+            res.right_clicked = .{ .clip = idx };
         }
         acc += out_len;
     }
@@ -396,6 +401,12 @@ fn drawMotionLane(
             res.sought = true;
             const mode: DragMode = if (in.mouse_x <= r.x + 14.0) .motion_l else if (in.mouse_x >= r.x + r.w - 14.0) .motion_r else .motion_move;
             startSegmentDrag(in, st, mode, idx, m.start_ms, m.end_ms);
+        } else if (in.rightClicked(r)) {
+            hit_any = true;
+            sel.* = .{ .motion = idx };
+            t_out_ms.* = @min(total_out_ms, m.end_ms);
+            res.sought = true;
+            res.right_clicked = .{ .motion = idx };
         }
     }
     if (!hit_any and in.clicked(lane)) {
@@ -412,6 +423,7 @@ fn drawFxLane(
     sel: *inspector.Selection,
     proj: *const Project,
     src_dur_ms: f64,
+    res: *TimelineResult,
 ) void {
     var hit_any = false;
     for (proj.fx, 0..) |f, idx| {
@@ -426,6 +438,10 @@ fn drawFxLane(
             sel.* = .{ .fx = idx };
             const mode: DragMode = if (in.mouse_x <= r.x + 9.0) .fx_l else if (in.mouse_x >= r.x + r.w - 9.0) .fx_r else .fx_move;
             startSegmentDrag(in, st, mode, idx, f.start_ms, f.end_ms);
+        } else if (in.rightClicked(r)) {
+            hit_any = true;
+            sel.* = .{ .fx = idx };
+            res.right_clicked = .{ .fx = idx };
         }
     }
     if (!hit_any and in.clicked(lane)) sel.* = .none;
@@ -498,7 +514,7 @@ pub fn drawTimeline(
 
     drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
     drawMotionLane(ui, in, tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);
-    drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms);
+    drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms, &res);
     drawWaveformLane(ui, tl.lane_audio, st, proj.audio, audio_cache);
 
     const ph_x = msToX(tl.tracks_area, st.zoom, st.scroll_x, t_out_ms.*, total_out_ms);
