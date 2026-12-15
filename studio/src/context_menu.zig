@@ -147,7 +147,7 @@ fn menuDimensions(kind: MenuKind, proj: *const Project) struct { w: f32, h: f32 
         .popover_audio => .{ .w = 270.0, .h = 240.0 },
         .clip => .{ .w = 266.0, .h = 192.0 },
         .motion => .{ .w = 276.0, .h = 468.0 },
-        .fx => .{ .w = 270.0, .h = 244.0 },
+        .fx => .{ .w = 270.0, .h = 380.0 },
         .track_clips => .{ .w = 210.0, .h = 154.0 },
         .track_motion => .{ .w = 216.0, .h = 120.0 },
         .track_fx => .{ .w = 210.0, .h = 154.0 },
