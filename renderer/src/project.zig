@@ -42,6 +42,11 @@ pub const RgbColor = struct {
         _ = std.fmt.bufPrint(&buf, "#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b }) catch unreachable;
         return buf;
     }
+
+    pub fn jsonStringify(self: RgbColor, jws: anytype) !void {
+        const hex = self.toHex();
+        try jws.write(hex[0..]);
+    }
 };
 
 pub const OutputSpec = struct {
@@ -230,6 +235,25 @@ pub const FxItem = struct {
     text_color: RgbColor = .{ .r = 0.98, .g = 0.98, .b = 0.98 },
     bg_style: CalloutBgStyle = .dark,
     font_family: FontFamily = .sans,
+
+    pub fn jsonStringify(self: FxItem, jws: anytype) !void {
+        try jws.write(.{
+            .type = self.kind,
+            .start_ms = self.start_ms,
+            .end_ms = self.end_ms,
+            .x = self.x,
+            .y = self.y,
+            .w = self.w,
+            .h = self.h,
+            .strength = self.strength,
+            .fade_ms = self.fade_ms,
+            .text = self.text,
+            .font_size = self.font_size,
+            .text_color = self.text_color,
+            .bg_style = self.bg_style,
+            .font_family = self.font_family,
+        });
+    }
 };
 
 pub const CameraShape = enum {
@@ -651,186 +675,22 @@ pub fn parseProjectJson(
     };
 }
 
-fn writeEscapedJsonByte(writer: anytype, ch: u8) !void {
-    switch (ch) {
-        '"' => try writer.writeAll("\\\""),
-        '\\' => try writer.writeAll("\\\\"),
-        '\n' => try writer.writeAll("\\n"),
-        '\r' => try writer.writeAll("\\r"),
-        '\t' => try writer.writeAll("\\t"),
-        0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{ch}),
-        else => try writer.writeByte(ch),
-    }
-}
-
-fn writeJsonString(writer: anytype, s: []const u8) !void {
-    try writer.writeByte('"');
-    for (s) |ch| try writeEscapedJsonByte(writer, ch);
-    try writer.writeByte('"');
-}
-
-fn writeOptionalJsonString(writer: anytype, maybe: ?[]const u8) !void {
-    if (maybe) |s| {
-        try writeJsonString(writer, s);
-    } else {
-        try writer.writeAll("null");
-    }
-}
-
-fn writeOptionalF32(writer: anytype, maybe: ?f32) !void {
-    if (maybe) |v| {
-        try writer.print("{d:.4}", .{v});
-    } else {
-        try writer.writeAll("null");
-    }
-}
-
-fn writeOptionalRect(writer: anytype, maybe: ?[4]f32) !void {
-    if (maybe) |r| {
-        try writer.print("[{d:.4}, {d:.4}, {d:.4}, {d:.4}]", .{ r[0], r[1], r[2], r[3] });
-    } else {
-        try writer.writeAll("null");
-    }
-}
-
-fn writeOptionalBool(writer: anytype, maybe: ?bool) !void {
-    if (maybe) |v| {
-        try writer.print("{}", .{v});
-    } else {
-        try writer.writeAll("null");
-    }
-}
-
-fn writeClipsJson(writer: anytype, clips: []const Clip) !void {
-    try writer.writeAll("  \"clips\": [");
-    for (clips, 0..) |cl, i| {
-        if (i > 0) try writer.writeByte(',');
-        try writer.print("\n    {{\"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"speed\": {d:.3}}}", .{
-            cl.start_ms,
-            cl.end_ms,
-            cl.speed,
-        });
-    }
-    if (clips.len > 0) try writer.writeAll("\n  ");
-    try writer.writeAll("],\n");
-}
-
-fn writeMotionsJson(writer: anytype, motions: []const Motion) !void {
-    try writer.writeAll("  \"motions\": [");
-    for (motions, 0..) |m, i| {
-        if (i > 0) try writer.writeByte(',');
-        try writer.print(
-            "\n    {{\"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"transition_ms\": {d:.1}, \"scale\": {d:.3}, \"tilt_deg\": {d:.2}, \"x\": ",
-            .{ m.start_ms, m.end_ms, m.transition_ms, m.scale, m.tilt_deg },
-        );
-        try writeOptionalF32(writer, m.x);
-        try writer.writeAll(", \"y\": ");
-        try writeOptionalF32(writer, m.y);
-        try writer.print(", \"ease\": \"{s}\", \"auto\": {}, \"screen_rect\": ", .{ m.ease.toString(), m.auto });
-        try writeOptionalRect(writer, m.screen_rect);
-        try writer.writeAll(", \"cam_rect\": ");
-        try writeOptionalRect(writer, m.cam_rect);
-        try writer.writeAll(", \"cam_behind\": ");
-        try writeOptionalBool(writer, m.cam_behind);
-        try writer.writeAll(", \"cam_alpha\": ");
-        try writeOptionalF32(writer, m.cam_alpha);
-        try writer.writeAll(", \"screen_alpha\": ");
-        try writeOptionalF32(writer, m.screen_alpha);
-        try writer.writeByte('}');
-    }
-    if (motions.len > 0) try writer.writeAll("\n  ");
-    try writer.writeAll("],\n");
-}
-
-fn writeFxJson(writer: anytype, fx: []const FxItem) !void {
-    try writer.writeAll("  \"fx\": [");
-    for (fx, 0..) |f, i| {
-        if (i > 0) try writer.writeByte(',');
-        try writer.print(
-            "\n    {{\"type\": \"{s}\", \"start_ms\": {d:.2}, \"end_ms\": {d:.2}, \"x\": {d:.4}, \"y\": {d:.4}, \"w\": {d:.4}, \"h\": {d:.4}, \"strength\": {d:.3}, \"fade_ms\": {d:.1}, \"text\": ",
-            .{ f.kind.toString(), f.start_ms, f.end_ms, f.x, f.y, f.w, f.h, f.strength, f.fade_ms },
-        );
-        try writeJsonString(writer, f.text);
-        const tc = f.text_color.toHex();
-        try writer.print(", \"font_size\": {d:.1}, \"text_color\": \"{s}\", \"bg_style\": \"{s}\", \"font_family\": \"{s}\"}}", .{
-            f.font_size,
-            tc,
-            f.bg_style.toString(),
-            f.font_family.toString(),
-        });
-    }
-    if (fx.len > 0) try writer.writeAll("\n  ");
-    try writer.writeAll("],\n");
-}
-
-fn writeProjectSourcesJson(writer: anytype, proj: *const Project) !void {
-    try writer.print("{{\n  \"version\": \"{s}\",\n", .{schema_version});
-    try writer.print("  \"output\": {{\"width\": {}, \"height\": {}, \"fps\": {}}},\n", .{
-        proj.output.width,
-        proj.output.height,
-        proj.output.fps,
-    });
-    try writer.writeAll("  \"sources\": {\"screen\": ");
-    try writeJsonString(writer, proj.sources.screen);
-    try writer.writeAll(", \"camera\": ");
-    try writeOptionalJsonString(writer, proj.sources.camera);
-    try writer.writeAll(", \"track\": ");
-    try writeOptionalJsonString(writer, proj.sources.track);
-    try writer.writeAll("},\n");
-}
-
-fn writeProjectAppearanceJson(writer: anytype, proj: *const Project) !void {
-    const c0 = proj.background.color_start.toHex();
-    const c1 = proj.background.color_end.toHex();
-    try writer.print(
-        "  \"background\": {{\"mode\": \"{s}\", \"color_start\": \"{s}\", \"color_end\": \"{s}\", \"angle_deg\": {d:.2}, \"image\": ",
-        .{ proj.background.mode.toString(), c0, c1, proj.background.angle_deg },
-    );
-    try writeOptionalJsonString(writer, proj.background.image);
-    try writer.print(", \"blur_px\": {d:.2}}},\n", .{proj.background.blur_px});
-    try writer.print(
-        "  \"frame\": {{\"radius\": {d:.2}, \"shadow\": {d:.3}, \"rect\": ",
-        .{ proj.frame.radius, proj.frame.shadow },
-    );
-    try writeOptionalRect(writer, proj.frame.rect);
-    try writer.writeAll("},\n");
-}
-
-fn writeProjectControlsJson(writer: anytype, proj: *const Project) !void {
-    try writer.print(
-        "  \"camera\": {{\"enabled\": {}, \"shape\": \"{s}\", \"radius\": {d:.2}, \"mirror\": {}, \"rect\": ",
-        .{
-            proj.camera.enabled,
-            proj.camera.shape.toString(),
-            proj.camera.radius,
-            proj.camera.mirror,
-        },
-    );
-    try writeOptionalRect(writer, proj.camera.rect);
-    try writer.print(", \"behind\": {}}},\n", .{proj.camera.behind});
-    try writer.print(
-        "  \"cursor\": {{\"enabled\": {}, \"style\": \"{s}\", \"size\": {d:.3}, \"smooth_ms\": {d:.2}}},\n",
-        .{ proj.cursor.enabled, proj.cursor.style.toString(), proj.cursor.size, proj.cursor.smooth_ms },
-    );
-    try writer.print(
-        "  \"audio\": {{\"system\": {{\"muted\": {}, \"gain_db\": {d:.2}}}, \"mic\": {{\"muted\": {}, \"gain_db\": {d:.2}}}}}\n}}\n",
-        .{
-            proj.audio.system.muted,
-            proj.audio.system.gain_db,
-            proj.audio.mic.muted,
-            proj.audio.mic.gain_db,
-        },
-    );
-}
-
-/// Serialize a `Project` into strict schema-conformant `wlrec.project/v1` JSON.
+/// Serialize a `Project` into strict schema-conformant `wlrec.project/v1` JSON via `std.json.Stringify`.
 pub fn writeProjectJson(writer: anytype, proj: *const Project) !void {
-    try writeProjectSourcesJson(writer, proj);
-    try writeProjectAppearanceJson(writer, proj);
-    try writeClipsJson(writer, proj.clips);
-    try writeMotionsJson(writer, proj.motions);
-    try writeFxJson(writer, proj.fx);
-    try writeProjectControlsJson(writer, proj);
+    try std.json.Stringify.value(.{
+        .version = schema_version,
+        .output = proj.output,
+        .sources = proj.sources,
+        .background = proj.background,
+        .frame = proj.frame,
+        .clips = proj.clips,
+        .motions = proj.motions,
+        .fx = proj.fx,
+        .camera = proj.camera,
+        .cursor = proj.cursor,
+        .audio = proj.audio,
+    }, .{ .whitespace = .indent_2 }, writer);
+    try writer.writeByte('\n');
 }
 
 pub const TrackEventKind = enum {
