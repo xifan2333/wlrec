@@ -114,7 +114,7 @@ fn menuDimensions(kind: MenuKind, proj: *const Project) struct { w: f32, h: f32 
             .h = switch (proj.background.mode) {
                 .gradient => 568.0,
                 .solid => 488.0,
-                .image => 340.0,
+                .image => 378.0,
                 .none => 264.0,
             },
         },
@@ -288,7 +288,7 @@ pub fn drawContextMenu(
         .none => {},
         .camera => drawCameraMenuBody(ui, in, bx, by, bw, st, proj, &res),
         .screen => drawScreenMenuBody(ui, in, bx, by, bw, st, proj, &res),
-        .background, .popover_bg => _ = inspector.drawBgPanel(ui, in, bx, by, bw, insp_st, proj, &res.mutated),
+        .background, .popover_bg => _ = inspector.drawBgPanel(ui, in, bx, by, bw, insp_st, proj, &res),
         .popover_cursor => _ = inspector.drawCurPanel(ui, in, bx, by, bw, proj, &res.mutated),
         .popover_audio => _ = inspector.drawAudPanel(ui, in, bx, by, bw, proj, &res.mutated),
         .clip => if (st.target_idx < proj.clips.len) {

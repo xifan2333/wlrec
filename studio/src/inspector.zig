@@ -30,6 +30,7 @@ pub const InspectorAction = enum {
     none,
     delete_selected,
     split_clip,
+    pick_bg_image,
 };
 
 pub const InspectorResult = struct {
@@ -219,27 +220,33 @@ fn drawBgColorCard(
     return card_h;
 }
 
-pub fn drawBgPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, st: *InspectorState, proj: *Project, mutated: *bool) f32 {
+pub fn drawBgPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, st: *InspectorState, proj: *Project, res: *InspectorResult) f32 {
     var y = y0;
     const modes = [_][]const u8{ "渐变", "纯色", "图片", "无" };
     const mode_idx: usize = @backingInt(proj.background.mode);
     if (widgets.segmentedRow(ui, in, .{ .x = x, .y = y, .w = w, .h = 30.0 }, &modes, mode_idx, false)) |picked| {
         proj.background.mode = @fromBackingInt(@intCast(picked));
         st.syncHsvFromProject(proj.background);
-        mutated.* = true;
+        res.mutated = true;
     }
     y += 42.0;
 
     if (proj.background.mode == .gradient or proj.background.mode == .solid) {
-        y += drawBgColorCard(ui, in, x, y, w, st, &proj.background, mutated) + 12.0;
+        y += drawBgColorCard(ui, in, x, y, w, st, &proj.background, &res.mutated) + 12.0;
     } else if (proj.background.mode == .image) {
-        widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = 62.0 }, theme.palette.border);
+        widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = 100.0 }, theme.palette.border);
+        const ix = x + 12.0;
+        const iw = w - 24.0;
+        const img_lbl = if (proj.background.image) |p| std.fs.path.basename(p) else "选择图片…";
+        if (widgets.iconTextButton(ui, in, .{ .x = ix, .y = y + 10.0, .w = iw, .h = 28.0 }, icons.image, theme.palette.sky, img_lbl, .default)) {
+            res.action = .pick_bg_image;
+        }
         var buf: [16]u8 = undefined;
         const txt = fmtBuf(&buf, "{d:.0} px", .{proj.background.blur_px});
-        if (widgets.sliderRow(ui, in, 103, .{ .x = x + 12.0, .y = y + 12.0, .w = w - 24.0, .h = 36.0 }, "模糊", txt, &proj.background.blur_px, 0.0, 64.0, theme.palette.fg)) {
-            mutated.* = true;
+        if (widgets.sliderRow(ui, in, 103, .{ .x = ix, .y = y + 48.0, .w = iw, .h = 36.0 }, "模糊", txt, &proj.background.blur_px, 0.0, 64.0, theme.palette.fg)) {
+            res.mutated = true;
         }
-        y += 74.0;
+        y += 112.0;
     }
 
     // Frame card
@@ -253,15 +260,15 @@ pub fn drawBgPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, st: *Inspe
     var b3: [16]u8 = undefined;
     const pad_t = fmtBuf(&b1, "{d:.0}%", .{proj.frame.padding * 100.0});
     if (widgets.sliderRow(ui, in, 104, .{ .x = ix, .y = y + 32.0, .w = iw, .h = 34.0 }, "边距", pad_t, &proj.frame.padding, 0.0, 0.20, theme.palette.fg)) {
-        mutated.* = true;
+        res.mutated = true;
     }
     const rad_t = fmtBuf(&b2, "{d:.0} px", .{proj.frame.radius});
     if (widgets.sliderRow(ui, in, 105, .{ .x = ix, .y = y + 74.0, .w = iw, .h = 34.0 }, "圆角", rad_t, &proj.frame.radius, 0.0, 44.0, theme.palette.fg)) {
-        mutated.* = true;
+        res.mutated = true;
     }
     const sh_t = fmtBuf(&b3, "{d:.0}%", .{proj.frame.shadow * 100.0});
     if (widgets.sliderRow(ui, in, 106, .{ .x = ix, .y = y + 116.0, .w = iw, .h = 34.0 }, "投影", sh_t, &proj.frame.shadow, 0.0, 1.0, theme.palette.fg)) {
-        mutated.* = true;
+        res.mutated = true;
     }
     return (y + 166.0) - y0;
 }
@@ -671,7 +678,7 @@ pub fn drawInspector(
 
     const content_h: f32 = switch (st.selection) {
         .none => switch (st.active_tab) {
-            .bg => drawBgPanel(ui, in, bx, by, bw, st, proj, &res.mutated),
+            .bg => drawBgPanel(ui, in, bx, by, bw, st, proj, &res),
             .cam => drawCamPanel(ui, in, bx, by, bw, proj, &res.mutated),
             .cur => drawCurPanel(ui, in, bx, by, bw, proj, &res.mutated),
             .aud => drawAudPanel(ui, in, bx, by, bw, proj, &res.mutated),
