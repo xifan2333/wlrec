@@ -152,6 +152,29 @@ fn loadOptionalBgImage(allocator: std.mem.Allocator, maybe_path: ?[]const u8) ?e
 }
 
 /// Owns the live document, undo history, async decode workers, audio playback, and export job.
+const BgPickerSlot = struct {
+    ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    len: usize = 0,
+    buf: [1024]u8 = @splat(0),
+
+    fn take(self: *BgPickerSlot, out: *[1024]u8) ?[]const u8 {
+        if (!self.ready.swap(false, .acquire)) return null;
+        if (self.len == 0) return null;
+        @memcpy(out[0..self.len], self.buf[0..self.len]);
+        return out[0..self.len];
+    }
+};
+
+fn onBgImagePicked(userdata: ?*anyopaque, filelist: [*c]const [*c]const u8, _: c_int) callconv(.c) void {
+    const slot: *BgPickerSlot = @ptrCast(@alignCast(userdata orelse return));
+    if (filelist == null or filelist[0] == null) return;
+    const picked = std.mem.span(filelist[0]);
+    if (picked.len == 0 or picked.len > slot.buf.len) return;
+    @memcpy(slot.buf[0..picked.len], picked);
+    slot.len = picked.len;
+    slot.ready.store(true, .release);
+}
+
 const Workstation = struct {
     allocator: std.mem.Allocator,
     project_path: []const u8,
@@ -165,6 +188,8 @@ const Workstation = struct {
     filmstrip_uploaded: bool = false,
     audio_player: media_engine.AudioPlayer,
     bg_img: ?engine.decoder.StillImage,
+    bg_seq: u64 = 1,
+    bg_picker: BgPickerSlot = .{},
     callouts: ?engine.callout_raster.CalloutRasterizer,
     exp_modal: *export_modal.ExportModal,
     st: shell_ui.ShellState,
@@ -353,7 +378,7 @@ const Workstation = struct {
             c.SDLK_SPACE => self.st.playing = !self.st.playing,
             c.SDLK_LEFT => self.stepFrame(-1.0),
             c.SDLK_RIGHT => self.stepFrame(1.0),
-            c.SDLK_B => self.splitAtPlayhead(),
+            c.SDLK_B, c.SDLK_S => self.splitAtPlayhead(),
             c.SDLK_A => self.addMotionAt(self.currentSrcMs(), false),
             c.SDLK_R => self.addMotionAt(self.currentSrcMs(), true),
             c.SDLK_DELETE, c.SDLK_BACKSPACE => self.deleteSelected(),
@@ -472,8 +497,30 @@ const Workstation = struct {
         self.dispatchTimelineAction(tl.action);
     }
 
+    fn openBgImagePicker(self: *Workstation, window: *c.SDL_Window) void {
+        const filters = [_]c.SDL_DialogFileFilter{
+            .{ .name = "Images", .pattern = "png;jpg;jpeg;webp;bmp" },
+        };
+        c.SDL_ShowOpenFileDialog(onBgImagePicked, &self.bg_picker, window, &filters[0], filters.len, null, false);
+    }
+
+    fn applyPickedBgImage(self: *Workstation, pipeline: *engine.gl_compositor.ComposePipeline) void {
+        var tmp: [1024]u8 = undefined;
+        const picked = self.bg_picker.take(&tmp) orelse return;
+        const duped = self.doc.proj.arena.allocator().dupe(u8, picked) catch return;
+        const next_img = loadOptionalBgImage(self.allocator, duped) orelse return;
+        if (self.bg_img) |*old| old.deinit();
+        self.bg_img = next_img;
+        self.doc.proj.background.image = duped;
+        self.doc.proj.background.mode = .image;
+        self.bg_seq += 1;
+        pipeline.uploadBgImage(next_img.width, next_img.height, next_img.pixels, self.bg_seq);
+        self.commitHistory();
+    }
+
     fn renderFrame(
         self: *Workstation,
+        window: *c.SDL_Window,
         ui: *gpu_ui.GpuUi,
         pipeline: *engine.gl_compositor.ComposePipeline,
         in: *widgets.UiInput,
@@ -481,6 +528,7 @@ const Workstation = struct {
         win_h: f32,
     ) void {
         self.doc.syncView();
+        self.applyPickedBgImage(pipeline);
         const total_ms = self.totalOutMs();
         const cam_w: u32 = if (self.camera) |cm| cm.width else 0;
         const cam_h: u32 = if (self.camera) |cm| cm.height else 0;
@@ -511,6 +559,7 @@ const Workstation = struct {
         ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
 
         self.drawWorkspacePanels(ui, bg_in, sh, &uniforms, total_ms);
+        context_menu.drawFloatingRail(ui, if (self.exp_modal.open) &blocked else in, sh.stage, &self.st.menu);
 
         if (!self.exp_modal.open and self.st.menu.isOpen()) {
             const fx_slot = if (self.st.menu.kind == .fx) self.doc.fxTextSlot(self.st.menu.target_idx) else null;
@@ -518,6 +567,7 @@ const Workstation = struct {
             if (mres.mutated) self.pending_history = true;
             if (mres.action == .delete_selected) self.deleteSelected();
             if (mres.action == .split_clip) self.splitAtPlayhead();
+            if (mres.action == .pick_bg_image) self.openBgImagePicker(window);
         }
         if (self.pending_history and !in.mouse_down and in.active_id == 0) self.commitHistory();
 
@@ -612,7 +662,7 @@ fn runWorkstation(allocator: std.mem.Allocator, project_path: []const u8) !void 
         }
         ws.audio_player.pump(ws.audio_cache, &ws.doc.proj, ws.screen.duration_ms, ws.st.t_out_ms, ws.st.playing and !ws.exp_modal.open);
 
-        ws.renderFrame(&ui, &pipeline, &in, win_w, win_h);
+        ws.renderFrame(win.window, &ui, &pipeline, &in, win_w, win_h);
         _ = c.SDL_GL_SwapWindow(win.window);
         in.endFrame();
     }

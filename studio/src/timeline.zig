@@ -287,6 +287,16 @@ fn resolveDragTarget(st: *const TimelineState, proj: *Project, snap_target: ?f64
     };
 }
 
+fn clipOutputOffsetMs(clips: []const engine.project.Clip, idx: usize, at_end: bool) f64 {
+    var acc: f64 = 0.0;
+    for (clips, 0..) |cl, i| {
+        const len = @max(0.0, cl.end_ms - cl.start_ms) / @max(0.5, @as(f64, cl.speed));
+        if (i == idx) return if (at_end) @max(acc, acc + len - 1.0) else acc;
+        acc += len;
+    }
+    return acc;
+}
+
 fn updateActiveDrag(
     in: *const UiInput,
     tracks: Rect,
@@ -294,6 +304,7 @@ fn updateActiveDrag(
     proj: *Project,
     src_dur_ms: f64,
     playhead_src_ms: f64,
+    t_out_ms: *f64,
     res: *TimelineResult,
 ) void {
     if (st.drag_mode == .none or st.drag_mode == .scrub) return;
@@ -309,6 +320,10 @@ fn updateActiveDrag(
         .move => dragSpanMove(target.start, target.end, st.drag_orig_start, st.drag_orig_end, dm, src_dur_ms, target.snap),
         .left => dragSpanLeft(target.start, st.drag_orig_start, st.drag_orig_end, dm, target.min_len, target.snap),
         .right => dragSpanRight(target.end, st.drag_orig_start, st.drag_orig_end, dm, target.min_len, src_dur_ms, target.snap),
+    }
+    if (st.drag_mode == .clip_l or st.drag_mode == .clip_r) {
+        t_out_ms.* = clipOutputOffsetMs(proj.clips, st.drag_idx, st.drag_mode == .clip_r);
+        res.sought = true;
     }
     res.mutated = true;
 }
@@ -510,7 +525,7 @@ pub fn drawTimeline(
     drawRuler(ui, in, tl.ruler, st, t_out_ms, total_out_ms, &res);
 
     const playhead_src_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, t_out_ms.*) orelse 0.0;
-    updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, playhead_src_ms, &res);
+    updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, playhead_src_ms, t_out_ms, &res);
 
     drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
     drawMotionLane(ui, in, tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);
