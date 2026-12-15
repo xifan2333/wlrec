@@ -31,6 +31,14 @@ pub const ToolMode = enum {
     blade,
 };
 
+pub const TrackMenuTarget = enum {
+    none,
+    clips,
+    motion,
+    fx,
+    audio,
+};
+
 pub const TimelineAction = enum {
     none,
     materialize_clip,
@@ -38,7 +46,6 @@ pub const TimelineAction = enum {
     split_clip_at,
     add_motion,
     add_motion_at,
-    add_snapback,
     auto_motions,
     add_fx_spotlight,
     add_fx_blur,
@@ -66,6 +73,9 @@ pub const TimelineResult = struct {
     drag_finished: bool = false,
     sought: bool = false,
     right_clicked: inspector.Selection = .none,
+    track_menu: TrackMenuTarget = .none,
+    track_menu_out_ms: f64 = 0.0,
+    track_menu_src_ms: f64 = 0.0,
 };
 
 fn fmtBuf(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -80,15 +90,6 @@ fn isSelected(cur: inspector.Selection, target: inspector.Selection) bool {
     return std.meta.eql(cur, target);
 }
 
-fn layoutShortLabel(kind: engine.project.LayoutKind) []const u8 {
-    return switch (kind) {
-        .pip => "画中画",
-        .fullcam => "全屏",
-        .split => "分屏",
-        .screen => "纯屏",
-    };
-}
-
 fn fxShortLabel(kind: engine.project.FxKind) []const u8 {
     return switch (kind) {
         .spotlight => "聚光灯",
@@ -98,8 +99,9 @@ fn fxShortLabel(kind: engine.project.FxKind) []const u8 {
 }
 
 fn formatMotionLabel(buf: []u8, m: engine.project.Motion) []const u8 {
-    if (m.layout == .pip and m.scale <= 1.01 and @abs(m.tilt_deg) < 0.5) return "复位";
-    if (m.layout != .pip and m.scale <= 1.01) return layoutShortLabel(m.layout);
+    if (m.screen_alpha != null and m.screen_alpha.? < 0.05) return "全屏人像";
+    if (m.cam_alpha != null and m.cam_alpha.? < 0.05) return "纯屏";
+    if (m.screen_rect != null and m.cam_rect != null and m.scale <= 1.05) return "自定义布局";
     if (@abs(m.tilt_deg) >= 1.0) {
         if (m.tilt_deg > 0.0) return fmtBuf(buf, "{d:.1}× +{d:.0}°", .{ m.scale, m.tilt_deg });
         return fmtBuf(buf, "{d:.1}× {d:.0}°", .{ m.scale, m.tilt_deg });
@@ -124,7 +126,7 @@ fn snapMs(val: f64, playhead_src_ms: f64, snap_enabled: bool) f64 {
     return val;
 }
 
-fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState, res: *TimelineResult) Rect {
+fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState) void {
     ui.rect(tb, theme.palette.card, 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = tb.x, .y = tb.y + tb.h - 1.0, .w = tb.w, .h = 1.0 }, theme.palette.border_subtle, 0.0, theme.palette.transparent, 0.0, 0.0);
 
@@ -132,30 +134,13 @@ fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState, res: *Tim
     const by = tb.y + 6.0;
     const bh: f32 = 24.0;
 
-    // CapCut-style Select (A) vs Blade (B) tool switcher
+    // Cross-track tool mode switcher: Select (A) vs Blade (B)
     if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.cursor, theme.palette.fg, "拖拽", if (st.tool == .select) .selected else .ghost)) {
         st.tool = .select;
     }
     x += 64.0;
     if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.rose, "剪辑", if (st.tool == .blade) .danger else .ghost)) {
         st.tool = .blade;
-    }
-    x += 66.0;
-    ui.rect(.{ .x = x, .y = by + 4.0, .w = 1.0, .h = bh - 8.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
-    x += 8.0;
-
-    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.sky, "切分", .default)) res.action = .split_clip;
-    x += 68.0;
-    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.motion, theme.palette.violet_text, "动作", .violet)) res.action = .add_motion;
-    x += 66.0;
-    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.reset, theme.palette.violet, "复位", .default)) res.action = .add_snapback;
-    x += 66.0;
-    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.sparkles, theme.palette.amber, "自动", .default)) res.action = .auto_motions;
-    x += 68.0;
-
-    const fx_anchor = Rect{ .x = x, .y = by, .w = 64.0, .h = bh };
-    if (widgets.iconTextButton(ui, in, fx_anchor, icons.fx, theme.palette.amber_text, "效果", .amber)) {
-        st.fx_menu_open = !st.fx_menu_open;
     }
 
     const fit_r = Rect{ .x = tb.x + tb.w - 62.0, .y = by, .w = 50.0, .h = bh };
@@ -171,24 +156,51 @@ fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState, res: *Tim
         st.zoom = 1.0;
         st.scroll_x = 0.0;
     }
-    return fx_anchor;
 }
 
-fn drawTrackHeaders(ui: *GpuUi, tl: layout.TimelineLayout) void {
+fn drawTrackHeaders(
+    ui: *GpuUi,
+    in: *const UiInput,
+    tl: layout.TimelineLayout,
+    proj: *Project,
+    res: *TimelineResult,
+) void {
     ui.rect(tl.headers_col, theme.hex("09090b", 0.8), 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = tl.headers_col.x + tl.headers_col.w - 1.0, .y = tl.headers_col.y, .w = 1.0, .h = tl.headers_col.h }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
 
-    const rows = [_]struct { r: Rect, icon_cp: u21, lbl: []const u8, col: theme.Color }{
-        .{ .r = tl.lane_clips, .icon_cp = icons.film, .lbl = "Clips", .col = theme.palette.sky },
-        .{ .r = tl.lane_motion, .icon_cp = icons.motion, .lbl = "Motion", .col = theme.palette.violet },
-        .{ .r = tl.lane_fx, .icon_cp = icons.fx, .lbl = "FX", .col = theme.palette.amber },
-        .{ .r = tl.lane_audio, .icon_cp = icons.waveform, .lbl = "Audio", .col = theme.palette.emerald },
+    const rows = [_]struct { r: Rect, icon_cp: u21, lbl: []const u8, col: theme.Color, kind: TrackMenuTarget }{
+        .{ .r = tl.lane_clips, .icon_cp = icons.film, .lbl = "视频", .col = theme.palette.sky, .kind = .clips },
+        .{ .r = tl.lane_motion, .icon_cp = icons.motion, .lbl = "动作", .col = theme.palette.violet, .kind = .motion },
+        .{ .r = tl.lane_fx, .icon_cp = icons.fx, .lbl = "效果", .col = theme.palette.amber, .kind = .fx },
+        .{ .r = tl.lane_audio, .icon_cp = icons.waveform, .lbl = "音频", .col = theme.palette.emerald, .kind = .audio },
     };
     for (rows) |row| {
+        const hdr = Rect{ .x = tl.headers_col.x, .y = row.r.y, .w = tl.headers_col.w - 1.0, .h = row.r.h };
         const cy = row.r.y + row.r.h * 0.5;
-        ui.icon(10.0, cy - 6.5, 13, row.icon_cp, row.col);
-        ui.text(28.0, cy - 6.0, 11, row.lbl, theme.palette.fg_secondary);
+        ui.icon(8.0, cy - 6.0, 12, row.icon_cp, row.col);
+        ui.text(24.0, cy - 5.5, 11, row.lbl, theme.palette.fg_secondary);
         ui.rect(.{ .x = 0, .y = row.r.y, .w = tl.headers_col.w + tl.tracks_area.w, .h = 1.0 }, theme.palette.border_subtle, 0.0, theme.palette.transparent, 0.0, 0.0);
+
+        const btn = Rect{ .x = hdr.x + hdr.w - 22.0, .y = cy - 9.0, .w = 18.0, .h = 18.0 };
+        switch (row.kind) {
+            .motion => if (widgets.button(ui, in, btn, "+", .ghost)) {
+                res.action = .add_motion;
+            },
+            .fx => if (widgets.button(ui, in, btn, "+", .ghost)) {
+                res.track_menu = .fx;
+            },
+            .audio => {
+                const muted = proj.audio.mic.muted and proj.audio.system.muted;
+                if (widgets.iconButton(ui, in, btn, if (muted) icons.volume_off else icons.volume_on, 11, if (muted) .danger else .ghost)) {
+                    const next = !muted;
+                    proj.audio.mic.muted = next;
+                    proj.audio.system.muted = next;
+                    res.mutated = true;
+                }
+            },
+            .clips, .none => {},
+        }
+        if (in.rightClicked(hdr)) res.track_menu = row.kind;
     }
 }
 
@@ -554,8 +566,8 @@ pub fn drawTimeline(
     ui.rect(sh.timeline, theme.palette.card, 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = 0, .y = sh.timeline.y, .w = sh.timeline.w, .h = 1.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
 
-    const fx_anchor = drawToolbar(ui, in, tl.toolbar, st, &res);
-    drawTrackHeaders(ui, tl);
+    drawToolbar(ui, in, tl.toolbar, st);
+    drawTrackHeaders(ui, in, tl, proj, &res);
 
     ui.setScissor(tl.tracks_area);
     ui.rect(tl.tracks_area, theme.palette.bg, 0.0, theme.palette.transparent, 0.0, 0.0);
@@ -569,25 +581,32 @@ pub fn drawTimeline(
     drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms, total_out_ms, &res);
     drawWaveformLane(ui, tl.lane_audio, st, proj.audio, audio_cache);
 
+    // Empty-lane right-click opens that track's own context menu at the cursor timestamp
+    if (res.right_clicked == .none and res.track_menu == .none and in.rightClicked(tl.tracks_area)) {
+        const out_ms = xToMs(tl.tracks_area, st.zoom, st.scroll_x, in.mouse_x, total_out_ms);
+        res.track_menu_out_ms = out_ms;
+        res.track_menu_src_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, out_ms) orelse out_ms;
+        if (tl.lane_clips.contains(in.mouse_x, in.mouse_y)) {
+            res.track_menu = .clips;
+        } else if (tl.lane_motion.contains(in.mouse_x, in.mouse_y)) {
+            res.track_menu = .motion;
+        } else if (tl.lane_fx.contains(in.mouse_x, in.mouse_y)) {
+            res.track_menu = .fx;
+        } else if (tl.lane_audio.contains(in.mouse_x, in.mouse_y)) {
+            res.track_menu = .audio;
+        }
+    }
+
     const ph_x = msToX(tl.tracks_area, st.zoom, st.scroll_x, t_out_ms.*, total_out_ms);
     ui.rect(.{ .x = ph_x - 1.0, .y = tl.tracks_area.y, .w = 2.0, .h = tl.tracks_area.h }, theme.palette.rose, 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = ph_x - 6.0, .y = tl.tracks_area.y, .w = 12.0, .h = 12.0 }, theme.palette.rose, 3.0, theme.palette.bg, 1.0, 4.0);
     ui.setScissor(null);
-
-    const fx_opts = [_][]const u8{ "聚光灯", "模糊", "标注" };
-    if (widgets.popoverMenu(ui, in, fx_anchor, &fx_opts, &st.fx_menu_open)) |picked| {
-        res.action = switch (picked) {
-            0 => .add_fx_spotlight,
-            1 => .add_fx_blur,
-            else => .add_fx_callout,
-        };
-    }
     return res;
 }
 
 test "timeline handles ruler scrubbing, motion click-insert, and drag-move with snap headlessly" {
     const json =
-        \\{"version":"wlrec.project/v1","output":{"width":1280,"height":720,"fps":30},"sources":{"screen":"a.mp4"},"motions":[{"start_ms":1000,"end_ms":1500,"layout":"pip","scale":1.8}]}
+        \\{"version":"wlrec.project/v1","output":{"width":1280,"height":720,"fps":30},"sources":{"screen":"a.mp4"},"motions":[{"start_ms":1000,"end_ms":2000,"scale":1.8}]}
     ;
     var proj = try engine.project.parseProjectJson(std.testing.allocator, json, null);
     defer proj.deinit();

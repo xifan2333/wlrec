@@ -46,15 +46,6 @@ fn fmtTimecode(buf: []u8, ms: f64) []const u8 {
     return fmtBuf(buf, "{d:0>2}:{d:0>5.2}", .{ mins, secs });
 }
 
-fn layoutShortLabel(kind: engine.project.LayoutKind) []const u8 {
-    return switch (kind) {
-        .pip => "画中画",
-        .fullcam => "全屏",
-        .split => "分屏",
-        .screen => "纯屏",
-    };
-}
-
 pub fn drawTopBar(
     ui: *GpuUi,
     in: *const UiInput,
@@ -121,9 +112,9 @@ pub fn drawStageBackdrop(
     var pill_buf: [48]u8 = undefined;
     const m = uniforms.motion;
     const pill_text = if (@abs(m.tilt_deg) >= 0.5)
-        fmtBuf(&pill_buf, "{s} · {d:.1}× · {d:.0}°", .{ layoutShortLabel(m.layout), m.scale, m.tilt_deg })
+        fmtBuf(&pill_buf, "{d:.1}× · {d:.0}°", .{ m.scale, m.tilt_deg })
     else
-        fmtBuf(&pill_buf, "{s} · {d:.1}×", .{ layoutShortLabel(m.layout), m.scale });
+        fmtBuf(&pill_buf, "{d:.1}×", .{m.scale});
 
     const pill_w = ui.font.measureWidth(pill_text, 11) + 18.0;
     const pill_r = Rect{ .x = sh.state_pill_pos.x, .y = sh.state_pill_pos.y, .w = pill_w, .h = 22.0 };
