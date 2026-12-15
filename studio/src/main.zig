@@ -12,6 +12,7 @@ pub const widgets = @import("widgets.zig");
 pub const inspector = @import("inspector.zig");
 pub const timeline = @import("timeline.zig");
 pub const canvas_overlay = @import("canvas_overlay.zig");
+pub const context_menu = @import("context_menu.zig");
 pub const export_modal = @import("export_modal.zig");
 pub const shell_ui = @import("shell_ui.zig");
 
@@ -359,6 +360,7 @@ const Workstation = struct {
             c.SDLK_ESCAPE => {
                 if (self.exp_modal.currentStatus() != .running) self.exp_modal.open = false;
                 self.st.timeline.fx_menu_open = false;
+                self.st.menu.close();
                 self.st.inspector.selection = .none;
             },
             else => {},
@@ -387,14 +389,21 @@ const Workstation = struct {
         }
     }
 
-    fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction) void {
+    fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction, win_w: f32) void {
+        const pop_x = @round((win_w - 184.0) * 0.5) + 198.0;
         switch (act) {
             .none => {},
             .aspect_changed => self.commitHistory(),
+            .toggle_bg => self.st.menu.togglePopover(.popover_bg, pop_x, layout.top_bar_h + 6.0),
+            .toggle_cursor => self.st.menu.togglePopover(.popover_cursor, pop_x + 52.0, layout.top_bar_h + 6.0),
+            .toggle_audio => self.st.menu.togglePopover(.popover_audio, pop_x + 104.0, layout.top_bar_h + 6.0),
             .undo => self.performUndo(),
             .redo => self.performRedo(),
             .save => self.save(),
-            .open_export => self.exp_modal.open = true,
+            .open_export => {
+                self.st.menu.close();
+                self.exp_modal.open = true;
+            },
         }
     }
 
@@ -438,24 +447,28 @@ const Workstation = struct {
         const cov = canvas_overlay.drawCanvasOverlay(ui, bg_in, sh.canvas, &self.st.canvas, self.st.inspector.selection, &self.doc.proj, uniforms);
         if (cov.mutated) self.pending_history = true;
         if (cov.drag_finished and self.pending_history) self.commitHistory();
+        switch (cov.right_clicked) {
+            .none => {},
+            .camera => self.st.menu.openAt(.camera, bg_in.mouse_x, bg_in.mouse_y, 0),
+            .screen => self.st.menu.openAt(.screen, bg_in.mouse_x, bg_in.mouse_y, 0),
+            .background => self.st.menu.openAt(.background, bg_in.mouse_x, bg_in.mouse_y, 0),
+            .fx => |idx| self.st.menu.openAt(.fx, bg_in.mouse_x, bg_in.mouse_y, idx),
+        }
 
         if (shell_ui.drawTransportBar(ui, bg_in, sh, &self.st, self.doc.proj.output.fps, total_ms)) {
             self.audio_player.reset(self.st.t_out_ms);
         }
 
-        const fx_slot = switch (self.st.inspector.selection) {
-            .fx => |idx| self.doc.fxTextSlot(idx),
-            else => null,
-        };
-        const insp = inspector.drawInspector(ui, bg_in, sh, &self.st.inspector, &self.doc.proj, fx_slot);
-        if (insp.mutated) self.pending_history = true;
-        if (insp.action == .delete_selected) self.deleteSelected();
-        if (insp.action == .split_clip) self.splitAtPlayhead();
-
         const tl = timeline.drawTimeline(ui, bg_in, sh, &self.st.timeline, &self.st.inspector.selection, &self.doc.proj, self.audio_cache, self.screen.duration_ms, &self.st.t_out_ms, total_ms);
         if (tl.sought) self.audio_player.reset(self.st.t_out_ms);
         if (tl.mutated) self.pending_history = true;
         if (tl.drag_finished and self.pending_history) self.commitHistory();
+        switch (tl.right_clicked) {
+            .none => {},
+            .clip => |idx| self.st.menu.openAt(.clip, bg_in.mouse_x, bg_in.mouse_y, idx),
+            .motion => |idx| self.st.menu.openAt(.motion, bg_in.mouse_x, bg_in.mouse_y, idx),
+            .fx => |idx| self.st.menu.openAt(.fx, bg_in.mouse_x, bg_in.mouse_y, idx),
+        }
         self.dispatchTimelineAction(tl.action);
     }
 
@@ -491,13 +504,21 @@ const Workstation = struct {
 
         ui.beginFrame(win_w, win_h);
         var blocked = widgets.UiInput{};
-        const bg_in: *widgets.UiInput = if (self.exp_modal.open) &blocked else in;
+        const bg_in: *widgets.UiInput = if (self.exp_modal.open or self.st.menu.isOpen()) &blocked else in;
 
-        self.dispatchTopBarAction(shell_ui.drawTopBar(ui, bg_in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()));
+        self.dispatchTopBarAction(shell_ui.drawTopBar(ui, if (self.exp_modal.open) &blocked else in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()), win_w);
         shell_ui.drawStageBackdrop(ui, sh, &uniforms, self.doc.proj.background.mode);
         ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
 
         self.drawWorkspacePanels(ui, bg_in, sh, &uniforms, total_ms);
+
+        if (!self.exp_modal.open and self.st.menu.isOpen()) {
+            const fx_slot = if (self.st.menu.kind == .fx) self.doc.fxTextSlot(self.st.menu.target_idx) else null;
+            const mres = context_menu.drawContextMenu(ui, in, win_w, win_h, &self.st.menu, &self.st.inspector, &self.doc.proj, fx_slot);
+            if (mres.mutated) self.pending_history = true;
+            if (mres.action == .delete_selected) self.deleteSelected();
+            if (mres.action == .split_clip) self.splitAtPlayhead();
+        }
         if (self.pending_history and !in.mouse_down and in.active_id == 0) self.commitHistory();
 
         self.exp_modal.draw(ui, in, win_w, win_h, &self.doc);

@@ -219,7 +219,7 @@ fn drawBgColorCard(
     return card_h;
 }
 
-fn drawBgPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, st: *InspectorState, proj: *Project, mutated: *bool) f32 {
+pub fn drawBgPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, st: *InspectorState, proj: *Project, mutated: *bool) f32 {
     var y = y0;
     const modes = [_][]const u8{ "渐变", "纯色", "图片", "无" };
     const mode_idx: usize = @backingInt(proj.background.mode);
@@ -327,7 +327,7 @@ fn drawCamPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Projec
     return (y + det_h) - y0;
 }
 
-fn drawCurPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
+pub fn drawCurPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
     const ix = x + 12.0;
     const iw = w - 24.0;
     const y = y0 + drawToggleCard(ui, in, x, y0, w, "显示", &proj.cursor.enabled, mutated);
@@ -389,13 +389,13 @@ fn drawAudioCard(
     }
 }
 
-fn drawAudPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
+pub fn drawAudPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
     drawAudioCard(ui, in, 401, x, y0, w, icons.mic, "麦克风", theme.palette.emerald, &proj.audio.mic, mutated);
     drawAudioCard(ui, in, 402, x, y0 + 100.0, w, icons.monitor, "系统声", theme.palette.sky, &proj.audio.system, mutated);
     return 188.0;
 }
 
-fn drawMotionCtxPanel(
+pub fn drawMotionCtxPanel(
     ui: *GpuUi,
     in: *UiInput,
     x: f32,
@@ -526,7 +526,7 @@ fn editCalloutTextField(
     }
 }
 
-fn drawFxCtxPanel(
+pub fn drawFxCtxPanel(
     ui: *GpuUi,
     in: *UiInput,
     x: f32,
@@ -582,7 +582,7 @@ fn drawFxCtxPanel(
     return (del_y + 32.0) - y0;
 }
 
-fn drawClipCtxPanel(
+pub fn drawClipCtxPanel(
     ui: *GpuUi,
     in: *UiInput,
     x: f32,
