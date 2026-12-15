@@ -95,6 +95,7 @@ pub const FrameSpec = struct {
     padding: f32 = 0.06,
     radius: f32 = 18.0,
     shadow: f32 = 0.85,
+    rect: ?[4]f32 = null,
 };
 
 pub const Clip = struct {
@@ -165,6 +166,9 @@ pub const Motion = struct {
     y: ?f32 = null,
     ease: EaseKind = .spring,
     auto: bool = false,
+    screen_rect: ?[4]f32 = null,
+    cam_rect: ?[4]f32 = null,
+    cam_behind: ?bool = null,
 };
 
 pub const FxKind = enum {
@@ -235,6 +239,8 @@ pub const CameraSpec = struct {
     margin: f32 = 0.035,
     mirror: bool = true,
     shrink_on_zoom: bool = true,
+    rect: ?[4]f32 = null,
+    behind: bool = false,
 };
 
 pub const CursorStyle = enum {
@@ -321,6 +327,7 @@ const RawProject = struct {
         padding: ?f32 = null,
         radius: ?f32 = null,
         shadow: ?f32 = null,
+        rect: ?[4]f32 = null,
     } = null,
     clips: ?[]const struct {
         start_ms: f64,
@@ -337,6 +344,9 @@ const RawProject = struct {
         y: ?f32 = null,
         ease: ?[]const u8 = null,
         auto: ?bool = null,
+        screen_rect: ?[4]f32 = null,
+        cam_rect: ?[4]f32 = null,
+        cam_behind: ?bool = null,
     } = null,
     fx: ?[]const struct {
         type: []const u8,
@@ -359,6 +369,8 @@ const RawProject = struct {
         margin: ?f32 = null,
         mirror: ?bool = null,
         shrink_on_zoom: ?bool = null,
+        rect: ?[4]f32 = null,
+        behind: ?bool = null,
     } = null,
     cursor: ?struct {
         enabled: ?bool = null,
@@ -425,12 +437,23 @@ fn parseBackground(allocator: std.mem.Allocator, base_dir: ?[]const u8, raw: Raw
     return bg;
 }
 
+fn parseOptionalRect(maybe: ?[4]f32) ProjectError!?[4]f32 {
+    const r = maybe orelse return null;
+    return .{
+        try validateRange(r[0], -1.5, 1.5),
+        try validateRange(r[1], -1.5, 1.5),
+        try validateRange(r[2], 0.02, 4.0),
+        try validateRange(r[3], 0.02, 4.0),
+    };
+}
+
 fn parseFrame(raw: RawProject) ProjectError!FrameSpec {
     var frame = FrameSpec{};
     const f = raw.frame orelse return frame;
     if (f.padding) |v| frame.padding = try validateRange(v, 0.0, 0.4);
     if (f.radius) |v| frame.radius = try validateRange(v, 0.0, 128.0);
     if (f.shadow) |v| frame.shadow = try validateRange(v, 0.0, 1.0);
+    frame.rect = try parseOptionalRect(f.rect);
     return frame;
 }
 
@@ -448,6 +471,8 @@ fn parseCamera(raw: RawProject) ProjectError!CameraSpec {
     if (c_raw.margin) |v| cam.margin = try validateRange(v, 0.0, 0.2);
     if (c_raw.mirror) |v| cam.mirror = v;
     if (c_raw.shrink_on_zoom) |v| cam.shrink_on_zoom = v;
+    cam.rect = try parseOptionalRect(c_raw.rect);
+    if (c_raw.behind) |v| cam.behind = v;
     return cam;
 }
 
@@ -509,6 +534,9 @@ fn parseOneMotion(m: anytype) ProjectError!Motion {
         .y = try parseOptionalCoord(m.y),
         .ease = ease,
         .auto = m.auto orelse false,
+        .screen_rect = try parseOptionalRect(m.screen_rect),
+        .cam_rect = try parseOptionalRect(m.cam_rect),
+        .cam_behind = m.cam_behind,
     };
 }
 
@@ -638,6 +666,22 @@ fn writeOptionalF32(writer: anytype, maybe: ?f32) !void {
     }
 }
 
+fn writeOptionalRect(writer: anytype, maybe: ?[4]f32) !void {
+    if (maybe) |r| {
+        try writer.print("[{d:.4}, {d:.4}, {d:.4}, {d:.4}]", .{ r[0], r[1], r[2], r[3] });
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeOptionalBool(writer: anytype, maybe: ?bool) !void {
+    if (maybe) |v| {
+        try writer.print("{}", .{v});
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
 fn writeClipsJson(writer: anytype, clips: []const Clip) !void {
     try writer.writeAll("  \"clips\": [");
     for (clips, 0..) |cl, i| {
@@ -663,7 +707,13 @@ fn writeMotionsJson(writer: anytype, motions: []const Motion) !void {
         try writeOptionalF32(writer, m.x);
         try writer.writeAll(", \"y\": ");
         try writeOptionalF32(writer, m.y);
-        try writer.print(", \"ease\": \"{s}\", \"auto\": {}}}", .{ m.ease.toString(), m.auto });
+        try writer.print(", \"ease\": \"{s}\", \"auto\": {}, \"screen_rect\": ", .{ m.ease.toString(), m.auto });
+        try writeOptionalRect(writer, m.screen_rect);
+        try writer.writeAll(", \"cam_rect\": ");
+        try writeOptionalRect(writer, m.cam_rect);
+        try writer.writeAll(", \"cam_behind\": ");
+        try writeOptionalBool(writer, m.cam_behind);
+        try writer.writeByte('}');
     }
     if (motions.len > 0) try writer.writeAll("\n  ");
     try writer.writeAll("],\n");
@@ -710,14 +760,16 @@ fn writeProjectAppearanceJson(writer: anytype, proj: *const Project) !void {
     try writeOptionalJsonString(writer, proj.background.image);
     try writer.print(", \"blur_px\": {d:.2}}},\n", .{proj.background.blur_px});
     try writer.print(
-        "  \"frame\": {{\"padding\": {d:.4}, \"radius\": {d:.2}, \"shadow\": {d:.3}}},\n",
+        "  \"frame\": {{\"padding\": {d:.4}, \"radius\": {d:.2}, \"shadow\": {d:.3}, \"rect\": ",
         .{ proj.frame.padding, proj.frame.radius, proj.frame.shadow },
     );
+    try writeOptionalRect(writer, proj.frame.rect);
+    try writer.writeAll("},\n");
 }
 
 fn writeProjectControlsJson(writer: anytype, proj: *const Project) !void {
     try writer.print(
-        "  \"camera\": {{\"enabled\": {}, \"shape\": \"{s}\", \"pos\": {}, \"size\": {d:.4}, \"radius\": {d:.2}, \"margin\": {d:.4}, \"mirror\": {}, \"shrink_on_zoom\": {}}},\n",
+        "  \"camera\": {{\"enabled\": {}, \"shape\": \"{s}\", \"pos\": {}, \"size\": {d:.4}, \"radius\": {d:.2}, \"margin\": {d:.4}, \"mirror\": {}, \"shrink_on_zoom\": {}, \"rect\": ",
         .{
             proj.camera.enabled,
             proj.camera.shape.toString(),
@@ -729,6 +781,8 @@ fn writeProjectControlsJson(writer: anytype, proj: *const Project) !void {
             proj.camera.shrink_on_zoom,
         },
     );
+    try writeOptionalRect(writer, proj.camera.rect);
+    try writer.print(", \"behind\": {}}},\n", .{proj.camera.behind});
     try writer.print(
         "  \"cursor\": {{\"enabled\": {}, \"style\": \"{s}\", \"size\": {d:.3}, \"smooth_ms\": {d:.2}}},\n",
         .{ proj.cursor.enabled, proj.cursor.style.toString(), proj.cursor.size, proj.cursor.smooth_ms },
@@ -913,4 +967,37 @@ test "parseTrackJsonl extracts enter, move, and leave while ignoring meta/hotspo
     try std.testing.expectEqual(TrackEventKind.move, td.events[1].kind);
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), td.events[1].x, 1e-6);
     try std.testing.expectEqual(TrackEventKind.leave, td.events[2].kind);
+}
+
+test "freeform frame/camera/motion rects and Z-order round-trip cleanly" {
+    const json =
+        \\{
+        \\  "version": "wlrec.project/v1",
+        \\  "output": { "width": 1080, "height": 1920, "fps": 30 },
+        \\  "sources": { "screen": "a.mp4", "camera": "c.mp4" },
+        \\  "frame": { "padding": 0.04, "rect": [-0.1, 0.05, 1.2, 0.45] },
+        \\  "camera": { "enabled": true, "rect": [0.0, 0.48, 1.0, 0.52], "behind": true },
+        \\  "motions": [
+        \\    { "start_ms": 100, "end_ms": 500, "layout": "pip", "screen_rect": [0.05, 0.05, 0.9, 0.4], "cam_rect": [0.1, 0.5, 0.8, 0.45], "cam_behind": false }
+        \\  ]
+        \\}
+    ;
+    var proj = try parseProjectJson(std.testing.allocator, json, null);
+    defer proj.deinit();
+
+    try std.testing.expect(proj.frame.rect != null);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.1), proj.frame.rect.?[0], 1e-4);
+    try std.testing.expect(proj.camera.behind);
+    try std.testing.expect(proj.motions[0].cam_behind == false);
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeProjectJson(&out.writer, &proj);
+
+    var proj2 = try parseProjectJson(std.testing.allocator, out.written(), null);
+    defer proj2.deinit();
+    try std.testing.expectApproxEqAbs(proj.frame.rect.?[2], proj2.frame.rect.?[2], 1e-3);
+    try std.testing.expectApproxEqAbs(proj.camera.rect.?[3], proj2.camera.rect.?[3], 1e-3);
+    try std.testing.expect(proj2.camera.behind);
+    try std.testing.expectEqual(@as(?bool, false), proj2.motions[0].cam_behind);
 }
