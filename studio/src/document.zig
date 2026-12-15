@@ -195,19 +195,17 @@ pub const Document = struct {
         self: *Document,
         t_src_ms: f64,
         src_dur_ms: f64,
-        layout_kind: engine.project.LayoutKind,
         scale: f32,
         tilt_deg: f32,
         ease: engine.project.EaseKind,
     ) !usize {
-        const dur: f64 = 450.0;
-        const max_start = @max(0.0, src_dur_ms - dur);
+        const dur: f64 = 2000.0;
+        const max_start = @max(0.0, src_dur_ms - 400.0);
         const start = std.math.clamp(t_src_ms, 0.0, max_start);
-        const end = @min(@max(start + 120.0, src_dur_ms), start + dur);
+        const end = @min(@max(start + 400.0, src_dur_ms), start + dur);
         try self.motions.append(self.allocator, .{
             .start_ms = start,
             .end_ms = end,
-            .layout = layout_kind,
             .scale = scale,
             .tilt_deg = tilt_deg,
             .ease = ease,
@@ -361,7 +359,7 @@ test "Document edits clips, motions, FX, and HistoryStack undoes/redoes cleanly"
     try hist.push(&doc);
 
     // Add Motion & Callout FX
-    _ = try doc.addMotion(800.0, 4000.0, .pip, 1.85, -6.0, .spring);
+    _ = try doc.addMotion(800.0, 4000.0, 1.85, -6.0, .spring);
     const fx_idx = try doc.addFx(.callout, 1200.0, 4000.0);
     doc.fxTextSlot(fx_idx).?.set("Zero-Copy 零拷贝");
     doc.syncView();
@@ -381,7 +379,7 @@ test "Document edits clips, motions, FX, and HistoryStack undoes/redoes cleanly"
 
     // Auto motions + delete guard (never delete last clip)
     try doc.applyAutoMotions(&.{}, 4000.0);
-    try std.testing.expectEqual(@as(usize, 2), doc.proj.motions.len);
+    try std.testing.expectEqual(@as(usize, 1), doc.proj.motions.len);
     try std.testing.expect(doc.deleteClip(1));
     try std.testing.expect(!doc.deleteClip(0));
 }

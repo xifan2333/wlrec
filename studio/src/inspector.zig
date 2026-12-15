@@ -250,27 +250,22 @@ pub fn drawBgPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, st: *Inspe
     }
 
     // Frame card
-    widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = 166.0 }, theme.palette.border);
+    widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = 124.0 }, theme.palette.border);
     const ix = x + 12.0;
     const iw = w - 24.0;
     ui.text(ix, y + 12.0, 11, "框架", theme.palette.muted);
 
-    var b1: [16]u8 = undefined;
     var b2: [16]u8 = undefined;
     var b3: [16]u8 = undefined;
-    const pad_t = fmtBuf(&b1, "{d:.0}%", .{proj.frame.padding * 100.0});
-    if (widgets.sliderRow(ui, in, 104, .{ .x = ix, .y = y + 32.0, .w = iw, .h = 34.0 }, "边距", pad_t, &proj.frame.padding, 0.0, 0.20, theme.palette.fg)) {
-        res.mutated = true;
-    }
     const rad_t = fmtBuf(&b2, "{d:.0} px", .{proj.frame.radius});
-    if (widgets.sliderRow(ui, in, 105, .{ .x = ix, .y = y + 74.0, .w = iw, .h = 34.0 }, "圆角", rad_t, &proj.frame.radius, 0.0, 44.0, theme.palette.fg)) {
+    if (widgets.sliderRow(ui, in, 105, .{ .x = ix, .y = y + 32.0, .w = iw, .h = 34.0 }, "圆角", rad_t, &proj.frame.radius, 0.0, 44.0, theme.palette.fg)) {
         res.mutated = true;
     }
     const sh_t = fmtBuf(&b3, "{d:.0}%", .{proj.frame.shadow * 100.0});
-    if (widgets.sliderRow(ui, in, 106, .{ .x = ix, .y = y + 116.0, .w = iw, .h = 34.0 }, "投影", sh_t, &proj.frame.shadow, 0.0, 1.0, theme.palette.fg)) {
+    if (widgets.sliderRow(ui, in, 106, .{ .x = ix, .y = y + 74.0, .w = iw, .h = 34.0 }, "投影", sh_t, &proj.frame.shadow, 0.0, 1.0, theme.palette.fg)) {
         res.mutated = true;
     }
-    return (y + 166.0) - y0;
+    return (y + 124.0) - y0;
 }
 
 fn drawToggleCard(ui: *GpuUi, in: *const UiInput, x: f32, y: f32, w: f32, label: []const u8, checked: *bool, mutated: *bool) f32 {
@@ -279,59 +274,6 @@ fn drawToggleCard(ui: *GpuUi, in: *const UiInput, x: f32, y: f32, w: f32, label:
         mutated.* = true;
     }
     return 56.0;
-}
-
-fn drawCamPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
-    const ix = x + 12.0;
-    const iw = w - 24.0;
-    var y = y0 + drawToggleCard(ui, in, x, y0, w, "显示", &proj.camera.enabled, mutated);
-
-    widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = 68.0 }, theme.palette.border);
-    ui.text(ix, y + 10.0, 11, "形状", theme.palette.muted);
-    const shapes = [_][]const u8{ "圆形", "方形", "矩形" };
-    if (widgets.segmentedRow(ui, in, .{ .x = ix, .y = y + 28.0, .w = iw, .h = 30.0 }, &shapes, @backingInt(proj.camera.shape), false)) |picked| {
-        proj.camera.shape = @fromBackingInt(@intCast(picked));
-        mutated.* = true;
-    }
-    y += 80.0;
-
-    widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = 148.0 }, theme.palette.border);
-    ui.text(ix, y + 10.0, 11, "位置", theme.palette.muted);
-    const grid_w: f32 = 144.0;
-    const grid = Rect{ .x = x + (w - grid_w) * 0.5, .y = y + 28.0, .w = grid_w, .h = 108.0 };
-    if (widgets.posGrid3x3(ui, in, grid, &proj.camera.pos)) {
-        mutated.* = true;
-    }
-    y += 160.0;
-
-    const show_rad = proj.camera.shape != .circle;
-    const det_h: f32 = if (show_rad) 168.0 else 126.0;
-    widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = det_h }, theme.palette.border);
-    var cy = y + 12.0;
-
-    var b1: [16]u8 = undefined;
-    const sz_t = fmtBuf(&b1, "{d:.0}%", .{proj.camera.size * 100.0});
-    if (widgets.sliderRow(ui, in, 201, .{ .x = ix, .y = cy, .w = iw, .h = 34.0 }, "大小", sz_t, &proj.camera.size, 0.10, 0.40, theme.palette.fg)) {
-        mutated.* = true;
-    }
-    cy += 42.0;
-
-    if (show_rad) {
-        var b2: [16]u8 = undefined;
-        const r_t = fmtBuf(&b2, "{d:.0} px", .{proj.camera.radius});
-        if (widgets.sliderRow(ui, in, 202, .{ .x = ix, .y = cy, .w = iw, .h = 34.0 }, "圆角", r_t, &proj.camera.radius, 0.0, 90.0, theme.palette.fg)) {
-            mutated.* = true;
-        }
-        cy += 42.0;
-    }
-
-    if (widgets.switchRow(ui, in, .{ .x = ix, .y = cy, .w = iw, .h = 26.0 }, "镜像", &proj.camera.mirror)) {
-        mutated.* = true;
-    }
-    if (widgets.switchRow(ui, in, .{ .x = ix, .y = cy + 32.0, .w = iw, .h = 26.0 }, "缩放避让", &proj.camera.shrink_on_zoom)) {
-        mutated.* = true;
-    }
-    return (y + det_h) - y0;
 }
 
 pub fn drawCurPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Project, mutated: *bool) f32 {
@@ -402,6 +344,41 @@ pub fn drawAudPanel(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, proj: *Pr
     return 188.0;
 }
 
+fn applyMotionTemplate(m: *engine.project.Motion, tpl: usize, is_portrait: bool) void {
+    m.auto = false;
+    switch (tpl) {
+        0 => { // 默认画布
+            m.screen_rect = null;
+            m.cam_rect = null;
+            m.screen_alpha = null;
+            m.cam_alpha = null;
+        },
+        1 => { // 全屏人像
+            m.screen_rect = null;
+            m.cam_rect = .{ 0.04, 0.04, 0.92, 0.92 };
+            m.screen_alpha = 0.0;
+            m.cam_alpha = 1.0;
+        },
+        2 => { // 分屏（横屏左右 / 竖屏上下）
+            if (is_portrait) {
+                m.screen_rect = .{ 0.04, 0.04, 0.92, 0.36 };
+                m.cam_rect = .{ 0.04, 0.42, 0.92, 0.54 };
+            } else {
+                m.screen_rect = .{ 0.04, 0.14, 0.58, 0.72 };
+                m.cam_rect = .{ 0.64, 0.14, 0.32, 0.72 };
+            }
+            m.screen_alpha = 1.0;
+            m.cam_alpha = 1.0;
+        },
+        else => { // 纯屏（隐藏人像）
+            m.screen_rect = null;
+            m.cam_rect = null;
+            m.screen_alpha = 1.0;
+            m.cam_alpha = 0.0;
+        },
+    }
+}
+
 pub fn drawMotionCtxPanel(
     ui: *GpuUi,
     in: *UiInput,
@@ -409,35 +386,30 @@ pub fn drawMotionCtxPanel(
     y0: f32,
     w: f32,
     m: *engine.project.Motion,
+    is_portrait: bool,
     res: *InspectorResult,
 ) f32 {
     var y = y0;
     const ix = x + 12.0;
     const iw = w - 24.0;
 
-    // 1. Target layout card
+    // 1. One-click layout templates (populate freeform rects, still freely draggable)
     widgets.cardBox(ui, .{ .x = x, .y = y, .w = w, .h = 104.0 }, theme.palette.violet_border);
-    ui.text(ix, y + 10.0, 11, "布局", theme.palette.violet_text);
+    ui.text(ix, y + 10.0, 11, "排版模板", theme.palette.violet_text);
     if (m.auto) {
         const tag = Rect{ .x = ix + iw - 44.0, .y = y + 8.0, .w = 44.0, .h = 18.0 };
         ui.rect(tag, theme.palette.violet_soft, 4.0, theme.palette.transparent, 0.0, 0.0);
         ui.textCentered(tag, 10, "自动", theme.palette.violet_text);
     }
 
-    const layouts = [_]struct { kind: engine.project.LayoutKind, lbl: []const u8 }{
-        .{ .kind = .pip, .lbl = "画中画" },
-        .{ .kind = .fullcam, .lbl = "全屏" },
-        .{ .kind = .split, .lbl = "分屏" },
-        .{ .kind = .screen, .lbl = "纯屏" },
-    };
+    const tpl_labels = [_][]const u8{ "默认", "全屏人像", "分屏", "纯屏" };
     const bw = (iw - 6.0) * 0.5;
-    for (layouts, 0..) |item, i| {
+    for (tpl_labels, 0..) |lbl, i| {
         const col: f32 = @floatFromInt(i % 2);
         const row: f32 = @floatFromInt(i / 2);
         const br = Rect{ .x = ix + col * (bw + 6.0), .y = y + 30.0 + row * 34.0, .w = bw, .h = 28.0 };
-        if (widgets.button(ui, in, br, item.lbl, if (m.layout == item.kind) .violet else .default)) {
-            m.layout = item.kind;
-            m.auto = false;
+        if (widgets.button(ui, in, br, lbl, .default)) {
+            applyMotionTemplate(m, i, is_portrait);
             res.mutated = true;
         }
     }
@@ -679,11 +651,11 @@ pub fn drawInspector(
     const content_h: f32 = switch (st.selection) {
         .none => switch (st.active_tab) {
             .bg => drawBgPanel(ui, in, bx, by, bw, st, proj, &res),
-            .cam => drawCamPanel(ui, in, bx, by, bw, proj, &res.mutated),
+            .cam => 0.0,
             .cur => drawCurPanel(ui, in, bx, by, bw, proj, &res.mutated),
             .aud => drawAudPanel(ui, in, bx, by, bw, proj, &res.mutated),
         },
-        .motion => |idx| drawMotionCtxPanel(ui, in, bx, by, bw, &proj.motions[idx], &res),
+        .motion => |idx| drawMotionCtxPanel(ui, in, bx, by, bw, &proj.motions[idx], proj.output.height > proj.output.width, &res),
         .fx => |idx| drawFxCtxPanel(ui, in, bx, by, bw, st, &proj.fx[idx], fx_slot, &res),
         .clip => |idx| drawClipCtxPanel(ui, in, bx, by, bw, &proj.clips[idx], &res),
     };
@@ -701,7 +673,7 @@ test "drawInspector renders all 4 global tabs and 3 contextual selection panels 
         \\  "output": { "width": 1280, "height": 720, "fps": 30 },
         \\  "sources": { "screen": "a.mp4" },
         \\  "clips": [{ "start_ms": 0, "end_ms": 3000, "speed": 1.0 }],
-        \\  "motions": [{ "start_ms": 500, "end_ms": 950, "layout": "pip", "scale": 1.8, "auto": true }],
+        \\  "motions": [{ "start_ms": 500, "end_ms": 2000, "scale": 1.8, "auto": true }],
         \\  "fx": [{ "type": "callout", "start_ms": 1000, "end_ms": 2000, "x": 0.2, "y": 0.2, "w": 0.3, "h": 0.1, "text": "Hi" }]
         \\}
     ;

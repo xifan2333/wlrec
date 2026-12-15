@@ -20,9 +20,29 @@ pub const MenuKind = enum {
     clip,
     motion,
     fx,
+    track_clips,
+    track_motion,
+    track_fx,
     popover_bg,
     popover_cursor,
     popover_audio,
+};
+
+pub const MenuCommand = enum {
+    none,
+    split_at_menu,
+    trim_left_at_menu,
+    trim_right_at_menu,
+    add_motion_at_menu,
+    auto_motions,
+    add_fx_spotlight_at_menu,
+    add_fx_blur_at_menu,
+    add_fx_callout_at_menu,
+};
+
+pub const ContextMenuResult = struct {
+    insp: inspector.InspectorResult = .{},
+    cmd: MenuCommand = .none,
 };
 
 pub const ContextMenuState = struct {
@@ -30,6 +50,8 @@ pub const ContextMenuState = struct {
     anchor_x: f32 = 0.0,
     anchor_y: f32 = 0.0,
     target_idx: usize = 0,
+    target_out_ms: f64 = 0.0,
+    target_src_ms: f64 = 0.0,
     opened_this_frame: bool = false,
 
     pub fn isOpen(self: *const ContextMenuState) bool {
@@ -99,8 +121,11 @@ fn menuTitle(kind: MenuKind) []const u8 {
         .popover_cursor => "光标设置",
         .popover_audio => "音频混音",
         .clip => "片段操作",
-        .motion => "动作节点",
+        .motion => "动作区间",
         .fx => "效果区域",
+        .track_clips => "视频轨操作",
+        .track_motion => "动作轨操作",
+        .track_fx => "效果轨操作",
     };
 }
 
@@ -112,10 +137,10 @@ fn menuDimensions(kind: MenuKind, proj: *const Project) struct { w: f32, h: f32 
         .background, .popover_bg => .{
             .w = 296.0,
             .h = switch (proj.background.mode) {
-                .gradient => 568.0,
-                .solid => 488.0,
-                .image => 378.0,
-                .none => 264.0,
+                .gradient => 526.0,
+                .solid => 446.0,
+                .image => 336.0,
+                .none => 222.0,
             },
         },
         .popover_cursor => .{ .w = 270.0, .h = 246.0 },
@@ -123,6 +148,9 @@ fn menuDimensions(kind: MenuKind, proj: *const Project) struct { w: f32, h: f32 
         .clip => .{ .w = 266.0, .h = 192.0 },
         .motion => .{ .w = 276.0, .h = 468.0 },
         .fx => .{ .w = 270.0, .h = 244.0 },
+        .track_clips => .{ .w = 210.0, .h = 154.0 },
+        .track_motion => .{ .w = 216.0, .h = 120.0 },
+        .track_fx => .{ .w = 210.0, .h = 154.0 },
     };
 }
 
@@ -242,7 +270,7 @@ fn drawScreenMenuBody(ui: *GpuUi, in: *UiInput, x: f32, y0: f32, w: f32, st: *Co
     }
 }
 
-/// Render active right-click context menu or top-bar popover; returns whether it consumed input.
+/// Render active right-click context menu or floating-rail popover.
 pub fn drawContextMenu(
     ui: *GpuUi,
     in: *UiInput,
@@ -252,9 +280,9 @@ pub fn drawContextMenu(
     insp_st: *inspector.InspectorState,
     proj: *Project,
     fx_slot: ?*document.TextSlot,
-) inspector.InspectorResult {
-    var res = inspector.InspectorResult{};
-    if (st.kind == .none) return res;
+) ContextMenuResult {
+    var out = ContextMenuResult{};
+    if (st.kind == .none) return out;
 
     const dims = menuDimensions(st.kind, proj);
     const box = clampedBox(st.anchor_x, st.anchor_y, dims.w, dims.h, win_w, win_h);
@@ -264,7 +292,7 @@ pub fn drawContextMenu(
     st.opened_this_frame = false;
     if (!just_opened and (in.mouse_pressed or in.rmb_pressed) and !box.contains(in.mouse_x, in.mouse_y) and in.active_id == 0) {
         st.close();
-        return res;
+        return out;
     }
 
     // Elevated popover card
@@ -277,7 +305,7 @@ pub fn drawContextMenu(
     const close_btn = Rect{ .x = hdr.x + hdr.w - 30.0, .y = hdr.y + 5.0, .w = 24.0, .h = 24.0 };
     if (widgets.iconButton(ui, in, close_btn, icons.close, 13, .ghost)) {
         st.close();
-        return res;
+        return out;
     }
 
     const bx = box.x + 12.0;
@@ -286,26 +314,64 @@ pub fn drawContextMenu(
 
     switch (st.kind) {
         .none => {},
-        .camera => drawCameraMenuBody(ui, in, bx, by, bw, st, proj, &res),
-        .screen => drawScreenMenuBody(ui, in, bx, by, bw, st, proj, &res),
-        .background, .popover_bg => _ = inspector.drawBgPanel(ui, in, bx, by, bw, insp_st, proj, &res),
-        .popover_cursor => _ = inspector.drawCurPanel(ui, in, bx, by, bw, proj, &res.mutated),
-        .popover_audio => _ = inspector.drawAudPanel(ui, in, bx, by, bw, proj, &res.mutated),
+        .camera => drawCameraMenuBody(ui, in, bx, by, bw, st, proj, &out.insp),
+        .screen => drawScreenMenuBody(ui, in, bx, by, bw, st, proj, &out.insp),
+        .background, .popover_bg => _ = inspector.drawBgPanel(ui, in, bx, by, bw, insp_st, proj, &out.insp),
+        .popover_cursor => _ = inspector.drawCurPanel(ui, in, bx, by, bw, proj, &out.insp.mutated),
+        .popover_audio => _ = inspector.drawAudPanel(ui, in, bx, by, bw, proj, &out.insp.mutated),
         .clip => if (st.target_idx < proj.clips.len) {
-            _ = inspector.drawClipCtxPanel(ui, in, bx, by, bw, &proj.clips[st.target_idx], &res);
-            if (res.action != .none) st.close();
+            _ = inspector.drawClipCtxPanel(ui, in, bx, by, bw, &proj.clips[st.target_idx], &out.insp);
+            if (out.insp.action != .none) st.close();
         } else st.close(),
         .motion => if (st.target_idx < proj.motions.len) {
-            _ = inspector.drawMotionCtxPanel(ui, in, bx, by, bw, &proj.motions[st.target_idx], &res);
-            if (res.action != .none) st.close();
+            _ = inspector.drawMotionCtxPanel(ui, in, bx, by, bw, &proj.motions[st.target_idx], proj.output.height > proj.output.width, &out.insp);
+            if (out.insp.action != .none) st.close();
         } else st.close(),
         .fx => if (st.target_idx < proj.fx.len) {
-            _ = inspector.drawFxCtxPanel(ui, in, bx, by, bw, insp_st, &proj.fx[st.target_idx], fx_slot, &res);
-            if (res.action != .none) st.close();
+            _ = inspector.drawFxCtxPanel(ui, in, bx, by, bw, insp_st, &proj.fx[st.target_idx], fx_slot, &out.insp);
+            if (out.insp.action != .none) st.close();
         } else st.close(),
+        .track_clips => {
+            if (widgets.iconTextButton(ui, in, .{ .x = bx, .y = by, .w = bw, .h = 28.0 }, icons.scissors, theme.palette.sky, "在此处切分 (Ctrl+B)", .default)) {
+                out.cmd = .split_at_menu;
+                st.close();
+            }
+            if (widgets.button(ui, in, .{ .x = bx, .y = by + 34.0, .w = bw, .h = 28.0 }, "裁剪左侧 (Q)", .default)) {
+                out.cmd = .trim_left_at_menu;
+                st.close();
+            }
+            if (widgets.button(ui, in, .{ .x = bx, .y = by + 68.0, .w = bw, .h = 28.0 }, "裁剪右侧 (W)", .default)) {
+                out.cmd = .trim_right_at_menu;
+                st.close();
+            }
+        },
+        .track_motion => {
+            if (widgets.iconTextButton(ui, in, .{ .x = bx, .y = by, .w = bw, .h = 28.0 }, icons.motion, theme.palette.violet_text, "在此处添加动作区间", .violet)) {
+                out.cmd = .add_motion_at_menu;
+                st.close();
+            }
+            if (widgets.iconTextButton(ui, in, .{ .x = bx, .y = by + 34.0, .w = bw, .h = 28.0 }, icons.sparkles, theme.palette.amber, "自动生成点击缩放", .default)) {
+                out.cmd = .auto_motions;
+                st.close();
+            }
+        },
+        .track_fx => {
+            if (widgets.iconTextButton(ui, in, .{ .x = bx, .y = by, .w = bw, .h = 28.0 }, icons.spotlight, theme.palette.amber_text, "添加聚光灯", .default)) {
+                out.cmd = .add_fx_spotlight_at_menu;
+                st.close();
+            }
+            if (widgets.iconTextButton(ui, in, .{ .x = bx, .y = by + 34.0, .w = bw, .h = 28.0 }, icons.blur, theme.palette.amber_text, "添加隐私模糊", .default)) {
+                out.cmd = .add_fx_blur_at_menu;
+                st.close();
+            }
+            if (widgets.iconTextButton(ui, in, .{ .x = bx, .y = by + 68.0, .w = bw, .h = 28.0 }, icons.callout, theme.palette.amber_text, "添加文字标注", .default)) {
+                out.cmd = .add_fx_callout_at_menu;
+                st.close();
+            }
+        },
     }
 
-    return res;
+    return out;
 }
 
 test "context_menu opens camera menu, mutates Z-order, and dismisses on outside click" {

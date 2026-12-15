@@ -340,12 +340,11 @@ const Workstation = struct {
         }
     }
 
-    fn addMotionAt(self: *Workstation, at_ms: f64, snapback: bool) void {
-        const scale: f32 = if (snapback) 1.0 else 1.85;
-        const ease: engine.project.EaseKind = if (snapback) .smooth else .spring;
-        if (self.doc.addMotion(at_ms, self.screen.duration_ms, .pip, scale, 0.0, ease)) |idx| {
+    fn addMotionAt(self: *Workstation, at_ms: f64) void {
+        if (self.doc.addMotion(at_ms, self.screen.duration_ms, 1.85, 0.0, .spring)) |idx| {
             self.st.inspector.selection = .{ .motion = idx };
-            self.st.t_out_ms = @min(self.totalOutMs(), self.doc.proj.motions[idx].end_ms);
+            const mid = (self.doc.proj.motions[idx].start_ms + self.doc.proj.motions[idx].end_ms) * 0.5;
+            self.st.t_out_ms = engine.eval.mapSourceToOutputMs(self.doc.proj.clips, self.screen.duration_ms, mid);
             self.audio_player.reset(self.st.t_out_ms);
             self.commitHistory();
         } else |err| {
@@ -353,13 +352,17 @@ const Workstation = struct {
         }
     }
 
-    fn addFxKind(self: *Workstation, kind: engine.project.FxKind) void {
-        if (self.doc.addFx(kind, self.currentSrcMs(), self.screen.duration_ms)) |idx| {
+    fn addFxKindAt(self: *Workstation, kind: engine.project.FxKind, at_src_ms: f64) void {
+        if (self.doc.addFx(kind, at_src_ms, self.screen.duration_ms)) |idx| {
             self.st.inspector.selection = .{ .fx = idx };
             self.commitHistory();
         } else |err| {
             std.log.warn("wlrec-studio: addFx failed: {s}", .{@errorName(err)});
         }
+    }
+
+    fn addFxKind(self: *Workstation, kind: engine.project.FxKind) void {
+        self.addFxKindAt(kind, self.currentSrcMs());
     }
 
     fn applyAutoMotions(self: *Workstation) void {
@@ -411,7 +414,6 @@ const Workstation = struct {
                 self.st.timeline.zoom = 1.0;
                 self.st.timeline.scroll_x = 0.0;
             },
-            c.SDLK_R => self.addMotionAt(self.currentSrcMs(), true),
             c.SDLK_DELETE, c.SDLK_BACKSPACE => self.deleteSelected(),
             c.SDLK_ESCAPE => {
                 if (self.st.timeline.tool == .blade) {
@@ -440,9 +442,8 @@ const Workstation = struct {
             },
             .split_clip => self.splitAtPlayhead(),
             .split_clip_at => self.splitAtOutMs(self.st.timeline.blade_split_out_ms),
-            .add_motion => self.addMotionAt(self.currentSrcMs(), false),
-            .add_motion_at => self.addMotionAt(self.st.timeline.insert_ms, false),
-            .add_snapback => self.addMotionAt(self.currentSrcMs(), true),
+            .add_motion => self.addMotionAt(self.currentSrcMs()),
+            .add_motion_at => self.addMotionAt(self.st.timeline.insert_ms),
             .auto_motions => self.applyAutoMotions(),
             .add_fx_spotlight => self.addFxKind(.spotlight),
             .add_fx_blur => self.addFxKind(.blur),
@@ -526,6 +527,20 @@ const Workstation = struct {
             .motion => |idx| self.st.menu.openAt(.motion, bg_in.mouse_x, bg_in.mouse_y, idx),
             .fx => |idx| self.st.menu.openAt(.fx, bg_in.mouse_x, bg_in.mouse_y, idx),
         }
+        if (tl.track_menu != .none) {
+            const out_ms = if (tl.track_menu_out_ms > 0.0) tl.track_menu_out_ms else self.st.t_out_ms;
+            const src_ms = if (tl.track_menu_src_ms > 0.0) tl.track_menu_src_ms else self.currentSrcMs();
+            self.st.menu.target_out_ms = out_ms;
+            self.st.menu.target_src_ms = src_ms;
+            const mk: context_menu.MenuKind = switch (tl.track_menu) {
+                .none => .none,
+                .clips => .track_clips,
+                .motion => .track_motion,
+                .fx => .track_fx,
+                .audio => .popover_audio,
+            };
+            self.st.menu.openAt(mk, bg_in.mouse_x, bg_in.mouse_y, 0);
+        }
         self.dispatchTimelineAction(tl.action);
     }
 
@@ -596,10 +611,21 @@ const Workstation = struct {
         if (!self.exp_modal.open and self.st.menu.isOpen()) {
             const fx_slot = if (self.st.menu.kind == .fx) self.doc.fxTextSlot(self.st.menu.target_idx) else null;
             const mres = context_menu.drawContextMenu(ui, in, win_w, win_h, &self.st.menu, &self.st.inspector, &self.doc.proj, fx_slot);
-            if (mres.mutated) self.pending_history = true;
-            if (mres.action == .delete_selected) self.deleteSelected();
-            if (mres.action == .split_clip) self.splitAtPlayhead();
-            if (mres.action == .pick_bg_image) self.openBgImagePicker(window);
+            if (mres.insp.mutated) self.pending_history = true;
+            if (mres.insp.action == .delete_selected) self.deleteSelected();
+            if (mres.insp.action == .split_clip) self.splitAtPlayhead();
+            if (mres.insp.action == .pick_bg_image) self.openBgImagePicker(window);
+            switch (mres.cmd) {
+                .none => {},
+                .split_at_menu => self.splitAtOutMs(self.st.menu.target_out_ms),
+                .trim_left_at_menu => self.trimLeftAtPlayhead(),
+                .trim_right_at_menu => self.trimRightAtPlayhead(),
+                .add_motion_at_menu => self.addMotionAt(self.st.menu.target_src_ms),
+                .auto_motions => self.applyAutoMotions(),
+                .add_fx_spotlight_at_menu => self.addFxKindAt(.spotlight, self.st.menu.target_src_ms),
+                .add_fx_blur_at_menu => self.addFxKindAt(.blur, self.st.menu.target_src_ms),
+                .add_fx_callout_at_menu => self.addFxKindAt(.callout, self.st.menu.target_src_ms),
+            }
         }
         if (self.pending_history and !in.mouse_down and in.active_id == 0) self.commitHistory();
 
