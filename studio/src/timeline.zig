@@ -26,10 +26,16 @@ pub const DragMode = enum {
     fx_r,
 };
 
+pub const ToolMode = enum {
+    select,
+    blade,
+};
+
 pub const TimelineAction = enum {
     none,
     materialize_clip,
     split_clip,
+    split_clip_at,
     add_motion,
     add_motion_at,
     add_snapback,
@@ -40,6 +46,7 @@ pub const TimelineAction = enum {
 };
 
 pub const TimelineState = struct {
+    tool: ToolMode = .select,
     zoom: f32 = 1.0,
     scroll_x: f32 = 0.0,
     snap_enabled: bool = true,
@@ -50,6 +57,7 @@ pub const TimelineState = struct {
     drag_orig_start: f64 = 0.0,
     drag_orig_end: f64 = 0.0,
     insert_ms: f64 = 0.0,
+    blade_split_out_ms: f64 = 0.0,
 };
 
 pub const TimelineResult = struct {
@@ -123,6 +131,18 @@ fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState, res: *Tim
     var x = tb.x + 12.0;
     const by = tb.y + 6.0;
     const bh: f32 = 24.0;
+
+    // CapCut-style Select (A) vs Blade (B) tool switcher
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.cursor, theme.palette.fg, "拖拽", if (st.tool == .select) .selected else .ghost)) {
+        st.tool = .select;
+    }
+    x += 64.0;
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.rose, "剪辑", if (st.tool == .blade) .danger else .ghost)) {
+        st.tool = .blade;
+    }
+    x += 66.0;
+    ui.rect(.{ .x = x, .y = by + 4.0, .w = 1.0, .h = bh - 8.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
+    x += 8.0;
 
     if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.sky, "切分", .default)) res.action = .split_clip;
     x += 68.0;
@@ -339,6 +359,17 @@ fn drawClipsLane(
     total_out_ms: f64,
     res: *TimelineResult,
 ) void {
+    // Blade mode: hover cut-preview line + click-anywhere split on clip lane
+    if (st.tool == .blade and in.isHovered(lane)) {
+        ui.rect(.{ .x = in.mouse_x - 0.75, .y = lane.y, .w = 1.5, .h = lane.h }, theme.palette.rose, 0.0, theme.palette.transparent, 0.0, 0.0);
+        ui.rect(.{ .x = in.mouse_x - 3.5, .y = lane.y - 1.0, .w = 7.0, .h = 7.0 }, theme.palette.rose, 3.5, theme.palette.bg, 1.0, 0.0);
+        if (in.clicked(lane)) {
+            st.blade_split_out_ms = xToMs(lane, st.zoom, st.scroll_x, in.mouse_x, total_out_ms);
+            res.action = .split_clip_at;
+            return;
+        }
+    }
+
     if (proj.clips.len == 0) {
         const full = lane.inset(2.0, 4.0);
         ui.drawFilmstrip(full, 0.0, 1.0, 0.35);

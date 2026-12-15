@@ -142,6 +142,48 @@ pub const Document = struct {
         return null;
     }
 
+    pub fn trimClipLeftAt(self: *Document, t_out_ms: f64, src_dur_ms: f64) !?f64 {
+        if (src_dur_ms < 400.0) return null;
+        if (self.clips.items.len == 0) {
+            try self.clips.append(self.allocator, .{ .start_ms = 0.0, .end_ms = src_dur_ms, .speed = 1.0 });
+        }
+        self.syncView();
+        const t_src = engine.eval.mapOutputToSourceMs(self.clips.items, src_dur_ms, t_out_ms) orelse return null;
+        var acc: f64 = 0.0;
+        for (self.clips.items) |*cl| {
+            const out_len = @max(0.0, cl.end_ms - cl.start_ms) / @max(0.5, @as(f64, cl.speed));
+            if (t_src > cl.start_ms + 150.0 and t_src < cl.end_ms - 150.0) {
+                cl.start_ms = t_src;
+                self.syncView();
+                return acc;
+            }
+            acc += out_len;
+        }
+        return null;
+    }
+
+    pub fn trimClipRightAt(self: *Document, t_out_ms: f64, src_dur_ms: f64) !?f64 {
+        if (src_dur_ms < 400.0) return null;
+        if (self.clips.items.len == 0) {
+            try self.clips.append(self.allocator, .{ .start_ms = 0.0, .end_ms = src_dur_ms, .speed = 1.0 });
+        }
+        self.syncView();
+        const t_src = engine.eval.mapOutputToSourceMs(self.clips.items, src_dur_ms, t_out_ms) orelse return null;
+        var acc: f64 = 0.0;
+        for (self.clips.items) |*cl| {
+            const speed = @max(0.5, @as(f64, cl.speed));
+            const out_len = @max(0.0, cl.end_ms - cl.start_ms) / speed;
+            if (t_src > cl.start_ms + 150.0 and t_src < cl.end_ms - 150.0) {
+                cl.end_ms = t_src;
+                const new_len = (cl.end_ms - cl.start_ms) / speed;
+                self.syncView();
+                return acc + new_len;
+            }
+            acc += out_len;
+        }
+        return null;
+    }
+
     pub fn deleteClip(self: *Document, idx: usize) bool {
         if (self.clips.items.len <= 1 or idx >= self.clips.items.len) return false;
         _ = self.clips.orderedRemove(idx);
@@ -306,6 +348,15 @@ test "Document edits clips, motions, FX, and HistoryStack undoes/redoes cleanly"
     // Split implicit full clip at 1500ms -> 2 clips
     const split_idx = (try doc.splitClipAt(1500.0, 4000.0)).?;
     try std.testing.expectEqual(@as(usize, 1), split_idx);
+
+    // CapCut Q/W ripple trims on clips
+    const q_pos = (try doc.trimClipLeftAt(500.0, 4000.0)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), q_pos, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f64, 500.0), doc.proj.clips[0].start_ms, 1e-4);
+
+    const w_pos = (try doc.trimClipRightAt(2000.0, 4000.0)).?;
+    try std.testing.expect(w_pos > 1000.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 2500.0), doc.proj.clips[1].end_ms, 1e-4);
     try std.testing.expectEqual(@as(usize, 2), doc.proj.clips.len);
     try hist.push(&doc);
 
