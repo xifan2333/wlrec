@@ -169,6 +169,52 @@ pub const FxKind = enum {
     }
 };
 
+pub const CalloutBgStyle = enum(u8) {
+    dark = 0,
+    light = 1,
+    none = 2,
+
+    pub fn parse(raw: []const u8) ProjectError!CalloutBgStyle {
+        const map = std.StaticStringMap(CalloutBgStyle).initComptime(.{
+            .{ "dark", .dark },
+            .{ "light", .light },
+            .{ "none", .none },
+        });
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: CalloutBgStyle) []const u8 {
+        return switch (self) {
+            .dark => "dark",
+            .light => "light",
+            .none => "none",
+        };
+    }
+};
+
+pub const FontFamily = enum(u8) {
+    sans = 0,
+    mono = 1,
+    serif = 2,
+
+    pub fn parse(raw: []const u8) ProjectError!FontFamily {
+        const map = std.StaticStringMap(FontFamily).initComptime(.{
+            .{ "sans", .sans },
+            .{ "mono", .mono },
+            .{ "serif", .serif },
+        });
+        return map.get(raw) orelse ProjectError.InvalidEnum;
+    }
+
+    pub fn toString(self: FontFamily) []const u8 {
+        return switch (self) {
+            .sans => "sans",
+            .mono => "mono",
+            .serif => "serif",
+        };
+    }
+};
+
 pub const FxItem = struct {
     kind: FxKind,
     start_ms: f64,
@@ -180,6 +226,10 @@ pub const FxItem = struct {
     strength: f32 = 0.75,
     fade_ms: f64 = 60.0,
     text: []const u8 = "",
+    font_size: f32 = 32.0,
+    text_color: RgbColor = .{ .r = 0.98, .g = 0.98, .b = 0.98 },
+    bg_style: CalloutBgStyle = .dark,
+    font_family: FontFamily = .sans,
 };
 
 pub const CameraShape = enum {
@@ -331,6 +381,10 @@ const RawProject = struct {
         strength: ?f32 = null,
         fade_ms: ?f64 = null,
         text: ?[]const u8 = null,
+        font_size: ?f32 = null,
+        text_color: ?[]const u8 = null,
+        bg_style: ?[]const u8 = null,
+        font_family: ?[]const u8 = null,
     } = null,
     camera: ?struct {
         enabled: ?bool = null,
@@ -521,7 +575,7 @@ fn parseOneFx(allocator: std.mem.Allocator, f: anytype) ProjectError!FxItem {
     const h = try validatePositiveUnit(f.h);
     const raw_text = f.text orelse "";
     if (raw_text.len > 256) return ProjectError.InvalidFx;
-    const fade_ms = if (f.fade_ms) |fd| try validateRangeF64(fd, 0.0, 2000.0) else 200.0;
+    const fade_ms = if (f.fade_ms) |fd| try validateRangeF64(fd, 0.0, 2000.0) else 60.0;
     const text = allocator.dupe(u8, raw_text) catch return ProjectError.OutOfMemory;
     return .{
         .kind = try FxKind.parse(f.type),
@@ -534,6 +588,10 @@ fn parseOneFx(allocator: std.mem.Allocator, f: anytype) ProjectError!FxItem {
         .strength = try validateOptRange(f.strength, 0.0, 1.0, 0.75),
         .fade_ms = fade_ms,
         .text = text,
+        .font_size = try validateOptRange(f.font_size, 12.0, 120.0, 32.0),
+        .text_color = if (f.text_color) |hex| try RgbColor.parseHex(hex) else .{ .r = 0.98, .g = 0.98, .b = 0.98 },
+        .bg_style = if (f.bg_style) |s| try CalloutBgStyle.parse(s) else .dark,
+        .font_family = if (f.font_family) |s| try FontFamily.parse(s) else .sans,
     };
 }
 
@@ -693,7 +751,13 @@ fn writeFxJson(writer: anytype, fx: []const FxItem) !void {
             .{ f.kind.toString(), f.start_ms, f.end_ms, f.x, f.y, f.w, f.h, f.strength, f.fade_ms },
         );
         try writeJsonString(writer, f.text);
-        try writer.writeByte('}');
+        const tc = f.text_color.toHex();
+        try writer.print(", \"font_size\": {d:.1}, \"text_color\": \"{s}\", \"bg_style\": \"{s}\", \"font_family\": \"{s}\"}}", .{
+            f.font_size,
+            tc,
+            f.bg_style.toString(),
+            f.font_family.toString(),
+        });
     }
     if (fx.len > 0) try writer.writeAll("\n  ");
     try writer.writeAll("],\n");
