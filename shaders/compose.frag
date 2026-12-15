@@ -22,10 +22,12 @@ uniform float u_bg_blur;     // background image blur radius in px [0..64]
 
 uniform vec4 u_screen_rect;  // (x, y, w, h) normalized [0..1], top-left origin
 uniform vec4 u_screen_style; // (radius_px, shadow [0..1], alpha [0..1], tilt_rad)
+uniform float u_screen_aspect; // source screen aspect w/h for cover-fit crop
 uniform vec3 u_zoom;         // (scale >= 1.0, focus_x [0..1], focus_y [0..1])
 
 uniform vec4 u_cam_rect;     // (x, y, w, h) normalized [0..1]; w <= 0 disables
 uniform vec4 u_cam_style;    // (radius_px, alpha [0..1], mirror 0/1, cam_aspect w/h)
+uniform int u_cam_behind;    // 0 = camera above screen, 1 = camera behind screen
 
 uniform vec4 u_cursor;       // (x, y) in screen [0..1], scale_mult (<= 0 disables), style (0=arrow, 1=dot)
 
@@ -170,7 +172,8 @@ vec3 sampleBlurredScreen(vec2 sample_uv, float strength) {
 }
 
 vec3 sampleScreenWithFx(vec2 p_card, vec2 scr_size) {
-    vec2 local_uv = p_card / max(scr_size, vec2(1.0));
+    vec2 raw_local_uv = p_card / max(scr_size, vec2(1.0));
+    vec2 local_uv = coverUv(raw_local_uv, scr_size.x / max(scr_size.y, 1.0), u_screen_aspect);
     float z = max(u_zoom.x, 1.0);
     vec2 half_span = vec2(0.5 / z);
     vec2 focus = clamp(u_zoom.yz, half_span, 1.0 - half_span);
@@ -229,48 +232,59 @@ vec2 applyInverseTilt(vec2 rel, vec2 scr_size, float tilt_rad) {
     return vec2(rx, rel.y / max(persp, 0.65));
 }
 
+vec3 compositeScreenLayer(vec3 col, vec2 px) {
+    float scr_alpha = u_screen_style.z;
+    if (u_screen_rect.z <= 0.0 || u_screen_rect.w <= 0.0 || scr_alpha <= 0.005) return col;
+    vec2 scr_pos = u_screen_rect.xy * u_resolution;
+    vec2 scr_size = u_screen_rect.zw * u_resolution;
+    vec2 scr_half = scr_size * 0.5;
+    vec2 scr_center = scr_pos + scr_half;
+    vec2 p_rel = applyInverseTilt(px - scr_center, scr_size, u_screen_style.w);
+    float r_scr = clamp(u_screen_style.x, 0.0, min(scr_half.x, scr_half.y));
+    float d_scr = sdRoundBox(p_rel, scr_half, r_scr);
+
+    col = applyDropShadow(col, p_rel, scr_half, r_scr, 14.0, 0.045, 0.45, scr_alpha);
+    if (d_scr < 0.75) {
+        vec3 scr_col = sampleScreenWithFx(p_rel + scr_half, scr_size);
+        col = compositeRoundedCard(col, scr_col, d_scr, 0.14, scr_alpha);
+    }
+    return col;
+}
+
+vec3 compositeCameraLayer(vec3 col, vec2 px) {
+    float cam_alpha = u_cam_style.y;
+    if (u_cam_rect.z <= 0.0 || u_cam_rect.w <= 0.0 || cam_alpha <= 0.005) return col;
+    vec2 cam_pos = u_cam_rect.xy * u_resolution;
+    vec2 cam_size = u_cam_rect.zw * u_resolution;
+    vec2 cam_half = cam_size * 0.5;
+    vec2 cam_center = cam_pos + cam_half;
+    vec2 c_rel = px - cam_center;
+    float r_cam = clamp(u_cam_style.x, 0.0, min(cam_half.x, cam_half.y));
+    float d_cam = sdRoundBox(c_rel, cam_half, r_cam);
+
+    col = applyDropShadow(col, c_rel, cam_half, r_cam, 8.0, 0.07, 0.35, cam_alpha);
+    if (d_cam < 0.75) {
+        vec2 raw_uv = clamp((px - cam_pos) / max(cam_size, vec2(1.0)), vec2(0.0), vec2(1.0));
+        if (u_cam_style.z > 0.5) raw_uv.x = 1.0 - raw_uv.x;
+        vec2 cam_uv = coverUv(raw_uv, cam_size.x / max(cam_size.y, 1.0), u_cam_style.w);
+        col = compositeRoundedCard(col, texture(u_cam_tex, cam_uv).rgb, d_cam, 0.20, cam_alpha);
+    }
+    return col;
+}
+
 void main() {
     vec2 px = v_uv * u_resolution;
 
     // 1. Background
     vec3 col = sampleBackground(v_uv);
 
-    // 2. Display card (3D tilt + drop shadow + rounded screen + zoom + FX + cursor)
-    float scr_alpha = u_screen_style.z;
-    if (u_screen_rect.z > 0.0 && u_screen_rect.w > 0.0 && scr_alpha > 0.005) {
-        vec2 scr_pos = u_screen_rect.xy * u_resolution;
-        vec2 scr_size = u_screen_rect.zw * u_resolution;
-        vec2 scr_half = scr_size * 0.5;
-        vec2 scr_center = scr_pos + scr_half;
-        vec2 p_rel = applyInverseTilt(px - scr_center, scr_size, u_screen_style.w);
-        float r_scr = clamp(u_screen_style.x, 0.0, min(scr_half.x, scr_half.y));
-        float d_scr = sdRoundBox(p_rel, scr_half, r_scr);
-
-        col = applyDropShadow(col, p_rel, scr_half, r_scr, 14.0, 0.045, 0.45, scr_alpha);
-        if (d_scr < 0.75) {
-            vec3 scr_col = sampleScreenWithFx(p_rel + scr_half, scr_size);
-            col = compositeRoundedCard(col, scr_col, d_scr, 0.14, scr_alpha);
-        }
-    }
-
-    // 3. Camera layer (PiP / Split / FullCam with cover-fit crop & optional horizontal mirror)
-    float cam_alpha = u_cam_style.y;
-    if (u_cam_rect.z > 0.0 && u_cam_rect.w > 0.0 && cam_alpha > 0.005) {
-        vec2 cam_pos = u_cam_rect.xy * u_resolution;
-        vec2 cam_size = u_cam_rect.zw * u_resolution;
-        vec2 cam_half = cam_size * 0.5;
-        vec2 cam_center = cam_pos + cam_half;
-        vec2 c_rel = px - cam_center;
-        float r_cam = clamp(u_cam_style.x, 0.0, min(cam_half.x, cam_half.y));
-        float d_cam = sdRoundBox(c_rel, cam_half, r_cam);
-
-        col = applyDropShadow(col, c_rel, cam_half, r_cam, 8.0, 0.07, 0.35, cam_alpha);
-        if (d_cam < 0.75) {
-            vec2 raw_uv = clamp((px - cam_pos) / max(cam_size, vec2(1.0)), vec2(0.0), vec2(1.0));
-            if (u_cam_style.z > 0.5) raw_uv.x = 1.0 - raw_uv.x;
-            vec2 cam_uv = coverUv(raw_uv, cam_size.x / max(cam_size.y, 1.0), u_cam_style.w);
-            col = compositeRoundedCard(col, texture(u_cam_tex, cam_uv).rgb, d_cam, 0.20, cam_alpha);
-        }
+    // 2 & 3. Screen & Camera layers in configurable Z-order
+    if (u_cam_behind != 0) {
+        col = compositeCameraLayer(col, px);
+        col = compositeScreenLayer(col, px);
+    } else {
+        col = compositeScreenLayer(col, px);
+        col = compositeCameraLayer(col, px);
     }
 
     // 4. Callout text pill overlay (pre-rasterized RGBA via FreeType)
