@@ -364,8 +364,8 @@ pub fn evalActiveFx(fx_list: []const project.FxItem, t_src_ms: f64, out: *FrameU
                     .text = item.text,
                     .font_size = item.font_size,
                     .text_color = .{ item.text_color.r, item.text_color.g, item.text_color.b },
-                    .bg_style = @intFromEnum(item.bg_style),
-                    .font_family = @intFromEnum(item.font_family),
+                    .bg_style = @backingInt(item.bg_style),
+                    .font_family = @backingInt(item.font_family),
                 };
                 out.callout_count += 1;
             },

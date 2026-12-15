@@ -522,15 +522,15 @@ fn drawCalloutStyleControls(
     cy.* += 40.0;
 
     const fam_opts = [_][]const u8{ "无衬线", "等宽", "衬线" };
-    if (widgets.segmentedRow(ui, in, .{ .x = ix, .y = cy.*, .w = iw, .h = 26.0 }, &fam_opts, @intFromEnum(f.font_family), false)) |picked| {
-        f.font_family = @enumFromInt(@as(u8, @intCast(picked)));
+    if (widgets.segmentedRow(ui, in, .{ .x = ix, .y = cy.*, .w = iw, .h = 26.0 }, &fam_opts, @backingInt(f.font_family), false)) |picked| {
+        f.font_family = @fromBackingInt(@intCast(@as(u8, @intCast(picked))));
         res.mutated = true;
     }
     cy.* += 34.0;
 
     const bg_opts = [_][]const u8{ "深色底", "浅色底", "无底" };
-    if (widgets.segmentedRow(ui, in, .{ .x = ix, .y = cy.*, .w = iw, .h = 26.0 }, &bg_opts, @intFromEnum(f.bg_style), false)) |picked| {
-        f.bg_style = @enumFromInt(@as(u8, @intCast(picked)));
+    if (widgets.segmentedRow(ui, in, .{ .x = ix, .y = cy.*, .w = iw, .h = 26.0 }, &bg_opts, @backingInt(f.bg_style), false)) |picked| {
+        f.bg_style = @fromBackingInt(@intCast(@as(u8, @intCast(picked))));
         res.mutated = true;
     }
     cy.* += 34.0;
