@@ -18,9 +18,6 @@ const Project = engine.project.Project;
 pub const TopBarAction = enum {
     none,
     aspect_changed,
-    toggle_bg,
-    toggle_cursor,
-    toggle_audio,
     undo,
     redo,
     save,
@@ -98,15 +95,6 @@ pub fn drawTopBar(
         st.dirty = true;
         action = .aspect_changed;
     }
-
-    // On-demand global popovers (Background / Cursor / Audio)
-    const pop_x = aspect_r.x + aspect_r.w + 14.0;
-    const bg_btn = Rect{ .x = pop_x, .y = 8.0, .w = 48.0, .h = 28.0 };
-    const cur_btn = Rect{ .x = pop_x + 52.0, .y = 8.0, .w = 48.0, .h = 28.0 };
-    const aud_btn = Rect{ .x = pop_x + 104.0, .y = 8.0, .w = 48.0, .h = 28.0 };
-    if (widgets.button(ui, in, bg_btn, "背景", if (st.menu.kind == .popover_bg) .selected else .ghost)) action = .toggle_bg;
-    if (widgets.button(ui, in, cur_btn, "光标", if (st.menu.kind == .popover_cursor) .selected else .ghost)) action = .toggle_cursor;
-    if (widgets.button(ui, in, aud_btn, "音频", if (st.menu.kind == .popover_audio) .selected else .ghost)) action = .toggle_audio;
 
     // Right actions: Undo/Redo + Save + Export
     const exp_r = Rect{ .x = bar.w - 82.0, .y = 8.0, .w = 68.0, .h = 28.0 };

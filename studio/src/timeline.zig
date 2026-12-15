@@ -26,10 +26,16 @@ pub const DragMode = enum {
     fx_r,
 };
 
+pub const ToolMode = enum {
+    select,
+    blade,
+};
+
 pub const TimelineAction = enum {
     none,
     materialize_clip,
     split_clip,
+    split_clip_at,
     add_motion,
     add_motion_at,
     add_snapback,
@@ -40,6 +46,7 @@ pub const TimelineAction = enum {
 };
 
 pub const TimelineState = struct {
+    tool: ToolMode = .select,
     zoom: f32 = 1.0,
     scroll_x: f32 = 0.0,
     snap_enabled: bool = true,
@@ -50,6 +57,7 @@ pub const TimelineState = struct {
     drag_orig_start: f64 = 0.0,
     drag_orig_end: f64 = 0.0,
     insert_ms: f64 = 0.0,
+    blade_split_out_ms: f64 = 0.0,
 };
 
 pub const TimelineResult = struct {
@@ -123,6 +131,18 @@ fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState, res: *Tim
     var x = tb.x + 12.0;
     const by = tb.y + 6.0;
     const bh: f32 = 24.0;
+
+    // CapCut-style Select (A) vs Blade (B) tool switcher
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.cursor, theme.palette.fg, "拖拽", if (st.tool == .select) .selected else .ghost)) {
+        st.tool = .select;
+    }
+    x += 64.0;
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.rose, "剪辑", if (st.tool == .blade) .danger else .ghost)) {
+        st.tool = .blade;
+    }
+    x += 66.0;
+    ui.rect(.{ .x = x, .y = by + 4.0, .w = 1.0, .h = bh - 8.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
+    x += 8.0;
 
     if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.sky, "切分", .default)) res.action = .split_clip;
     x += 68.0;
@@ -339,6 +359,17 @@ fn drawClipsLane(
     total_out_ms: f64,
     res: *TimelineResult,
 ) void {
+    // Blade mode: hover cut-preview line + click-anywhere split on clip lane
+    if (st.tool == .blade and in.isHovered(lane)) {
+        ui.rect(.{ .x = in.mouse_x - 0.75, .y = lane.y, .w = 1.5, .h = lane.h }, theme.palette.rose, 0.0, theme.palette.transparent, 0.0, 0.0);
+        ui.rect(.{ .x = in.mouse_x - 3.5, .y = lane.y - 1.0, .w = 7.0, .h = 7.0 }, theme.palette.rose, 3.5, theme.palette.bg, 1.0, 0.0);
+        if (in.clicked(lane)) {
+            st.blade_split_out_ms = xToMs(lane, st.zoom, st.scroll_x, in.mouse_x, total_out_ms);
+            res.action = .split_clip_at;
+            return;
+        }
+    }
+
     if (proj.clips.len == 0) {
         const full = lane.inset(2.0, 4.0);
         ui.drawFilmstrip(full, 0.0, 1.0, 0.35);
@@ -398,8 +429,10 @@ fn drawMotionLane(
 ) void {
     var hit_any = false;
     for (proj.motions, 0..) |m, idx| {
-        const sx = msToX(lane, st.zoom, st.scroll_x, m.start_ms, src_dur_ms);
-        const ex = msToX(lane, st.zoom, st.scroll_x, m.end_ms, src_dur_ms);
+        const out_s = engine.eval.mapSourceToOutputMs(proj.clips, src_dur_ms, m.start_ms);
+        const out_e = engine.eval.mapSourceToOutputMs(proj.clips, src_dur_ms, m.end_ms);
+        const sx = msToX(lane, st.zoom, st.scroll_x, out_s, total_out_ms);
+        const ex = msToX(lane, st.zoom, st.scroll_x, out_e, total_out_ms);
         const r = Rect{ .x = sx, .y = lane.y + 6.0, .w = @max(62.0, ex - sx), .h = @max(10.0, lane.h - 12.0) };
         const is_sel = isSelected(sel.*, .{ .motion = idx });
         const glow: f32 = if (is_sel) 8.0 else 0.0;
@@ -412,20 +445,21 @@ fn drawMotionLane(
         if (in.clicked(r)) {
             hit_any = true;
             sel.* = .{ .motion = idx };
-            t_out_ms.* = @min(total_out_ms, m.end_ms);
+            t_out_ms.* = @min(total_out_ms, out_e);
             res.sought = true;
             const mode: DragMode = if (in.mouse_x <= r.x + 14.0) .motion_l else if (in.mouse_x >= r.x + r.w - 14.0) .motion_r else .motion_move;
             startSegmentDrag(in, st, mode, idx, m.start_ms, m.end_ms);
         } else if (in.rightClicked(r)) {
             hit_any = true;
             sel.* = .{ .motion = idx };
-            t_out_ms.* = @min(total_out_ms, m.end_ms);
+            t_out_ms.* = @min(total_out_ms, out_e);
             res.sought = true;
             res.right_clicked = .{ .motion = idx };
         }
     }
     if (!hit_any and in.clicked(lane)) {
-        st.insert_ms = xToMs(lane, st.zoom, st.scroll_x, in.mouse_x, src_dur_ms);
+        const click_out = xToMs(lane, st.zoom, st.scroll_x, in.mouse_x, total_out_ms);
+        st.insert_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, click_out) orelse click_out;
         res.action = .add_motion_at;
     }
 }
@@ -438,12 +472,15 @@ fn drawFxLane(
     sel: *inspector.Selection,
     proj: *const Project,
     src_dur_ms: f64,
+    total_out_ms: f64,
     res: *TimelineResult,
 ) void {
     var hit_any = false;
     for (proj.fx, 0..) |f, idx| {
-        const sx = msToX(lane, st.zoom, st.scroll_x, f.start_ms, src_dur_ms);
-        const ex = msToX(lane, st.zoom, st.scroll_x, f.end_ms, src_dur_ms);
+        const out_s = engine.eval.mapSourceToOutputMs(proj.clips, src_dur_ms, f.start_ms);
+        const out_e = engine.eval.mapSourceToOutputMs(proj.clips, src_dur_ms, f.end_ms);
+        const sx = msToX(lane, st.zoom, st.scroll_x, out_s, total_out_ms);
+        const ex = msToX(lane, st.zoom, st.scroll_x, out_e, total_out_ms);
         const r = Rect{ .x = sx, .y = lane.y + 4.0, .w = @max(44.0, ex - sx), .h = @max(8.0, lane.h - 8.0) };
         const is_sel = isSelected(sel.*, .{ .fx = idx });
         ui.rect(r, pickColor(is_sel, theme.hex("f59e0b", 0.36), theme.palette.amber_soft), 6.0, pickColor(is_sel, theme.palette.fg, theme.palette.amber_border), 1.0, 0.0);
@@ -529,7 +566,7 @@ pub fn drawTimeline(
 
     drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
     drawMotionLane(ui, in, tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);
-    drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms, &res);
+    drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms, total_out_ms, &res);
     drawWaveformLane(ui, tl.lane_audio, st, proj.audio, audio_cache);
 
     const ph_x = msToX(tl.tracks_area, st.zoom, st.scroll_x, t_out_ms.*, total_out_ms);

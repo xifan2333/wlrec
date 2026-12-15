@@ -299,9 +299,29 @@ const Workstation = struct {
         }
     }
 
-    fn splitAtPlayhead(self: *Workstation) void {
-        if (self.doc.splitClipAt(self.st.t_out_ms, self.screen.duration_ms) catch null) |idx| {
+    fn splitAtOutMs(self: *Workstation, t_out_ms: f64) void {
+        if (self.doc.splitClipAt(t_out_ms, self.screen.duration_ms) catch null) |idx| {
             self.st.inspector.selection = .{ .clip = idx };
+            self.commitHistory();
+        }
+    }
+
+    fn splitAtPlayhead(self: *Workstation) void {
+        self.splitAtOutMs(self.st.t_out_ms);
+    }
+
+    fn trimLeftAtPlayhead(self: *Workstation) void {
+        if (self.doc.trimClipLeftAt(self.st.t_out_ms, self.screen.duration_ms) catch null) |next_out| {
+            self.st.t_out_ms = @min(next_out, self.totalOutMs());
+            self.audio_player.reset(self.st.t_out_ms);
+            self.commitHistory();
+        }
+    }
+
+    fn trimRightAtPlayhead(self: *Workstation) void {
+        if (self.doc.trimClipRightAt(self.st.t_out_ms, self.screen.duration_ms) catch null) |next_out| {
+            self.st.t_out_ms = @min(next_out, self.totalOutMs());
+            self.audio_player.reset(self.st.t_out_ms);
             self.commitHistory();
         }
     }
@@ -366,6 +386,7 @@ const Workstation = struct {
 
     fn handleCtrlShortcut(self: *Workstation, key: c.SDL_Keycode, shift: bool) void {
         if (key == c.SDLK_S) self.save();
+        if (key == c.SDLK_B) self.splitAtPlayhead();
         if (key == c.SDLK_Z) {
             if (shift) self.performRedo() else self.performUndo();
         }
@@ -373,16 +394,30 @@ const Workstation = struct {
 
     fn handleShortcut(self: *Workstation, ev: c.SDL_KeyboardEvent, in: *widgets.UiInput) void {
         if (self.st.inspector.isTextFocused()) return self.handleTextKey(ev.key, in);
-        if ((ev.mod & c.SDL_KMOD_CTRL) != 0) return self.handleCtrlShortcut(ev.key, (ev.mod & c.SDL_KMOD_SHIFT) != 0);
+        const shift = (ev.mod & c.SDL_KMOD_SHIFT) != 0;
+        if ((ev.mod & c.SDL_KMOD_CTRL) != 0) return self.handleCtrlShortcut(ev.key, shift);
+        const step: f64 = if (shift) 5.0 else 1.0;
         switch (ev.key) {
             c.SDLK_SPACE => self.st.playing = !self.st.playing,
-            c.SDLK_LEFT => self.stepFrame(-1.0),
-            c.SDLK_RIGHT => self.stepFrame(1.0),
-            c.SDLK_B, c.SDLK_S => self.splitAtPlayhead(),
-            c.SDLK_A => self.addMotionAt(self.currentSrcMs(), false),
+            c.SDLK_LEFT => self.stepFrame(-step),
+            c.SDLK_RIGHT => self.stepFrame(step),
+            c.SDLK_A => self.st.timeline.tool = .select,
+            c.SDLK_B => self.st.timeline.tool = .blade,
+            c.SDLK_S => self.splitAtPlayhead(),
+            c.SDLK_Q => self.trimLeftAtPlayhead(),
+            c.SDLK_W => self.trimRightAtPlayhead(),
+            c.SDLK_N => self.st.timeline.snap_enabled = !self.st.timeline.snap_enabled,
+            c.SDLK_Z => if (shift) {
+                self.st.timeline.zoom = 1.0;
+                self.st.timeline.scroll_x = 0.0;
+            },
             c.SDLK_R => self.addMotionAt(self.currentSrcMs(), true),
             c.SDLK_DELETE, c.SDLK_BACKSPACE => self.deleteSelected(),
             c.SDLK_ESCAPE => {
+                if (self.st.timeline.tool == .blade) {
+                    self.st.timeline.tool = .select;
+                    return;
+                }
                 if (self.exp_modal.currentStatus() != .running) self.exp_modal.open = false;
                 self.st.timeline.fx_menu_open = false;
                 self.st.menu.close();
@@ -404,6 +439,7 @@ const Workstation = struct {
                 self.commitHistory();
             },
             .split_clip => self.splitAtPlayhead(),
+            .split_clip_at => self.splitAtOutMs(self.st.timeline.blade_split_out_ms),
             .add_motion => self.addMotionAt(self.currentSrcMs(), false),
             .add_motion_at => self.addMotionAt(self.st.timeline.insert_ms, false),
             .add_snapback => self.addMotionAt(self.currentSrcMs(), true),
@@ -414,14 +450,10 @@ const Workstation = struct {
         }
     }
 
-    fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction, win_w: f32) void {
-        const pop_x = @round((win_w - 184.0) * 0.5) + 198.0;
+    fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction) void {
         switch (act) {
             .none => {},
             .aspect_changed => self.commitHistory(),
-            .toggle_bg => self.st.menu.togglePopover(.popover_bg, pop_x, layout.top_bar_h + 6.0),
-            .toggle_cursor => self.st.menu.togglePopover(.popover_cursor, pop_x + 52.0, layout.top_bar_h + 6.0),
-            .toggle_audio => self.st.menu.togglePopover(.popover_audio, pop_x + 104.0, layout.top_bar_h + 6.0),
             .undo => self.performUndo(),
             .redo => self.performRedo(),
             .save => self.save(),
@@ -554,7 +586,7 @@ const Workstation = struct {
         var blocked = widgets.UiInput{};
         const bg_in: *widgets.UiInput = if (self.exp_modal.open or self.st.menu.isOpen()) &blocked else in;
 
-        self.dispatchTopBarAction(shell_ui.drawTopBar(ui, if (self.exp_modal.open) &blocked else in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()), win_w);
+        self.dispatchTopBarAction(shell_ui.drawTopBar(ui, if (self.exp_modal.open) &blocked else in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()));
         shell_ui.drawStageBackdrop(ui, sh, &uniforms, self.doc.proj.background.mode);
         ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
 
