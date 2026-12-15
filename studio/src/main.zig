@@ -523,7 +523,10 @@ const Workstation = struct {
         if (tl.drag_finished and self.pending_history) self.commitHistory();
         switch (tl.right_clicked) {
             .none => {},
-            .clip => |idx| self.st.menu.openAt(.clip, bg_in.mouse_x, bg_in.mouse_y, idx),
+            .clip => |idx| {
+                self.st.menu.target_out_ms = if (tl.track_menu_out_ms > 0.0) tl.track_menu_out_ms else self.st.t_out_ms;
+                self.st.menu.openAt(.clip, bg_in.mouse_x, bg_in.mouse_y, idx);
+            },
             .motion => |idx| self.st.menu.openAt(.motion, bg_in.mouse_x, bg_in.mouse_y, idx),
             .fx => |idx| self.st.menu.openAt(.fx, bg_in.mouse_x, bg_in.mouse_y, idx),
         }
@@ -613,7 +616,12 @@ const Workstation = struct {
             const mres = context_menu.drawContextMenu(ui, in, win_w, win_h, &self.st.menu, &self.st.inspector, &self.doc.proj, fx_slot);
             if (mres.insp.mutated) self.pending_history = true;
             if (mres.insp.action == .delete_selected) self.deleteSelected();
-            if (mres.insp.action == .split_clip) self.splitAtPlayhead();
+            if (mres.insp.action == .split_clip) {
+                if (self.doc.splitClipByIndex(self.st.menu.target_idx, self.st.menu.target_out_ms, self.screen.duration_ms) catch null) |idx| {
+                    self.st.inspector.selection = .{ .clip = idx };
+                    self.commitHistory();
+                }
+            }
             if (mres.insp.action == .pick_bg_image) self.openBgImagePicker(window);
             switch (mres.cmd) {
                 .none => {},

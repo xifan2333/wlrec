@@ -335,6 +335,7 @@ fn updateActiveDrag(
     st: *TimelineState,
     proj: *Project,
     src_dur_ms: f64,
+    total_out_ms: f64,
     playhead_src_ms: f64,
     t_out_ms: *f64,
     res: *TimelineResult,
@@ -345,7 +346,7 @@ fn updateActiveDrag(
         res.drag_finished = true;
         return;
     }
-    const dm = @as(f64, (in.mouse_x - st.drag_origin_x) / @max(1.0, tracks.w * st.zoom)) * @max(1.0, src_dur_ms);
+    const dm = @as(f64, (in.mouse_x - st.drag_origin_x) / @max(1.0, tracks.w * st.zoom)) * @max(1.0, total_out_ms);
     const snap_target: ?f64 = if (st.snap_enabled) playhead_src_ms else null;
     const target = resolveDragTarget(st, proj, snap_target) orelse return;
     switch (target.op) {
@@ -421,6 +422,7 @@ fn drawClipsLane(
             hit_any = true;
             sel.* = .{ .clip = idx };
             res.right_clicked = .{ .clip = idx };
+            res.track_menu_out_ms = xToMs(lane, st.zoom, st.scroll_x, in.mouse_x, total_out_ms);
         }
         acc += out_len;
     }
@@ -574,7 +576,7 @@ pub fn drawTimeline(
     drawRuler(ui, in, tl.ruler, st, t_out_ms, total_out_ms, &res);
 
     const playhead_src_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, t_out_ms.*) orelse 0.0;
-    updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, playhead_src_ms, t_out_ms, &res);
+    updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, total_out_ms, playhead_src_ms, t_out_ms, &res);
 
     drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
     drawMotionLane(ui, in, tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);

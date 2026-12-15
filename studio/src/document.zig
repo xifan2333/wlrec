@@ -123,39 +123,60 @@ pub const Document = struct {
     }
 
     pub fn splitClipAt(self: *Document, t_out_ms: f64, src_dur_ms: f64) !?usize {
-        if (src_dur_ms < 400.0) return null;
+        if (src_dur_ms < 200.0) return null;
         if (self.clips.items.len == 0) {
             try self.clips.append(self.allocator, .{ .start_ms = 0.0, .end_ms = src_dur_ms, .speed = 1.0 });
         }
-        self.syncView();
-        const t_src = engine.eval.mapOutputToSourceMs(self.clips.items, src_dur_ms, t_out_ms) orelse return null;
-
+        var acc: f64 = 0.0;
         for (self.clips.items, 0..) |cl, idx| {
-            if (t_src > cl.start_ms + 150.0 and t_src < cl.end_ms - 150.0) {
-                const right = Clip{ .start_ms = t_src, .end_ms = cl.end_ms, .speed = cl.speed };
-                self.clips.items[idx].end_ms = t_src;
-                try self.clips.insert(self.allocator, idx + 1, right);
-                self.syncView();
-                return idx + 1;
+            const speed: f64 = @max(0.5, @as(f64, cl.speed));
+            const out_len = @max(0.0, cl.end_ms - cl.start_ms) / speed;
+            if (t_out_ms >= acc and t_out_ms <= acc + out_len) {
+                const t_src = cl.start_ms + (t_out_ms - acc) * speed;
+                if (t_src > cl.start_ms + 50.0 and t_src < cl.end_ms - 50.0) {
+                    const right = Clip{ .start_ms = t_src, .end_ms = cl.end_ms, .speed = cl.speed };
+                    self.clips.items[idx].end_ms = t_src;
+                    try self.clips.insert(self.allocator, idx + 1, right);
+                    self.syncView();
+                    return idx + 1;
+                }
+                return null;
             }
+            acc += out_len;
         }
         return null;
     }
 
+    pub fn splitClipByIndex(self: *Document, idx: usize, t_out_ms: f64, src_dur_ms: f64) !?usize {
+        if (try self.splitClipAt(t_out_ms, src_dur_ms)) |next| return next;
+        if (idx >= self.clips.items.len) return null;
+        const cl = self.clips.items[idx];
+        if (cl.end_ms - cl.start_ms < 120.0) return null;
+        const mid = (cl.start_ms + cl.end_ms) * 0.5;
+        const right = Clip{ .start_ms = mid, .end_ms = cl.end_ms, .speed = cl.speed };
+        self.clips.items[idx].end_ms = mid;
+        try self.clips.insert(self.allocator, idx + 1, right);
+        self.syncView();
+        return idx + 1;
+    }
+
     pub fn trimClipLeftAt(self: *Document, t_out_ms: f64, src_dur_ms: f64) !?f64 {
-        if (src_dur_ms < 400.0) return null;
+        if (src_dur_ms < 200.0) return null;
         if (self.clips.items.len == 0) {
             try self.clips.append(self.allocator, .{ .start_ms = 0.0, .end_ms = src_dur_ms, .speed = 1.0 });
         }
-        self.syncView();
-        const t_src = engine.eval.mapOutputToSourceMs(self.clips.items, src_dur_ms, t_out_ms) orelse return null;
         var acc: f64 = 0.0;
         for (self.clips.items) |*cl| {
-            const out_len = @max(0.0, cl.end_ms - cl.start_ms) / @max(0.5, @as(f64, cl.speed));
-            if (t_src > cl.start_ms + 150.0 and t_src < cl.end_ms - 150.0) {
-                cl.start_ms = t_src;
-                self.syncView();
-                return acc;
+            const speed: f64 = @max(0.5, @as(f64, cl.speed));
+            const out_len = @max(0.0, cl.end_ms - cl.start_ms) / speed;
+            if (t_out_ms >= acc and t_out_ms <= acc + out_len) {
+                const t_src = cl.start_ms + (t_out_ms - acc) * speed;
+                if (t_src > cl.start_ms + 50.0 and t_src < cl.end_ms - 50.0) {
+                    cl.start_ms = t_src;
+                    self.syncView();
+                    return acc;
+                }
+                return null;
             }
             acc += out_len;
         }
@@ -163,21 +184,23 @@ pub const Document = struct {
     }
 
     pub fn trimClipRightAt(self: *Document, t_out_ms: f64, src_dur_ms: f64) !?f64 {
-        if (src_dur_ms < 400.0) return null;
+        if (src_dur_ms < 200.0) return null;
         if (self.clips.items.len == 0) {
             try self.clips.append(self.allocator, .{ .start_ms = 0.0, .end_ms = src_dur_ms, .speed = 1.0 });
         }
-        self.syncView();
-        const t_src = engine.eval.mapOutputToSourceMs(self.clips.items, src_dur_ms, t_out_ms) orelse return null;
         var acc: f64 = 0.0;
         for (self.clips.items) |*cl| {
-            const speed = @max(0.5, @as(f64, cl.speed));
+            const speed: f64 = @max(0.5, @as(f64, cl.speed));
             const out_len = @max(0.0, cl.end_ms - cl.start_ms) / speed;
-            if (t_src > cl.start_ms + 150.0 and t_src < cl.end_ms - 150.0) {
-                cl.end_ms = t_src;
-                const new_len = (cl.end_ms - cl.start_ms) / speed;
-                self.syncView();
-                return acc + new_len;
+            if (t_out_ms >= acc and t_out_ms <= acc + out_len) {
+                const t_src = cl.start_ms + (t_out_ms - acc) * speed;
+                if (t_src > cl.start_ms + 50.0 and t_src < cl.end_ms - 50.0) {
+                    cl.end_ms = t_src;
+                    const new_len = (cl.end_ms - cl.start_ms) / speed;
+                    self.syncView();
+                    return acc + new_len;
+                }
+                return null;
             }
             acc += out_len;
         }
@@ -343,18 +366,22 @@ test "Document edits clips, motions, FX, and HistoryStack undoes/redoes cleanly"
     defer hist.deinit();
     try std.testing.expect(!hist.canUndo());
 
-    // Split implicit full clip at 1500ms -> 2 clips
+    // Split implicit full clip at 1500ms -> 2 clips, then split second clip again -> 3 clips
     const split_idx = (try doc.splitClipAt(1500.0, 4000.0)).?;
     try std.testing.expectEqual(@as(usize, 1), split_idx);
+    const split_idx2 = (try doc.splitClipAt(2500.0, 4000.0)).?;
+    try std.testing.expectEqual(@as(usize, 2), split_idx2);
+    try std.testing.expectEqual(@as(usize, 3), doc.proj.clips.len);
+    try std.testing.expect(doc.deleteClip(2));
 
     // CapCut Q/W ripple trims on clips
     const q_pos = (try doc.trimClipLeftAt(500.0, 4000.0)).?;
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), q_pos, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f64, 500.0), doc.proj.clips[0].start_ms, 1e-4);
 
-    const w_pos = (try doc.trimClipRightAt(2000.0, 4000.0)).?;
+    const w_pos = (try doc.trimClipRightAt(1500.0, 4000.0)).?;
     try std.testing.expect(w_pos > 1000.0);
-    try std.testing.expectApproxEqAbs(@as(f64, 2500.0), doc.proj.clips[1].end_ms, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f64, 2000.0), doc.proj.clips[1].end_ms, 1e-4);
     try std.testing.expectEqual(@as(usize, 2), doc.proj.clips.len);
     try hist.push(&doc);
 
