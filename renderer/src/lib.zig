@@ -3,6 +3,7 @@
 
 pub const c = @import("c");
 pub const project = @import("project.zig");
+pub const draft = @import("draft.zig");
 pub const eval = @import("eval.zig");
 pub const decoder = @import("decoder.zig");
 pub const callout_raster = @import("callout_raster.zig");
