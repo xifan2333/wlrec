@@ -414,14 +414,10 @@ const Workstation = struct {
         }
     }
 
-    fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction, win_w: f32) void {
-        const pop_x = @round((win_w - 184.0) * 0.5) + 198.0;
+    fn dispatchTopBarAction(self: *Workstation, act: shell_ui.TopBarAction) void {
         switch (act) {
             .none => {},
             .aspect_changed => self.commitHistory(),
-            .toggle_bg => self.st.menu.togglePopover(.popover_bg, pop_x, layout.top_bar_h + 6.0),
-            .toggle_cursor => self.st.menu.togglePopover(.popover_cursor, pop_x + 52.0, layout.top_bar_h + 6.0),
-            .toggle_audio => self.st.menu.togglePopover(.popover_audio, pop_x + 104.0, layout.top_bar_h + 6.0),
             .undo => self.performUndo(),
             .redo => self.performRedo(),
             .save => self.save(),
@@ -554,7 +550,7 @@ const Workstation = struct {
         var blocked = widgets.UiInput{};
         const bg_in: *widgets.UiInput = if (self.exp_modal.open or self.st.menu.isOpen()) &blocked else in;
 
-        self.dispatchTopBarAction(shell_ui.drawTopBar(ui, if (self.exp_modal.open) &blocked else in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()), win_w);
+        self.dispatchTopBarAction(shell_ui.drawTopBar(ui, if (self.exp_modal.open) &blocked else in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()));
         shell_ui.drawStageBackdrop(ui, sh, &uniforms, self.doc.proj.background.mode);
         ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
 

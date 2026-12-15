@@ -85,6 +85,24 @@ pub fn mapOutputToSourceMs(clips: []const project.Clip, source_duration_ms: f64,
     return null;
 }
 
+/// Map source media timestamp `t_src_ms` into output timeline timestamp `t_out_ms`
+/// (clamped to the nearest clip seam if `t_src_ms` falls in a cut gap).
+pub fn mapSourceToOutputMs(clips: []const project.Clip, source_duration_ms: f64, t_src_ms: f64) f64 {
+    if (clips.len == 0) return std.math.clamp(t_src_ms, 0.0, @max(0.0, source_duration_ms));
+    var acc: f64 = 0.0;
+    for (clips) |cl| {
+        const out_len = clipOutputDurationMs(cl);
+        if (out_len <= 0.0) continue;
+        if (t_src_ms <= cl.start_ms) return acc;
+        if (t_src_ms <= cl.end_ms) {
+            const speed: f64 = @max(0.5, @as(f64, cl.speed));
+            return acc + (t_src_ms - cl.start_ms) / speed;
+        }
+        acc += out_len;
+    }
+    return acc;
+}
+
 pub const CursorSample = struct {
     x: f32 = 0.5,
     y: f32 = 0.5,
@@ -600,6 +618,8 @@ test "clip speed mapping and totalOutputDurationMs compute accurate source times
     try std.testing.expectApproxEqAbs(@as(f64, 1000.0), mapOutputToSourceMs(&clips, 10000.0, 500.0).?, 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 6000.0), mapOutputToSourceMs(&clips, 10000.0, 3000.0).?, 1e-6);
     try std.testing.expect(mapOutputToSourceMs(&clips, 10000.0, 6000.0) == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 500.0), mapSourceToOutputMs(&clips, 10000.0, 1000.0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 3000.0), mapSourceToOutputMs(&clips, 10000.0, 6000.0), 1e-6);
 }
 
 test "evalMotionChain interpolates layout morphs, scale, tilt, and unsorted actions cleanly" {

@@ -203,7 +203,7 @@ pub const FxItem = struct {
     w: f32,
     h: f32,
     strength: f32 = 0.75,
-    fade_ms: f64 = 200.0,
+    fade_ms: f64 = 60.0,
     text: []const u8 = "",
 };
 
