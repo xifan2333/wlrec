@@ -77,10 +77,7 @@ fn readWholeFile(allocator: std.mem.Allocator, path: []const u8, max_bytes: usiz
     return buf.toOwnedSlice(allocator);
 }
 
-fn saveDocumentAtomic(allocator: std.mem.Allocator, path: []const u8, doc: *document.Document) !void {
-    const data = try doc.serializeJson(allocator);
-    defer allocator.free(data);
-
+fn saveBytesAtomic(allocator: std.mem.Allocator, path: []const u8, data: []const u8) !void {
     const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const tmp_z = try std.fmt.allocPrintSentinel(allocator, "{s}.tmp", .{path}, 0);
@@ -99,6 +96,12 @@ fn saveDocumentAtomic(allocator: std.mem.Allocator, path: []const u8, doc: *docu
         }
     }
     if (c.rename(tmp_z.ptr, path_z.ptr) != 0) return error.FileSaveFailed;
+}
+
+fn saveDocumentAtomic(allocator: std.mem.Allocator, path: []const u8, doc: *document.Document) !void {
+    const data = try doc.serializeJson(allocator);
+    defer allocator.free(data);
+    try saveBytesAtomic(allocator, path, data);
 }
 
 const SdlWindow = struct {
@@ -190,6 +193,8 @@ const Workstation = struct {
     bg_img: ?engine.decoder.StillImage,
     bg_seq: u64 = 1,
     bg_picker: BgPickerSlot = .{},
+    media_picker: BgPickerSlot = .{},
+    draft: engine.draft.Draft,
     callouts: ?engine.callout_raster.CalloutRasterizer,
     exp_modal: *export_modal.ExportModal,
     st: shell_ui.ShellState,
@@ -226,6 +231,9 @@ const Workstation = struct {
         const exp_modal = try export_modal.ExportModal.init(allocator, project_path);
         errdefer exp_modal.deinit();
 
+        var draft_model = try engine.draft.Draft.fromProject(allocator, &doc.proj, screen.duration_ms);
+        errdefer draft_model.deinit();
+
         return .{
             .allocator = allocator,
             .project_path = project_path,
@@ -238,6 +246,7 @@ const Workstation = struct {
             .filmstrip = filmstrip,
             .audio_player = media_engine.AudioPlayer.init(),
             .bg_img = bg_img,
+            .draft = draft_model,
             .callouts = engine.callout_raster.CalloutRasterizer.init(allocator) catch null,
             .exp_modal = exp_modal,
             .st = .{ .project_name = std.fs.path.basename(project_path) },
@@ -247,6 +256,7 @@ const Workstation = struct {
     fn deinit(self: *Workstation) void {
         self.exp_modal.deinit();
         if (self.callouts) |*r| r.deinit();
+        self.draft.deinit();
         if (self.bg_img) |*bi| bi.deinit();
         self.audio_player.deinit();
         self.filmstrip.deinit();
@@ -448,6 +458,7 @@ const Workstation = struct {
             .add_fx_spotlight => self.addFxKind(.spotlight),
             .add_fx_blur => self.addFxKind(.blur),
             .add_fx_callout => self.addFxKind(.callout),
+            .import_media => {},
         }
     }
 
@@ -496,6 +507,7 @@ const Workstation = struct {
 
     fn drawWorkspacePanels(
         self: *Workstation,
+        window: *c.SDL_Window,
         ui: *gpu_ui.GpuUi,
         bg_in: *widgets.UiInput,
         sh: layout.ShellLayout,
@@ -544,7 +556,61 @@ const Workstation = struct {
             };
             self.st.menu.openAt(mk, bg_in.mouse_x, bg_in.mouse_y, 0);
         }
-        self.dispatchTimelineAction(tl.action);
+        if (tl.action == .import_media) {
+            self.openMediaImporter(window);
+        } else {
+            self.dispatchTimelineAction(tl.action);
+        }
+    }
+
+    fn openMediaImporter(self: *Workstation, window: *c.SDL_Window) void {
+        const filters = [_]c.SDL_DialogFileFilter{
+            .{ .name = "Media", .pattern = "mp4;mkv;mov;webm;png;jpg;jpeg;webp;bmp;mp3;wav;flac;m4a;ogg" },
+        };
+        c.SDL_ShowOpenFileDialog(onBgImagePicked, &self.media_picker, window, &filters[0], filters.len, null, false);
+    }
+
+    fn saveDraftSidecar(self: *const Workstation) void {
+        const dir = std.fs.path.dirname(self.project_path) orelse ".";
+        const draft_path = std.fs.path.join(self.allocator, &.{ dir, "draft.json" }) catch return;
+        defer self.allocator.free(draft_path);
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        self.draft.writeJson(&out.writer) catch return;
+        saveBytesAtomic(self.allocator, draft_path, out.written()) catch |err| {
+            std.log.warn("wlrec-studio: write draft.json failed: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn applyImportedMedia(self: *Workstation, pipeline: *engine.gl_compositor.ComposePipeline) void {
+        var tmp: [1024]u8 = undefined;
+        const picked = self.media_picker.take(&tmp) orelse return;
+        const ext = std.fs.path.extension(picked);
+        const at_us: i64 = @intFromFloat(@round(@max(0.0, self.st.t_out_ms) * 1000.0));
+        if (std.ascii.eqlIgnoreCase(ext, ".png") or std.ascii.eqlIgnoreCase(ext, ".jpg") or
+            std.ascii.eqlIgnoreCase(ext, ".jpeg") or std.ascii.eqlIgnoreCase(ext, ".webp") or
+            std.ascii.eqlIgnoreCase(ext, ".bmp"))
+        {
+            _ = self.draft.importImage(picked, 3_000_000, at_us) catch return;
+            const duped = self.doc.proj.arena.allocator().dupe(u8, picked) catch return;
+            if (loadOptionalBgImage(self.allocator, duped)) |next_img| {
+                if (self.bg_img) |*old| old.deinit();
+                self.bg_img = next_img;
+                self.doc.proj.background.image = duped;
+                self.doc.proj.background.mode = .image;
+                self.bg_seq += 1;
+                pipeline.uploadBgImage(next_img.width, next_img.height, next_img.pixels, self.bg_seq);
+            }
+        } else if (std.ascii.eqlIgnoreCase(ext, ".mp3") or std.ascii.eqlIgnoreCase(ext, ".wav") or
+            std.ascii.eqlIgnoreCase(ext, ".flac") or std.ascii.eqlIgnoreCase(ext, ".m4a") or
+            std.ascii.eqlIgnoreCase(ext, ".ogg"))
+        {
+            _ = self.draft.importAudio(picked, 5_000_000, at_us) catch return;
+        } else {
+            _ = self.draft.importVideo(picked, 5_000_000, at_us) catch return;
+        }
+        self.saveDraftSidecar();
+        self.commitHistory();
     }
 
     fn openBgImagePicker(self: *Workstation, window: *c.SDL_Window) void {
@@ -579,6 +645,7 @@ const Workstation = struct {
     ) void {
         self.doc.syncView();
         self.applyPickedBgImage(pipeline);
+        self.applyImportedMedia(pipeline);
         const total_ms = self.totalOutMs();
         const cam_w: u32 = if (self.camera) |cm| cm.width else 0;
         const cam_h: u32 = if (self.camera) |cm| cm.height else 0;
@@ -608,7 +675,7 @@ const Workstation = struct {
         shell_ui.drawStageBackdrop(ui, sh, &uniforms, self.doc.proj.background.mode);
         ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
 
-        self.drawWorkspacePanels(ui, bg_in, sh, &uniforms, total_ms);
+        self.drawWorkspacePanels(window, ui, bg_in, sh, &uniforms, total_ms);
         context_menu.drawFloatingRail(ui, if (self.exp_modal.open) &blocked else in, sh.stage, &self.st.menu);
 
         if (!self.exp_modal.open and self.st.menu.isOpen()) {

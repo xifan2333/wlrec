@@ -349,6 +349,177 @@ pub const Draft = struct {
         return d;
     }
 
+    pub fn findOrCreateTrack(self: *Draft, kind: TrackKind, default_name: []const u8) !usize {
+        for (self.tracks.items, 0..) |tr, i| {
+            if (tr.kind == kind) return i;
+        }
+        return self.addTrack(kind, default_name);
+    }
+
+    pub fn importVideo(self: *Draft, path: []const u8, duration_us: i64, at_us: i64) !usize {
+        const dur = @max(@as(i64, 1_000_000), duration_us);
+        const mat_id = try self.allocId("vid");
+        try self.materials.videos.append(self.allocator, .{
+            .id = mat_id,
+            .kind = .video,
+            .path = try self.arena.allocator().dupe(u8, path),
+            .duration = dur,
+        });
+        const trk_idx = try self.findOrCreateTrack(.video, "视频");
+        try self.tracks.items[trk_idx].segments.append(self.allocator, .{
+            .id = try self.allocId("seg"),
+            .material_id = mat_id,
+            .target_timerange = .{ .start = @max(0, at_us), .duration = dur },
+            .source_timerange = .{ .start = 0, .duration = dur },
+        });
+        return self.tracks.items[trk_idx].segments.items.len - 1;
+    }
+
+    pub fn importImage(self: *Draft, path: []const u8, duration_us: i64, at_us: i64) !usize {
+        const dur = @max(@as(i64, 1_000_000), duration_us);
+        const mat_id = try self.allocId("img");
+        try self.materials.videos.append(self.allocator, .{
+            .id = mat_id,
+            .kind = .photo,
+            .path = try self.arena.allocator().dupe(u8, path),
+            .duration = dur,
+        });
+        const trk_idx = try self.findOrCreateTrack(.background, "背景");
+        try self.tracks.items[trk_idx].segments.append(self.allocator, .{
+            .id = try self.allocId("seg"),
+            .material_id = mat_id,
+            .target_timerange = .{ .start = @max(0, at_us), .duration = dur },
+        });
+        return self.tracks.items[trk_idx].segments.items.len - 1;
+    }
+
+    pub fn importAudio(self: *Draft, path: []const u8, duration_us: i64, at_us: i64) !usize {
+        const dur = @max(@as(i64, 1_000_000), duration_us);
+        const mat_id = try self.allocId("aud");
+        try self.materials.audios.append(self.allocator, .{
+            .id = mat_id,
+            .path = try self.arena.allocator().dupe(u8, path),
+            .duration = dur,
+        });
+        const trk_idx = try self.findOrCreateTrack(.audio, "音频");
+        try self.tracks.items[trk_idx].segments.append(self.allocator, .{
+            .id = try self.allocId("seg"),
+            .material_id = mat_id,
+            .target_timerange = .{ .start = @max(0, at_us), .duration = dur },
+            .source_timerange = .{ .start = 0, .duration = dur },
+        });
+        return self.tracks.items[trk_idx].segments.items.len - 1;
+    }
+
+    pub fn parseJson(allocator: std.mem.Allocator, json_bytes: []const u8) DraftError!Draft {
+        const RawTrack = struct {
+            id: []const u8,
+            type: TrackKind,
+            name: []const u8 = "",
+            muted: bool = false,
+            locked: bool = false,
+            hidden: bool = false,
+            segments: []const Segment = &.{},
+        };
+        const RawMaterials = struct {
+            videos: []const VideoMaterial = &.{},
+            audios: []const AudioMaterial = &.{},
+            colors: []const ColorMaterial = &.{},
+            texts: []const TextMaterial = &.{},
+            effects: []const EffectMaterial = &.{},
+        };
+        const RawDraft = struct {
+            version: []const u8,
+            duration: i64 = 0,
+            canvas_config: CanvasConfig = .{},
+            materials: RawMaterials = .{},
+            tracks: []const RawTrack = &.{},
+        };
+
+        const parsed = std.json.parseFromSlice(RawDraft, allocator, json_bytes, .{
+            .ignore_unknown_fields = true,
+        }) catch return DraftError.InvalidJson;
+        defer parsed.deinit();
+
+        const raw = parsed.value;
+        if (!std.mem.eql(u8, raw.version, draft_version)) return DraftError.UnsupportedVersion;
+        if (raw.canvas_config.width == 0 or raw.canvas_config.height == 0) return DraftError.InvalidDimensions;
+
+        var d = Draft.init(allocator, raw.canvas_config);
+        errdefer d.deinit();
+        const aa = d.arena.allocator();
+
+        for (raw.materials.videos) |v| {
+            d.materials.videos.append(allocator, .{
+                .id = aa.dupe(u8, v.id) catch return DraftError.OutOfMemory,
+                .kind = v.kind,
+                .path = aa.dupe(u8, v.path) catch return DraftError.OutOfMemory,
+                .duration = v.duration,
+                .cursor_track = if (v.cursor_track) |ct| (aa.dupe(u8, ct) catch return DraftError.OutOfMemory) else null,
+            }) catch return DraftError.OutOfMemory;
+        }
+        for (raw.materials.audios) |a| {
+            d.materials.audios.append(allocator, .{
+                .id = aa.dupe(u8, a.id) catch return DraftError.OutOfMemory,
+                .path = aa.dupe(u8, a.path) catch return DraftError.OutOfMemory,
+                .duration = a.duration,
+            }) catch return DraftError.OutOfMemory;
+        }
+        for (raw.materials.colors) |col| {
+            d.materials.colors.append(allocator, .{
+                .id = aa.dupe(u8, col.id) catch return DraftError.OutOfMemory,
+                .kind = col.kind,
+                .color_start = col.color_start,
+                .color_end = col.color_end,
+                .angle_deg = col.angle_deg,
+            }) catch return DraftError.OutOfMemory;
+        }
+        for (raw.materials.texts) |tx| {
+            d.materials.texts.append(allocator, .{
+                .id = aa.dupe(u8, tx.id) catch return DraftError.OutOfMemory,
+                .kind = tx.kind,
+                .text = aa.dupe(u8, tx.text) catch return DraftError.OutOfMemory,
+                .font_size = tx.font_size,
+                .text_color = tx.text_color,
+                .bg_style = tx.bg_style,
+                .font_family = tx.font_family,
+            }) catch return DraftError.OutOfMemory;
+        }
+        for (raw.materials.effects) |ef| {
+            d.materials.effects.append(allocator, .{
+                .id = aa.dupe(u8, ef.id) catch return DraftError.OutOfMemory,
+                .kind = ef.kind,
+                .strength = ef.strength,
+                .fade_us = ef.fade_us,
+                .scale = ef.scale,
+                .tilt_deg = ef.tilt_deg,
+                .focus_x = ef.focus_x,
+                .focus_y = ef.focus_y,
+                .ease = ef.ease,
+            }) catch return DraftError.OutOfMemory;
+        }
+        for (raw.tracks) |tr| {
+            var nt = Track{
+                .id = aa.dupe(u8, tr.id) catch return DraftError.OutOfMemory,
+                .kind = tr.type,
+                .name = aa.dupe(u8, tr.name) catch return DraftError.OutOfMemory,
+                .muted = tr.muted,
+                .locked = tr.locked,
+                .hidden = tr.hidden,
+            };
+            errdefer nt.deinit(allocator);
+            for (tr.segments) |seg| {
+                var ns = seg;
+                ns.id = aa.dupe(u8, seg.id) catch return DraftError.OutOfMemory;
+                ns.material_id = aa.dupe(u8, seg.material_id) catch return DraftError.OutOfMemory;
+                nt.segments.append(allocator, ns) catch return DraftError.OutOfMemory;
+            }
+            d.tracks.append(allocator, nt) catch return DraftError.OutOfMemory;
+        }
+        d.next_id = @intCast(d.tracks.items.len + d.materials.videos.items.len + d.materials.audios.items.len + 10);
+        return d;
+    }
+
     pub fn writeJson(self: *const Draft, writer: anytype) !void {
         const JsonTrack = struct {
             id: []const u8,
@@ -440,9 +611,22 @@ test "Draft models background, screen, camera, cursor as tracks and supports mul
     try std.testing.expectEqual(@as(usize, 2), d.tracks.items[1].segments.items.len);
     try std.testing.expectEqual(@as(i64, 1_000_000), d.tracks.items[1].segments.items[1].target_timerange.start);
 
-    // Serialize Draft JSON cleanly
+    // Import additional B-roll video, image, and BGM audio into tracks
+    _ = try d.importVideo("/tmp/intro.mp4", 2_000_000, 2_500_000);
+    _ = try d.importImage("/tmp/bg.png", 3_000_000, 0);
+    _ = try d.importAudio("/tmp/bgm.mp3", 5_000_000, 0);
+    try std.testing.expectEqual(@as(usize, 5), d.tracks.items.len); // + audio track
+
+    // Serialize -> parseJson round-trip
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try d.writeJson(&out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"target_timerange\"") != null);
+
+    var d2 = try Draft.parseJson(std.testing.allocator, out.written());
+    defer d2.deinit();
+    try std.testing.expectEqual(d.tracks.items.len, d2.tracks.items.len);
+    try std.testing.expectEqual(d.materials.videos.items.len, d2.materials.videos.items.len);
+    try std.testing.expectEqual(d.materials.audios.items.len, d2.materials.audios.items.len);
+    try std.testing.expectEqualStrings("/tmp/bgm.mp3", d2.materials.audios.items[0].path);
 }
