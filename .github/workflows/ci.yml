@@ -43,16 +43,18 @@ jobs:
     needs: [lint]
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-24.04
-    container:
-      image: archlinux:latest
     steps:
       - uses: actions/checkout@v6
 
       - name: Install native build dependencies
         run: |
-          pacman -Syu --noconfirm --needed \
-            pkgconf zig wayland wayland-protocols \
-            ffmpeg libpulse libdrm libva mesa libglvnd
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config wayland-protocols libwayland-dev libwayland-bin \
+            libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev \
+            libpulse-dev libdrm-dev libva-dev libva-drm2
+
+      - uses: jdx/mise-action@v3
 
       - name: Verify Zig formatting
         run: |
