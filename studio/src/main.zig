@@ -7,6 +7,7 @@ pub const font_atlas = @import("font_atlas.zig");
 pub const icons = @import("icons.zig");
 pub const document = @import("document.zig");
 pub const media_engine = @import("media_engine.zig");
+pub const imported_media = @import("imported_media.zig");
 pub const gpu_ui = @import("gpu_ui.zig");
 pub const widgets = @import("widgets.zig");
 pub const inspector = @import("inspector.zig");
@@ -195,6 +196,7 @@ const Workstation = struct {
     bg_picker: BgPickerSlot = .{},
     media_picker: BgPickerSlot = .{},
     draft: engine.draft.Draft,
+    imported_pool: imported_media.ImportedMediaPool,
     callouts: ?engine.callout_raster.CalloutRasterizer,
     exp_modal: *export_modal.ExportModal,
     st: shell_ui.ShellState,
@@ -247,6 +249,7 @@ const Workstation = struct {
             .audio_player = media_engine.AudioPlayer.init(),
             .bg_img = bg_img,
             .draft = draft_model,
+            .imported_pool = imported_media.ImportedMediaPool.init(allocator),
             .callouts = engine.callout_raster.CalloutRasterizer.init(allocator) catch null,
             .exp_modal = exp_modal,
             .st = .{ .project_name = std.fs.path.basename(project_path) },
@@ -256,6 +259,7 @@ const Workstation = struct {
     fn deinit(self: *Workstation) void {
         self.exp_modal.deinit();
         if (self.callouts) |*r| r.deinit();
+        self.imported_pool.deinit();
         self.draft.deinit();
         if (self.bg_img) |*bi| bi.deinit();
         self.audio_player.deinit();
@@ -582,7 +586,7 @@ const Workstation = struct {
         };
     }
 
-    fn applyImportedMedia(self: *Workstation, pipeline: *engine.gl_compositor.ComposePipeline) void {
+    fn applyImportedMedia(self: *Workstation) void {
         var tmp: [1024]u8 = undefined;
         const picked = self.media_picker.take(&tmp) orelse return;
         const ext = std.fs.path.extension(picked);
@@ -591,16 +595,12 @@ const Workstation = struct {
             std.ascii.eqlIgnoreCase(ext, ".jpeg") or std.ascii.eqlIgnoreCase(ext, ".webp") or
             std.ascii.eqlIgnoreCase(ext, ".bmp"))
         {
-            _ = self.draft.importImage(picked, 3_000_000, at_us) catch return;
-            const duped = self.doc.proj.arena.allocator().dupe(u8, picked) catch return;
-            if (loadOptionalBgImage(self.allocator, duped)) |next_img| {
-                if (self.bg_img) |*old| old.deinit();
-                self.bg_img = next_img;
-                self.doc.proj.background.image = duped;
-                self.doc.proj.background.mode = .image;
-                self.bg_seq += 1;
-                pipeline.uploadBgImage(next_img.width, next_img.height, next_img.pixels, self.bg_seq);
-            }
+            _ = self.draft.importImage(picked, 4_000_000, at_us) catch return;
+            const mat_id = self.draft.materials.videos.items[self.draft.materials.videos.items.len - 1].id;
+            self.imported_pool.addPhoto(mat_id, picked) catch |err| {
+                std.log.warn("wlrec-studio: import photo failed: {s}", .{@errorName(err)});
+                return;
+            };
         } else if (std.ascii.eqlIgnoreCase(ext, ".mp3") or std.ascii.eqlIgnoreCase(ext, ".wav") or
             std.ascii.eqlIgnoreCase(ext, ".flac") or std.ascii.eqlIgnoreCase(ext, ".m4a") or
             std.ascii.eqlIgnoreCase(ext, ".ogg"))
@@ -608,9 +608,61 @@ const Workstation = struct {
             _ = self.draft.importAudio(picked, 5_000_000, at_us) catch return;
         } else {
             _ = self.draft.importVideo(picked, 5_000_000, at_us) catch return;
+            const mat = &self.draft.materials.videos.items[self.draft.materials.videos.items.len - 1];
+            const dur_ms = self.imported_pool.addVideo(mat.id, picked) catch |err| {
+                std.log.warn("wlrec-studio: import video failed: {s}", .{@errorName(err)});
+                return;
+            };
+            const dur_us: i64 = @intFromFloat(@round(@max(1000.0, dur_ms) * 1000.0));
+            mat.duration = dur_us;
+            const last_trk = &self.draft.tracks.items[self.draft.tracks.items.len - 1];
+            if (last_trk.segments.items.len > 0) {
+                last_trk.segments.items[0].target_timerange.duration = dur_us;
+                last_trk.segments.items[0].source_timerange = .{ .start = 0, .duration = dur_us };
+            }
         }
         self.saveDraftSidecar();
-        self.commitHistory();
+        self.st.dirty = true;
+    }
+
+    fn drawImportedOverlays(
+        self: *Workstation,
+        ui: *gpu_ui.GpuUi,
+        layer_comp: *const engine.layer_compositor.LayerCompositor,
+        box: theme.Rect,
+    ) void {
+        if (self.imported_pool.entries.items.len == 0 or !ui.gl_ready) return;
+        var buf: [16]engine.draft.Draft.ActiveLayer = undefined;
+        const t_us: i64 = @intFromFloat(@round(@max(0.0, self.st.t_out_ms) * 1000.0));
+        const layers = self.draft.planFrame(t_us, &buf);
+
+        const gl_x: i32 = @intFromFloat(@round(box.x));
+        const gl_y: i32 = @intFromFloat(@round(ui.vp_h - (box.y + box.h)));
+        const gl_w: u32 = @intFromFloat(@max(1.0, @round(box.w)));
+        const gl_h: u32 = @intFromFloat(@max(1.0, @round(box.h)));
+
+        var began = false;
+        for (layers) |layer| {
+            const mat_id: []const u8 = switch (layer.content) {
+                .photo => |m| m.id,
+                .video => |v| v.material.id,
+                .color => continue,
+            };
+            const entry = self.imported_pool.find(mat_id) orelse continue;
+            const src_us: i64 = switch (layer.content) {
+                .video => |v| v.source_us,
+                else => 0,
+            };
+            const tex_id = imported_media.ImportedMediaPool.prepareTexture(entry, src_us);
+            if (!began) {
+                layer_comp.beginOverlay(0, gl_x, gl_y, gl_w, gl_h);
+                began = true;
+            }
+            layer_comp.drawTextureLayer(layer, tex_id, entry.aspect());
+        }
+        if (began) {
+            c.glViewport(0, 0, @intFromFloat(@max(1.0, ui.vp_w)), @intFromFloat(@max(1.0, ui.vp_h)));
+        }
     }
 
     fn openBgImagePicker(self: *Workstation, window: *c.SDL_Window) void {
@@ -639,13 +691,14 @@ const Workstation = struct {
         window: *c.SDL_Window,
         ui: *gpu_ui.GpuUi,
         pipeline: *engine.gl_compositor.ComposePipeline,
+        layer_comp: *const engine.layer_compositor.LayerCompositor,
         in: *widgets.UiInput,
         win_w: f32,
         win_h: f32,
     ) void {
         self.doc.syncView();
         self.applyPickedBgImage(pipeline);
-        self.applyImportedMedia(pipeline);
+        self.applyImportedMedia();
         const total_ms = self.totalOutMs();
         const cam_w: u32 = if (self.camera) |cm| cm.width else 0;
         const cam_h: u32 = if (self.camera) |cm| cm.height else 0;
@@ -674,6 +727,7 @@ const Workstation = struct {
         self.dispatchTopBarAction(shell_ui.drawTopBar(ui, if (self.exp_modal.open) &blocked else in, sh, &self.st, &self.doc.proj, self.history.canUndo(), self.history.canRedo()));
         shell_ui.drawStageBackdrop(ui, sh, &uniforms, self.doc.proj.background.mode);
         ui.drawStage(sh.canvas, pipeline, &self.doc.proj, &uniforms);
+        self.drawImportedOverlays(ui, layer_comp, sh.canvas);
 
         self.drawWorkspacePanels(window, ui, bg_in, sh, &uniforms, total_ms);
         context_menu.drawFloatingRail(ui, if (self.exp_modal.open) &blocked else in, sh.stage, &self.st.menu);
@@ -764,6 +818,8 @@ fn runWorkstation(allocator: std.mem.Allocator, project_path: []const u8) !void 
 
     var pipeline = try engine.gl_compositor.ComposePipeline.init(true);
     defer pipeline.deinit();
+    var layer_comp = try engine.layer_compositor.LayerCompositor.init(true);
+    defer layer_comp.deinit();
     if (ws.bg_img) |bi| pipeline.uploadBgImage(bi.width, bi.height, bi.pixels, 1);
 
     var in = widgets.UiInput{};
@@ -795,7 +851,7 @@ fn runWorkstation(allocator: std.mem.Allocator, project_path: []const u8) !void 
         }
         ws.audio_player.pump(ws.audio_cache, &ws.doc.proj, ws.screen.duration_ms, ws.st.t_out_ms, ws.st.playing and !ws.exp_modal.open);
 
-        ws.renderFrame(win.window, &ui, &pipeline, &in, win_w, win_h);
+        ws.renderFrame(win.window, &ui, &pipeline, &layer_comp, &in, win_w, win_h);
         _ = c.SDL_GL_SwapWindow(win.window);
         in.endFrame();
     }

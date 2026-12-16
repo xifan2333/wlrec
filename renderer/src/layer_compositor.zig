@@ -94,16 +94,20 @@ pub const LayerCompositor = struct {
         self.program = 0;
     }
 
-    pub fn beginFrame(self: *const LayerCompositor, fbo: c.GLuint, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) void {
+    pub fn beginOverlay(self: *const LayerCompositor, fbo: c.GLuint, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) void {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, fbo);
         c.glViewport(vp_x, vp_y, @intCast(vp_w), @intCast(vp_h));
         c.glEnable(c.GL_BLEND);
         c.glBlendFunc(c.GL_SRC_ALPHA, c.GL_ONE_MINUS_SRC_ALPHA);
-        c.glClearColor(0.0, 0.0, 0.0, 1.0);
-        c.glClear(c.GL_COLOR_BUFFER_BIT);
         c.glUseProgram(self.program);
         c.glBindVertexArray(self.vao);
         c.glUniform2f(self.locs.resolution, @floatFromInt(vp_w), @floatFromInt(vp_h));
+    }
+
+    pub fn beginFrame(self: *const LayerCompositor, fbo: c.GLuint, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) void {
+        self.beginOverlay(fbo, vp_x, vp_y, vp_w, vp_h);
+        c.glClearColor(0.0, 0.0, 0.0, 1.0);
+        c.glClear(c.GL_COLOR_BUFFER_BIT);
     }
 
     pub fn drawColorLayer(self: *const LayerCompositor, layer: draft.Draft.ActiveLayer, cm: draft.ColorMaterial) void {
