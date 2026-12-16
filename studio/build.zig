@@ -38,6 +38,9 @@ pub fn build(b: *std.Build) void {
     engine_mod.addAnonymousImport("compose_frag", .{
         .root_source_file = b.path("../shaders/compose.frag"),
     });
+    engine_mod.addAnonymousImport("layer_frag", .{
+        .root_source_file = b.path("../shaders/layer.frag"),
+    });
     linkSystemLibs(engine_mod);
 
     const root_mod = b.createModule(.{

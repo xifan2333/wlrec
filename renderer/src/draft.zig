@@ -349,6 +349,32 @@ pub const Draft = struct {
         return d;
     }
 
+    pub fn moveTrackUp(self: *Draft, idx: usize) bool {
+        if (idx + 1 >= self.tracks.items.len) return false;
+        std.mem.swap(Track, &self.tracks.items[idx], &self.tracks.items[idx + 1]);
+        return true;
+    }
+
+    pub fn moveTrackDown(self: *Draft, idx: usize) bool {
+        if (idx == 0 or idx >= self.tracks.items.len) return false;
+        std.mem.swap(Track, &self.tracks.items[idx - 1], &self.tracks.items[idx]);
+        return true;
+    }
+
+    pub fn findColorMaterial(self: *const Draft, id: []const u8) ?ColorMaterial {
+        for (self.materials.colors.items) |m| {
+            if (std.mem.eql(u8, m.id, id)) return m;
+        }
+        return null;
+    }
+
+    pub fn findVideoMaterial(self: *const Draft, id: []const u8) ?VideoMaterial {
+        for (self.materials.videos.items) |m| {
+            if (std.mem.eql(u8, m.id, id)) return m;
+        }
+        return null;
+    }
+
     pub fn findOrCreateTrack(self: *Draft, kind: TrackKind, default_name: []const u8) !usize {
         for (self.tracks.items, 0..) |tr, i| {
             if (tr.kind == kind) return i;
@@ -384,7 +410,7 @@ pub const Draft = struct {
             .path = try self.arena.allocator().dupe(u8, path),
             .duration = dur,
         });
-        const trk_idx = try self.findOrCreateTrack(.background, "背景");
+        const trk_idx = try self.addTrack(.video, "图片");
         try self.tracks.items[trk_idx].segments.append(self.allocator, .{
             .id = try self.allocId("seg"),
             .material_id = mat_id,
@@ -409,6 +435,60 @@ pub const Draft = struct {
             .source_timerange = .{ .start = 0, .duration = dur },
         });
         return self.tracks.items[trk_idx].segments.items.len - 1;
+    }
+
+    pub const LayerContent = union(enum) {
+        color: ColorMaterial,
+        video: struct { material: VideoMaterial, source_us: i64 },
+        photo: VideoMaterial,
+    };
+
+    pub const ActiveLayer = struct {
+        track_idx: usize,
+        seg_idx: usize,
+        rect: [4]f32,
+        radius: f32,
+        alpha: f32,
+        mirror: bool,
+        content: LayerContent,
+    };
+
+    /// Phase 1 (pure): plan all visible visual layers at output timestamp `t_us`, ordered bottom-to-top.
+    pub fn planFrame(self: *const Draft, t_us: i64, out: []ActiveLayer) []ActiveLayer {
+        var count: usize = 0;
+        for (self.tracks.items, 0..) |tr, ti| {
+            if (tr.hidden) continue;
+            if (tr.kind != .background and tr.kind != .video) continue;
+            for (tr.segments.items, 0..) |seg, si| {
+                if (count >= out.len) return out[0..count];
+                if (!seg.visible or seg.alpha <= 0.001) continue;
+                const s = seg.target_timerange.start;
+                const e = seg.target_timerange.end();
+                if (t_us < s or t_us >= e) continue;
+
+                const content: LayerContent = if (self.findColorMaterial(seg.material_id)) |cm|
+                    .{ .color = cm }
+                else if (self.findVideoMaterial(seg.material_id)) |vm| blk: {
+                    if (vm.kind == .photo) break :blk .{ .photo = vm };
+                    const local_us = t_us - s;
+                    const src_base: i64 = if (seg.source_timerange) |sr| sr.start else 0;
+                    const src_off: i64 = @intFromFloat(@round(@as(f64, @floatFromInt(local_us)) * @max(0.25, @as(f64, seg.speed))));
+                    break :blk .{ .video = .{ .material = vm, .source_us = src_base + src_off } };
+                } else continue;
+
+                out[count] = .{
+                    .track_idx = ti,
+                    .seg_idx = si,
+                    .rect = seg.rect,
+                    .radius = seg.radius,
+                    .alpha = seg.alpha,
+                    .mirror = seg.mirror,
+                    .content = content,
+                };
+                count += 1;
+            }
+        }
+        return out[0..count];
     }
 
     pub fn parseJson(allocator: std.mem.Allocator, json_bytes: []const u8) DraftError!Draft {
@@ -611,11 +691,24 @@ test "Draft models background, screen, camera, cursor as tracks and supports mul
     try std.testing.expectEqual(@as(usize, 2), d.tracks.items[1].segments.items.len);
     try std.testing.expectEqual(@as(i64, 1_000_000), d.tracks.items[1].segments.items[1].target_timerange.start);
 
-    // Import additional B-roll video, image, and BGM audio into tracks
+    // Import additional B-roll video, image (lands on its own visual track), and BGM audio
     _ = try d.importVideo("/tmp/intro.mp4", 2_000_000, 2_500_000);
-    _ = try d.importImage("/tmp/bg.png", 3_000_000, 0);
+    _ = try d.importImage("/tmp/overlay.png", 3_000_000, 0);
     _ = try d.importAudio("/tmp/bgm.mp3", 5_000_000, 0);
-    try std.testing.expectEqual(@as(usize, 5), d.tracks.items.len); // + audio track
+    try std.testing.expectEqual(@as(usize, 6), d.tracks.items.len);
+
+    // planFrame collects active layers bottom-to-top at t = 500ms
+    var buf: [16]Draft.ActiveLayer = undefined;
+    const layers = d.planFrame(500_000, &buf);
+    try std.testing.expectEqual(@as(usize, 4), layers.len); // color bg, screen, camera, overlay photo
+    try std.testing.expect(layers[0].content == .color);
+    try std.testing.expect(layers[3].content == .photo);
+
+    // Move track 1 (screen) up above track 2 (camera) and verify Z-order swaps
+    try std.testing.expect(d.moveTrackUp(1));
+    const swapped = d.planFrame(500_000, &buf);
+    try std.testing.expectEqualStrings("cam.mp4", swapped[1].content.video.material.path);
+    try std.testing.expectEqualStrings("screen.mp4", swapped[2].content.video.material.path);
 
     // Serialize -> parseJson round-trip
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
