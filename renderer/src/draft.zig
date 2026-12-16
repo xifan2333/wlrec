@@ -391,12 +391,14 @@ pub const Draft = struct {
             .path = try self.arena.allocator().dupe(u8, path),
             .duration = dur,
         });
-        const trk_idx = try self.findOrCreateTrack(.video, "视频");
+        const trk_idx = try self.addTrack(.video, "视频");
         try self.tracks.items[trk_idx].segments.append(self.allocator, .{
             .id = try self.allocId("seg"),
             .material_id = mat_id,
             .target_timerange = .{ .start = @max(0, at_us), .duration = dur },
             .source_timerange = .{ .start = 0, .duration = dur },
+            .rect = .{ 0.16, 0.14, 0.68, 0.68 },
+            .radius = 12.0,
         });
         return self.tracks.items[trk_idx].segments.items.len - 1;
     }
@@ -415,6 +417,8 @@ pub const Draft = struct {
             .id = try self.allocId("seg"),
             .material_id = mat_id,
             .target_timerange = .{ .start = @max(0, at_us), .duration = dur },
+            .rect = .{ 0.24, 0.20, 0.52, 0.56 },
+            .radius = 12.0,
         });
         return self.tracks.items[trk_idx].segments.items.len - 1;
     }
@@ -691,11 +695,11 @@ test "Draft models background, screen, camera, cursor as tracks and supports mul
     try std.testing.expectEqual(@as(usize, 2), d.tracks.items[1].segments.items.len);
     try std.testing.expectEqual(@as(i64, 1_000_000), d.tracks.items[1].segments.items[1].target_timerange.start);
 
-    // Import additional B-roll video, image (lands on its own visual track), and BGM audio
+    // Import additional B-roll video (new visual track), image (new visual track), and BGM audio
     _ = try d.importVideo("/tmp/intro.mp4", 2_000_000, 2_500_000);
     _ = try d.importImage("/tmp/overlay.png", 3_000_000, 0);
     _ = try d.importAudio("/tmp/bgm.mp3", 5_000_000, 0);
-    try std.testing.expectEqual(@as(usize, 6), d.tracks.items.len);
+    try std.testing.expectEqual(@as(usize, 7), d.tracks.items.len);
 
     // planFrame collects active layers bottom-to-top at t = 500ms
     var buf: [16]Draft.ActiveLayer = undefined;
