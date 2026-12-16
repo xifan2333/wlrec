@@ -50,6 +50,7 @@ pub const TimelineAction = enum {
     add_fx_spotlight,
     add_fx_blur,
     add_fx_callout,
+    import_media,
 };
 
 pub const TimelineState = struct {
@@ -126,7 +127,7 @@ fn snapMs(val: f64, playhead_src_ms: f64, snap_enabled: bool) f64 {
     return val;
 }
 
-fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState) void {
+fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState, res: *TimelineResult) void {
     ui.rect(tb, theme.palette.card, 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = tb.x, .y = tb.y + tb.h - 1.0, .w = tb.w, .h = 1.0 }, theme.palette.border_subtle, 0.0, theme.palette.transparent, 0.0, 0.0);
 
@@ -141,6 +142,10 @@ fn drawToolbar(ui: *GpuUi, in: *UiInput, tb: Rect, st: *TimelineState) void {
     x += 64.0;
     if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.scissors, theme.palette.rose, "剪辑", if (st.tool == .blade) .danger else .ghost)) {
         st.tool = .blade;
+    }
+    x += 68.0;
+    if (widgets.iconTextButton(ui, in, .{ .x = x, .y = by, .w = 60.0, .h = bh }, icons.film, theme.palette.sky, "导入", .default)) {
+        res.action = .import_media;
     }
 
     const fit_r = Rect{ .x = tb.x + tb.w - 62.0, .y = by, .w = 50.0, .h = bh };
@@ -568,7 +573,7 @@ pub fn drawTimeline(
     ui.rect(sh.timeline, theme.palette.card, 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = 0, .y = sh.timeline.y, .w = sh.timeline.w, .h = 1.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
 
-    drawToolbar(ui, in, tl.toolbar, st);
+    drawToolbar(ui, in, tl.toolbar, st, &res);
     drawTrackHeaders(ui, in, tl, proj, &res);
 
     ui.setScissor(tl.tracks_area);
