@@ -196,6 +196,7 @@ const Workstation = struct {
     bg_picker: BgPickerSlot = .{},
     media_picker: BgPickerSlot = .{},
     draft: engine.draft.Draft,
+    base_track_count: usize = 0,
     imported_pool: imported_media.ImportedMediaPool,
     callouts: ?engine.callout_raster.CalloutRasterizer,
     exp_modal: *export_modal.ExportModal,
@@ -235,6 +236,7 @@ const Workstation = struct {
 
         var draft_model = try engine.draft.Draft.fromProject(allocator, &doc.proj, screen.duration_ms);
         errdefer draft_model.deinit();
+        const base_tracks = draft_model.tracks.items.len;
 
         return .{
             .allocator = allocator,
@@ -249,6 +251,7 @@ const Workstation = struct {
             .audio_player = media_engine.AudioPlayer.init(),
             .bg_img = bg_img,
             .draft = draft_model,
+            .base_track_count = base_tracks,
             .imported_pool = imported_media.ImportedMediaPool.init(allocator),
             .callouts = engine.callout_raster.CalloutRasterizer.init(allocator) catch null,
             .exp_modal = exp_modal,
@@ -533,7 +536,7 @@ const Workstation = struct {
             self.audio_player.reset(self.st.t_out_ms);
         }
 
-        const tl = timeline.drawTimeline(ui, bg_in, sh, &self.st.timeline, &self.st.inspector.selection, &self.doc.proj, self.audio_cache, self.screen.duration_ms, &self.st.t_out_ms, total_ms);
+        const tl = timeline.drawTimeline(ui, bg_in, sh, &self.st.timeline, &self.st.inspector.selection, &self.doc.proj, &self.draft, self.base_track_count, self.audio_cache, self.screen.duration_ms, &self.st.t_out_ms, total_ms);
         if (tl.sought) self.audio_player.reset(self.st.t_out_ms);
         if (tl.mutated) self.pending_history = true;
         if (tl.drag_finished and self.pending_history) self.commitHistory();

@@ -24,6 +24,9 @@ pub const DragMode = enum {
     fx_move,
     fx_l,
     fx_r,
+    draft_move,
+    draft_l,
+    draft_r,
 };
 
 pub const ToolMode = enum {
@@ -60,6 +63,7 @@ pub const TimelineState = struct {
     snap_enabled: bool = true,
     fx_menu_open: bool = false,
     drag_mode: DragMode = .none,
+    drag_track_idx: usize = 0,
     drag_idx: usize = 0,
     drag_origin_x: f32 = 0.0,
     drag_orig_start: f64 = 0.0,
@@ -320,8 +324,107 @@ fn resolveDragTarget(st: *const TimelineState, proj: *Project, snap_target: ?f64
         .fx_move => fxDragTarget(proj.fx, st.drag_idx, .move, snap_target),
         .fx_l => fxDragTarget(proj.fx, st.drag_idx, .left, snap_target),
         .fx_r => fxDragTarget(proj.fx, st.drag_idx, .right, snap_target),
-        .none, .scrub => null,
+        .none, .scrub, .draft_move, .draft_l, .draft_r => null,
     };
+}
+
+fn updateDraftDrag(
+    in: *const UiInput,
+    tracks: Rect,
+    st: *TimelineState,
+    draft: *engine.draft.Draft,
+    total_out_ms: f64,
+    res: *TimelineResult,
+) void {
+    if (!in.mouse_down) {
+        st.drag_mode = .none;
+        res.drag_finished = true;
+        return;
+    }
+    if (st.drag_track_idx >= draft.tracks.items.len) return;
+    const tr = &draft.tracks.items[st.drag_track_idx];
+    if (st.drag_idx >= tr.segments.items.len) return;
+    const seg = &tr.segments.items[st.drag_idx];
+
+    const dm = @as(f64, (in.mouse_x - st.drag_origin_x) / @max(1.0, tracks.w * st.zoom)) * @max(1.0, total_out_ms);
+    var s_ms = st.drag_orig_start;
+    var e_ms = st.drag_orig_end;
+    const min_ms: f64 = 150.0;
+    switch (st.drag_mode) {
+        .draft_move => {
+            const len = e_ms - s_ms;
+            s_ms = std.math.clamp(s_ms + dm, 0.0, @max(0.0, total_out_ms - len));
+            e_ms = s_ms + len;
+        },
+        .draft_l => s_ms = std.math.clamp(s_ms + dm, 0.0, e_ms - min_ms),
+        .draft_r => e_ms = std.math.clamp(e_ms + dm, s_ms + min_ms, @max(total_out_ms, e_ms + dm)),
+        else => return,
+    }
+    seg.target_timerange = engine.draft.Timerange.fromMs(s_ms, e_ms);
+    res.mutated = true;
+}
+
+fn drawImportedDraftTracks(
+    ui: *GpuUi,
+    in: *UiInput,
+    headers_col: Rect,
+    tracks_area: Rect,
+    y0: f32,
+    row_h: f32,
+    st: *TimelineState,
+    draft: *engine.draft.Draft,
+    base_count: usize,
+    total_out_ms: f64,
+    res: *TimelineResult,
+) void {
+    var i: usize = base_count;
+    var row_idx: usize = 0;
+    while (i < draft.tracks.items.len) : (row_idx += 1) {
+        const tr = &draft.tracks.items[i];
+        const ry = y0 + @as(f32, @floatFromInt(row_idx)) * row_h;
+        const hdr = Rect{ .x = headers_col.x, .y = ry, .w = headers_col.w - 1.0, .h = row_h };
+        const lane = Rect{ .x = tracks_area.x, .y = ry, .w = tracks_area.w, .h = row_h };
+        const cy = ry + row_h * 0.5;
+
+        const accent = switch (tr.kind) {
+            .audio => theme.palette.emerald,
+            else => theme.palette.rose,
+        };
+        const icon_cp: u21 = switch (tr.kind) {
+            .audio => icons.waveform,
+            else => icons.image,
+        };
+        ui.icon(8.0, cy - 6.0, 12, icon_cp, accent);
+        ui.text(24.0, cy - 5.5, 11, tr.name, if (tr.hidden) theme.palette.dim else theme.palette.fg);
+        ui.rect(.{ .x = 0, .y = ry, .w = headers_col.w + tracks_area.w, .h = 1.0 }, theme.palette.border_subtle, 0.0, theme.palette.transparent, 0.0, 0.0);
+
+        const del_btn = Rect{ .x = hdr.x + hdr.w - 20.0, .y = cy - 8.0, .w = 16.0, .h = 16.0 };
+        if (widgets.iconButton(ui, in, del_btn, icons.trash, 10, .ghost)) {
+            var removed = draft.tracks.orderedRemove(i);
+            removed.deinit(draft.allocator);
+            res.mutated = true;
+            continue;
+        }
+
+        ui.setScissor(lane);
+        for (tr.segments.items, 0..) |seg, si| {
+            const s_ms: f64 = @as(f64, @floatFromInt(seg.target_timerange.start)) / 1000.0;
+            const e_ms: f64 = @as(f64, @floatFromInt(seg.target_timerange.end())) / 1000.0;
+            const sx = msToX(lane, st.zoom, st.scroll_x, s_ms, total_out_ms);
+            const ex = msToX(lane, st.zoom, st.scroll_x, e_ms, total_out_ms);
+            const r = Rect{ .x = sx, .y = lane.y + 3.0, .w = @max(22.0, ex - sx), .h = @max(8.0, lane.h - 6.0) };
+            ui.rect(r, theme.hex("f43f5e", if (tr.hidden) 0.12 else 0.30), 5.0, accent, 1.0, 0.0);
+            ui.text(r.x + 6.0, r.y + (r.h - 10.0) * 0.5, 10, tr.name, theme.palette.fg);
+
+            if (in.clicked(r)) {
+                st.drag_track_idx = i;
+                const mode: DragMode = if (in.mouse_x <= r.x + 8.0) .draft_l else if (in.mouse_x >= r.x + r.w - 8.0) .draft_r else .draft_move;
+                startSegmentDrag(in, st, mode, si, s_ms, e_ms);
+            }
+        }
+        ui.setScissor(null);
+        i += 1;
+    }
 }
 
 fn clipOutputOffsetMs(clips: []const engine.project.Clip, idx: usize, at_end: bool) f64 {
@@ -554,6 +657,8 @@ pub fn drawTimeline(
     st: *TimelineState,
     sel: *inspector.Selection,
     proj: *Project,
+    draft_opt: ?*engine.draft.Draft,
+    base_track_count: usize,
     audio_cache: ?*const media_engine.AudioCache,
     src_dur_ms: f64,
     t_out_ms: *f64,
@@ -573,33 +678,62 @@ pub fn drawTimeline(
     ui.rect(sh.timeline, theme.palette.card, 0.0, theme.palette.transparent, 0.0, 0.0);
     ui.rect(.{ .x = 0, .y = sh.timeline.y, .w = sh.timeline.w, .h = 1.0 }, theme.palette.border, 0.0, theme.palette.transparent, 0.0, 0.0);
 
+    const extra_count: usize = if (draft_opt) |d| (if (d.tracks.items.len > base_track_count) d.tracks.items.len - base_track_count else 0) else 0;
+    const extra_row_h: f32 = if (extra_count > 0) @min(26.0, @floor((tl.tracks_area.h - layout.tl_ruler_h) * 0.42 / @as(f32, @floatFromInt(extra_count)))) else 0.0;
+    const extra_total_h: f32 = extra_row_h * @as(f32, @floatFromInt(extra_count));
+
+    var eff_tl = tl;
+    if (extra_total_h > 0.0) {
+        const rem_h = @max(40.0, (tl.tracks_area.h - layout.tl_ruler_h) - extra_total_h);
+        const y0 = tl.ruler.y + tl.ruler.h + extra_total_h;
+        const ch = @floor(rem_h * 0.28);
+        const mh = @floor(rem_h * 0.26);
+        const fh = @floor(rem_h * 0.24);
+        eff_tl.lane_clips = .{ .x = tl.tracks_area.x, .y = y0, .w = tl.tracks_area.w, .h = ch };
+        eff_tl.lane_motion = .{ .x = tl.tracks_area.x, .y = y0 + ch, .w = tl.tracks_area.w, .h = mh };
+        eff_tl.lane_fx = .{ .x = tl.tracks_area.x, .y = y0 + ch + mh, .w = tl.tracks_area.w, .h = fh };
+        eff_tl.lane_audio = .{ .x = tl.tracks_area.x, .y = y0 + ch + mh + fh, .w = tl.tracks_area.w, .h = @max(8.0, rem_h - ch - mh - fh) };
+    }
+
     drawToolbar(ui, in, tl.toolbar, st, &res);
-    drawTrackHeaders(ui, in, tl, proj, &res);
+    drawTrackHeaders(ui, in, eff_tl, proj, &res);
 
     ui.setScissor(tl.tracks_area);
     ui.rect(tl.tracks_area, theme.palette.bg, 0.0, theme.palette.transparent, 0.0, 0.0);
     drawRuler(ui, in, tl.ruler, st, t_out_ms, total_out_ms, &res);
 
     const playhead_src_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, t_out_ms.*) orelse 0.0;
-    updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, total_out_ms, playhead_src_ms, t_out_ms, &res);
+    if (st.drag_mode == .draft_move or st.drag_mode == .draft_l or st.drag_mode == .draft_r) {
+        if (draft_opt) |d| updateDraftDrag(in, tl.tracks_area, st, d, total_out_ms, &res);
+    } else {
+        updateActiveDrag(in, tl.tracks_area, st, proj, src_dur_ms, total_out_ms, playhead_src_ms, t_out_ms, &res);
+    }
 
-    drawClipsLane(ui, in, tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
-    drawMotionLane(ui, in, tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);
-    drawFxLane(ui, in, tl.lane_fx, st, sel, proj, src_dur_ms, total_out_ms, &res);
-    drawWaveformLane(ui, tl.lane_audio, st, proj.audio, audio_cache);
+    drawClipsLane(ui, in, eff_tl.lane_clips, st, sel, proj, src_dur_ms, total_out_ms, &res);
+    drawMotionLane(ui, in, eff_tl.lane_motion, st, sel, proj, src_dur_ms, t_out_ms, total_out_ms, &res);
+    drawFxLane(ui, in, eff_tl.lane_fx, st, sel, proj, src_dur_ms, total_out_ms, &res);
+    drawWaveformLane(ui, eff_tl.lane_audio, st, proj.audio, audio_cache);
+    ui.setScissor(null);
 
+    if (extra_count > 0) {
+        if (draft_opt) |d| {
+            drawImportedDraftTracks(ui, in, tl.headers_col, tl.tracks_area, tl.ruler.y + tl.ruler.h, extra_row_h, st, d, base_track_count, total_out_ms, &res);
+        }
+    }
+
+    ui.setScissor(tl.tracks_area);
     // Empty-lane right-click opens that track's own context menu at the cursor timestamp
     if (res.right_clicked == .none and res.track_menu == .none and in.rightClicked(tl.tracks_area)) {
         const out_ms = xToMs(tl.tracks_area, st.zoom, st.scroll_x, in.mouse_x, total_out_ms);
         res.track_menu_out_ms = out_ms;
         res.track_menu_src_ms = engine.eval.mapOutputToSourceMs(proj.clips, src_dur_ms, out_ms) orelse out_ms;
-        if (tl.lane_clips.contains(in.mouse_x, in.mouse_y)) {
+        if (eff_tl.lane_clips.contains(in.mouse_x, in.mouse_y)) {
             res.track_menu = .clips;
-        } else if (tl.lane_motion.contains(in.mouse_x, in.mouse_y)) {
+        } else if (eff_tl.lane_motion.contains(in.mouse_x, in.mouse_y)) {
             res.track_menu = .motion;
-        } else if (tl.lane_fx.contains(in.mouse_x, in.mouse_y)) {
+        } else if (eff_tl.lane_fx.contains(in.mouse_x, in.mouse_y)) {
             res.track_menu = .fx;
-        } else if (tl.lane_audio.contains(in.mouse_x, in.mouse_y)) {
+        } else if (eff_tl.lane_audio.contains(in.mouse_x, in.mouse_y)) {
             res.track_menu = .audio;
         }
     }
@@ -628,7 +762,7 @@ test "timeline handles ruler scrubbing, motion click-insert, and drag-move with 
     // 1. Scrub ruler midpoint -> 50% of 4000ms = 2000ms
     var in = UiInput{ .mouse_x = sh.tl.ruler.x + sh.tl.ruler.w * 0.5, .mouse_y = sh.tl.ruler.y + 10.0, .mouse_down = true, .mouse_pressed = true };
     ui.beginFrame(1280, 720);
-    const r1 = drawTimeline(&ui, &in, sh, &tl_st, &sel, &proj, null, 4000.0, &t_out, 4000.0);
+    const r1 = drawTimeline(&ui, &in, sh, &tl_st, &sel, &proj, null, 0, null, 4000.0, &t_out, 4000.0);
     try std.testing.expect(r1.sought);
     try std.testing.expectApproxEqAbs(@as(f64, 2000.0), t_out, 5.0);
 
@@ -636,7 +770,7 @@ test "timeline handles ruler scrubbing, motion click-insert, and drag-move with 
     tl_st.drag_mode = .none;
     in = .{ .mouse_x = sh.tl.lane_motion.x + sh.tl.lane_motion.w * 0.75, .mouse_y = sh.tl.lane_motion.y + 20.0, .mouse_down = true, .mouse_pressed = true };
     ui.beginFrame(1280, 720);
-    const r2 = drawTimeline(&ui, &in, sh, &tl_st, &sel, &proj, null, 4000.0, &t_out, 4000.0);
+    const r2 = drawTimeline(&ui, &in, sh, &tl_st, &sel, &proj, null, 0, null, 4000.0, &t_out, 4000.0);
     try std.testing.expectEqual(TimelineAction.add_motion_at, r2.action);
     try std.testing.expectApproxEqAbs(@as(f64, 3000.0), tl_st.insert_ms, 5.0);
 }
