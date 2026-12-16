@@ -1,5 +1,22 @@
 const std = @import("std");
 
+/// Extract `.version = "x.y.z"` from build.zig.zon so the binary reports the
+/// same version the release workflow validates against.
+fn packageVersion(b: *std.Build) []const u8 {
+    const zon = b.root.root_dir.handle.readFileAlloc(b.graph.io, "build.zig.zon", b.allocator, .limited(1 << 20)) catch @panic("unable to read build.zig.zon");
+    var lines = std.mem.splitScalar(u8, zon, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (!std.mem.startsWith(u8, trimmed, ".version")) continue;
+        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const rest = std.mem.trim(u8, trimmed[eq + 1 ..], " \t\r,");
+        if (rest.len < 2 or rest[0] != '"') continue;
+        const end = std.mem.indexOfScalarPos(u8, rest, 1, '"') orelse continue;
+        return rest[1..end];
+    }
+    @panic("no .version found in build.zig.zon");
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -84,6 +101,7 @@ pub fn build(b: *std.Build) void {
     if (max_outputs == 0) std.debug.panic("-Dmax-outputs must be at least 1", .{});
     const build_options = b.addOptions();
     build_options.addOption(u32, "max_outputs", max_outputs);
+    build_options.addOption([]const u8, "version", packageVersion(b));
     const build_options_mod = build_options.createModule();
 
     const root_mod = b.createModule(.{
