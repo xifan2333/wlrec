@@ -152,7 +152,7 @@ fn dispatchSubcommand(allocator: std.mem.Allocator, opts: cli.args.CliOptions, s
             return 0;
         },
         .version => {
-            try stdout.writeAll("wlrec 0.1.0 (Wayland zero-copy VAAPI recorder)\n");
+            try stdout.print("wlrec {s} (Wayland zero-copy VAAPI recorder)\n", .{@import("build_options").version});
             return 0;
         },
         .doctor => try handleDoctorSubcommand(allocator, opts.list.json, stdout),
