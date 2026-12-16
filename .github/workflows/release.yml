@@ -51,25 +51,35 @@ jobs:
 
   build-binary:
     needs: meta
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    # Build against Arch's FFmpeg so the binary links the same sonames aur/wlrec-bin users have.
+    container: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v4
-
+      # git must exist before checkout, otherwise checkout falls back to a tarball download.
       - name: Install system dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config wayland-protocols libwayland-dev libwayland-bin \
-            libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev \
-            libpulse-dev libdrm-dev libva-dev libva-drm2
+          pacman -Syu --noconfirm --needed \
+            git wayland wayland-protocols ffmpeg libpulse libdrm libva
+
+      - uses: actions/checkout@v4
 
       - uses: jdx/mise-action@v3
+        with:
+          install_args: zig
 
       - name: Run unit tests
         run: zig build test
 
       - name: Build release binary
         run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+
+      - name: Verify linked libraries
+        run: |
+          readelf -d zig-out/bin/wlrec | grep NEEDED
+          if ldd zig-out/bin/wlrec | grep 'not found'; then
+            echo "Release binary has unresolved shared libraries" >&2
+            exit 1
+          fi
 
       - name: Package release archive
         shell: bash
