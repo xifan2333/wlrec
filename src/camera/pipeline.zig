@@ -32,6 +32,7 @@ pub const CameraConfig = struct {
     output_path: []const u8,
     drm_device_path: ?[*:0]const u8 = null,
     rate_control: common.RateControlProfile = common.RateControlProfile.cqp(23),
+    keyint_secs: u32 = 0,
 };
 
 pub const CameraStats = struct {
@@ -256,6 +257,7 @@ pub const CameraPipeline = struct {
     mjpeg_decoder: ?MjpegDecoder,
     sink: mux.MuxSink,
     rate_control: common.RateControlProfile,
+    keyint_secs: u32,
     stop_ev: common.EventFd,
 
     thread: ?std.Thread = null,
@@ -297,6 +299,7 @@ pub const CameraPipeline = struct {
             .mjpeg_decoder = decoder,
             .sink = sink,
             .rate_control = config.rate_control,
+            .keyint_secs = config.keyint_secs,
             .stop_ev = stop_ev,
         };
         return self;
@@ -394,12 +397,14 @@ pub const CameraPipeline = struct {
 
         const width: u32 = @intCast(sw_frame.*.width);
         const height: u32 = @intCast(sw_frame.*.height);
+        const gop_size: u32 = if (self.keyint_secs > 0) self.capture.fps *| self.keyint_secs else 0;
         var encoder = try encode.VaapiEncoder.initFromFilteredFrame(
             width,
             height,
             &first_hw,
             self.rate_control,
             self.capture.fps,
+            gop_size,
             self.sink.needsGlobalHeader(),
         );
         errdefer encoder.deinit();

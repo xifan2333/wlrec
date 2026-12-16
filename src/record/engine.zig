@@ -33,6 +33,7 @@ pub const RecordConfig = struct {
     qp: u8 = 23,
     qp_explicit: bool = false,
     bitrate: ?u32 = null,
+    keyint_secs: u32 = 0,
     audio_sources: []const []const u8 = &.{},
     audio_bitrate: u32 = audio.default_bitrate_bps,
     paint_cursors: bool = true,
@@ -183,6 +184,7 @@ fn initCameraPipelineIfEnabled(
         .output_path = cam.output,
         .drm_device_path = config.device_path,
         .rate_control = common.RateControlProfile.cqp(config.qp),
+        .keyint_secs = config.keyint_secs,
     }) catch |err| return mapCameraError(err);
     errdefer cp.deinit();
     cp.start() catch |err| return mapCameraError(err);
@@ -334,12 +336,14 @@ fn initFirstFrame(
     errdefer first_out.deinit();
 
     const rc = selectRateControl(config);
+    const gop_size: u32 = if (config.keyint_secs > 0) config.fps *| config.keyint_secs else 0;
     const encoder = encode.VaapiEncoder.initFromFilteredFrame(
         enc_dims.width,
         enc_dims.height,
         &first_out,
         rc,
         config.fps,
+        gop_size,
         global_header,
     ) catch return error.EncoderInitFailed;
 

@@ -42,6 +42,7 @@ pub const VaapiEncoder = struct {
         hw_frames_ctx: *c.AVBufferRef,
         profile: common.RateControlProfile,
         fps: u32,
+        gop_size: u32,
         global_header: bool,
     ) EncoderError!VaapiEncoder {
         try profile.validate();
@@ -64,6 +65,7 @@ pub const VaapiEncoder = struct {
         ctx.*.framerate = c.AVRational{ .num = @intCast(safe_fps), .den = 1 };
         ctx.*.hw_frames_ctx = c.av_buffer_ref(hw_frames_ctx);
         ctx.*.max_b_frames = 0; // Disable B-frames for minimal latency
+        if (gop_size > 0) ctx.*.gop_size = @intCast(gop_size);
         if (global_header) {
             ctx.*.flags |= c.AV_CODEC_FLAG_GLOBAL_HEADER;
         }
@@ -88,10 +90,11 @@ pub const VaapiEncoder = struct {
         frame: *const filter_graph.FilteredFrame,
         profile: common.RateControlProfile,
         fps: u32,
+        gop_size: u32,
         global_header: bool,
     ) EncoderError!VaapiEncoder {
         const hw_ctx = frame.raw_frame.*.hw_frames_ctx orelse return EncoderError.EncoderOpenFailed;
-        return init(width, height, hw_ctx, profile, fps, global_header);
+        return init(width, height, hw_ctx, profile, fps, gop_size, global_header);
     }
 
     pub fn deinit(self: *VaapiEncoder) void {
