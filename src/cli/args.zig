@@ -32,6 +32,7 @@ pub const RecordOptions = struct {
     audio_source_count: usize = 0,
     audio_bitrate: u32 = audio.default_bitrate_bps,
     keyint_secs: u32 = 0,
+    cfr: bool = false,
     duration_secs: u64 = 0,
     paint_cursors: bool = true,
     track_path: ?[]const u8 = null,
@@ -219,6 +220,11 @@ fn parseRecordArgs(opts: *RecordOptions, args: []const []const u8) !bool {
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--cfr")) {
+            opts.cfr = true;
+            i += 1;
+            continue;
+        }
         const part = splitFlagValue(args[i]);
         const val = try consumeFlagValue(part, args, &i);
         try parseRecordFlag(opts, part.flag, val);
@@ -337,6 +343,7 @@ pub fn printUsage(writer: anytype) !void {
         \\  --audio <source>        PulseAudio/PipeWire audio source name; repeatable up to 2 (omit for no audio)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
         \\  --keyint <seconds>      H.264 keyframe interval in seconds; gop_size = fps * seconds (default: encoder)
+        \\  --cfr                   Emit a constant-frame-rate stream, repeating the last frame on idle screens
         \\  --camera <device>       V4L2 camera device path (see `wlrec camera list`; requires --camera-output)
         \\  --camera-output <path>  Independent synced webcam output file (.mp4/.mkv/.flv/.h264; requires --camera)
         \\  --duration <seconds>    Recording duration limit in seconds (0 = unlimited)
@@ -385,6 +392,7 @@ test "parseFromSlice record defaults and options" {
         "-b",         "8000000",
         "--duration", "10",
         "--keyint",   "2",
+        "--cfr",
     };
     const c_opts = try parseFromSlice(&rec_custom);
     try std.testing.expectEqual(Subcommand.record, c_opts.subcommand);
@@ -395,6 +403,7 @@ test "parseFromSlice record defaults and options" {
     try std.testing.expectEqual(@as(?u32, 8_000_000), c_opts.record.bitrate);
     try std.testing.expectEqual(@as(u64, 10), c_opts.record.duration_secs);
     try std.testing.expectEqual(@as(u32, 2), c_opts.record.keyint_secs);
+    try std.testing.expect(c_opts.record.cfr);
 
     const rec_multi = [_][]const u8{
         "wlrec",    "record",
