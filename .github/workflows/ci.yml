@@ -42,19 +42,21 @@ jobs:
     name: build-and-test
     needs: [lint]
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    # Same container as the release build so CI tests the FFmpeg ABI that ships.
+    container: archlinux:base-devel
     steps:
-      - uses: actions/checkout@v6
-
+      # git must exist before checkout, otherwise checkout falls back to a tarball download.
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config wayland-protocols libwayland-dev libwayland-bin \
-            libavcodec-dev libavformat-dev libavfilter-dev libavutil-dev \
-            libpulse-dev libdrm-dev libva-dev libva-drm2
+          pacman -Syu --noconfirm --needed \
+            git wayland wayland-protocols ffmpeg libpulse libdrm libva
+
+      - uses: actions/checkout@v6
 
       - uses: jdx/mise-action@v3
+        with:
+          install_args: zig
 
       - name: Verify Zig formatting
         run: |
