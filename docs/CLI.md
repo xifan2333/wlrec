@@ -72,8 +72,8 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Advanced FFmpeg parameters use dedicated passthrough flags (e.g., `--video-opt key=value`, `--audio-opt key=value`, `--mux-opt key=value`).
 
 ### FFmpeg Passthrough (`--video-opt`, `--audio-opt`, `--mux-opt`)
-- All three flags are repeatable and accept `key=value` (for example `--mux-opt movflags=faststart` or `--audio-opt aac_coder=fast`).
-- Malformed values (missing `=`, empty key, or an overlong key/value) are rejected during CLI parsing with exit code `2`.
+- All three flags are repeatable (up to 32 values per flag) and accept `key=value` (for example `--mux-opt movflags=faststart` or `--audio-opt aac_coder=fast`).
+- Malformed values (missing `=`, empty key, or an overlong key/value over 255 bytes) are rejected during CLI parsing with exit code `2`.
 - Matching keys override wlrec's defaults through the codec or muxer option dictionary (`avcodec_open2` / `avformat_write_header`).
 - Unknown or unconsumed FFmpeg keys are rejected with a clear error instead of being silently ignored, so typos do not go unnoticed.
 - `--video-opt` applies to the screen encoder and camera encoder; `--mux-opt` applies to every configured output container/RTMP header. RTMP sinks retain the options and reapply them after reconnects.

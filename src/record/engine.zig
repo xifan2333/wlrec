@@ -145,6 +145,7 @@ fn mapMuxError(err: mux.MuxError) (RecordError || error{OutOfMemory}) {
         mux.MuxError.InvalidOptionFormat,
         mux.MuxError.OptionTooLong,
         mux.MuxError.DictSetFailed,
+        mux.MuxError.DictCopyFailed,
         mux.MuxError.UnknownOption,
         => error.MuxInitFailed,
         mux.MuxError.PacketWriteFailed,

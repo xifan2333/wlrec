@@ -383,9 +383,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
         \\  --audio <source>        PulseAudio/PipeWire audio source name; repeatable up to 2 (omit for no audio)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
-        \\  --video-opt <k=v>      FFmpeg video encoder option; repeatable (overrides defaults, rejects unknown keys)
-        \\  --audio-opt <k=v>      FFmpeg audio encoder option; repeatable (overrides defaults, rejects unknown keys)
-        \\  --mux-opt <k=v>        FFmpeg muxer/container header option; repeatable (kept across RTMP reconnects)
+        \\  --video-opt <k=v>       FFmpeg video encoder option; repeatable (overrides defaults, rejects unknown keys)
+        \\  --audio-opt <k=v>       FFmpeg audio encoder option; repeatable (overrides defaults, rejects unknown keys)
+        \\  --mux-opt <k=v>         FFmpeg muxer/container header option; repeatable (kept across RTMP reconnects)
         \\  --keyint <seconds>      H.264 keyframe interval in seconds; gop_size = fps * seconds (default: encoder)
         \\  --cfr                   Emit a constant-frame-rate stream, repeating the last frame on idle screens
         \\  --camera <device>       V4L2 camera device path (see `wlrec camera list`; requires --camera-output)

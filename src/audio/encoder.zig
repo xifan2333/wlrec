@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 const pcm = @import("pcm.zig");
+const av_dict = @import("../c/av_dictionary.zig");
 
 const averror_eagain: c_int = -@as(c_int, @backingInt(std.posix.E.AGAIN));
 
@@ -17,7 +18,7 @@ pub const AudioEncoderError = error{
     EncoderOpenFailed,
     SendSamplesFailed,
     ReceivePacketFailed,
-} || common.AvOptionError;
+} || av_dict.AvDictionaryError;
 
 fn configureCodecContext(
     ctx: *c.AVCodecContext,
@@ -75,12 +76,12 @@ pub const AudioEncoder = struct {
         }
 
         configureCodecContext(ctx, bitrate_bps, global_header);
-        var av_opts = try common.buildAvDictionary(audio_opts);
-        defer c.av_dict_free(&av_opts);
-        if (c.avcodec_open2(ctx, codec, &av_opts) < 0) {
+        var av_opts = try av_dict.AvDictionary.init(audio_opts);
+        defer av_opts.deinit();
+        if (!av_opts.openCodec(ctx, codec)) {
             return AudioEncoderError.EncoderOpenFailed;
         }
-        try common.ensureAllConsumed(av_opts, "audio");
+        try av_opts.ensureAllConsumed("audio");
 
         const frame = try allocPlanarFrame(ctx);
         errdefer {
@@ -200,7 +201,7 @@ test "AudioEncoder accepts valid FFmpeg passthrough options and rejects unknown 
 
     const invalid = [_]common.AvOption{.{ .key = "wlrec_unknown_audio_opt", .value = "1" }};
     try std.testing.expectError(
-        common.AvOptionError.UnknownOption,
+        AudioEncoderError.UnknownOption,
         AudioEncoder.init(default_bitrate_bps, true, &invalid),
     );
 }

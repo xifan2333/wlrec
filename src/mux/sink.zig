@@ -3,6 +3,7 @@ const c = @import("c");
 const common = @import("../common/lib.zig");
 const rtmp = @import("rtmp.zig");
 const FileSink = @import("file_worker.zig").FileSink;
+const av_dict = @import("../c/av_dictionary.zig");
 
 pub const interleave_delta_us: i64 = 100_000;
 
@@ -16,7 +17,7 @@ pub const MuxError = error{
     HeaderWriteFailed,
     PacketWriteFailed,
     TrailerWriteFailed,
-} || common.AvOptionError;
+} || av_dict.AvDictionaryError;
 
 pub const MuxStats = struct {
     /// Packets the muxer or RTMP connection accepted without error. This is not a durable-write
@@ -627,7 +628,7 @@ test "MuxSink validates mux options for file and RTMP targets" {
 
     var bad_file = try MuxSink.init(std.testing.allocator, path_z);
     defer bad_file.deinit();
-    try std.testing.expectError(common.AvOptionError.UnknownOption, bad_file.openStreams(ctx, null, &invalid));
+    try std.testing.expectError(MuxError.UnknownOption, bad_file.openStreams(ctx, null, &invalid));
     try std.testing.expect(c.access(path_z.ptr, c.F_OK) != 0);
 
     var good_file = try MuxSink.init(std.testing.allocator, path_z);
@@ -639,7 +640,7 @@ test "MuxSink validates mux options for file and RTMP targets" {
 
     var bad_rtmp = try MuxSink.init(std.testing.allocator, "rtmp://127.0.0.1:19359/live/opts");
     defer bad_rtmp.deinit();
-    try std.testing.expectError(common.AvOptionError.UnknownOption, bad_rtmp.openStreams(ctx, null, &invalid));
+    try std.testing.expectError(MuxError.UnknownOption, bad_rtmp.openStreams(ctx, null, &invalid));
 }
 
 test "MuxSink muxes two independent audio tracks with title metadata into MP4 and rejects FLV" {

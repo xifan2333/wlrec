@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 const filter_graph = @import("filter_graph.zig");
+const av_dict = @import("../c/av_dictionary.zig");
 
 const averror_eagain: c_int = -@as(c_int, @backingInt(std.posix.E.AGAIN));
 
@@ -11,7 +12,7 @@ pub const EncoderError = error{
     EncoderOpenFailed,
     SendFrameFailed,
     ReceivePacketFailed,
-} || common.RateControlError || common.AvOptionError;
+} || common.RateControlError || av_dict.AvDictionaryError;
 
 pub const EncodedPacket = struct {
     pts: i64,
@@ -79,12 +80,12 @@ pub const VaapiEncoder = struct {
 
         try applyRateControl(ctx, profile);
 
-        var av_opts = try common.buildAvDictionary(video_opts);
-        defer c.av_dict_free(&av_opts);
-        if (c.avcodec_open2(ctx, codec, &av_opts) < 0) {
+        var av_opts = try av_dict.AvDictionary.init(video_opts);
+        defer av_opts.deinit();
+        if (!av_opts.openCodec(ctx, codec)) {
             return EncoderError.EncoderOpenFailed;
         }
-        try common.ensureAllConsumed(av_opts, "video");
+        try av_opts.ensureAllConsumed("video");
 
         return .{
             .codec_ctx = ctx,

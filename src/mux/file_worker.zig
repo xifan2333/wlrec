@@ -3,6 +3,7 @@ const c = @import("c");
 const common = @import("../common/lib.zig");
 const sink = @import("sink.zig");
 const pq = @import("packet_queue.zig");
+const av_dict = @import("../c/av_dictionary.zig");
 
 const video_queue_capacity = 512;
 const audio_queue_capacity = 1024;
@@ -313,9 +314,9 @@ pub const FileSink = struct {
         mux_opts: []const common.AvOption,
     ) sink.MuxError!void {
         const ctx = self.fmt_ctx;
-        var av_opts = try common.buildAvDictionary(mux_opts);
-        defer c.av_dict_free(&av_opts);
-        try common.validateFormatOptions(ctx, av_opts);
+        var av_opts = try av_dict.AvDictionary.init(mux_opts);
+        defer av_opts.deinit();
+        try av_opts.validateFormat(ctx);
 
         const v_stream = try registerStream(ctx, video_ctx, true);
 
@@ -337,10 +338,10 @@ pub const FileSink = struct {
         }
         errdefer closeAvio(ctx);
 
-        if (c.avformat_write_header(ctx, &av_opts) < 0) {
+        if (!av_opts.writeHeader(ctx)) {
             return sink.MuxError.HeaderWriteFailed;
         }
-        try common.ensureAllConsumed(av_opts, "mux");
+        try av_opts.ensureAllConsumed("mux");
 
         const worker = try FileWorker.init(
             self.allocator,
