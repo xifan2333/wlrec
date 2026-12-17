@@ -8,12 +8,11 @@ VAAPI encoder, and writes side by side:
 
 - the screen recording,
 - an independently synced webcam track (`--camera` / `--camera-output`),
-- mixed microphone + system audio,
+- microphone and system audio on separate tracks for MP4/MKV or mixed for FLV/RTMP,
 - a protocol-native cursor trajectory sidecar (`--track`).
 
-The cursor trajectory is the part no other Linux recorder ships. It is captured from the
-compositor itself — not guessed from pixels — so downstream tooling can re-create smooth
-zooms, click emphasis and cursor styling without touching the video.
+The compositor supplies cursor movement and hotspot offsets directly. Downstream tools can
+use this data to animate zooms and draw a custom cursor. The sidecar records no button presses.
 
 ## Status
 
@@ -70,8 +69,9 @@ wlrec record \
 Capture a single window instead of an output:
 
 ```sh
-wlrec source list            # note the window id
-wlrec record --source window:0x3a00007 -o window.mp4
+wlrec source list            # copy the window id into window_id below
+window_id=0123456789abcdef0123456789abcdef
+wlrec record --source "window:$window_id" -o window.mp4
 ```
 
 Stream to RTMP while still writing a local copy:
@@ -100,14 +100,14 @@ The full CLI contract lives in [`docs/CLI.md`](docs/CLI.md).
 ```
 
 `x`/`y` are normalised to the captured surface, `px`/`py` are pixels, and `hx`/`hy` are
-the cursor hotspot. Together with a recording of the same take this is enough to
-re-time cursor motion, add click emphasis, or drive auto-zoom on the click hotspots.
+the cursor hotspot within the cursor image.
 
 ## Layout
 
 ```text
 src/capture/   Wayland ext-image-copy-capture + linux-dmabuf capture session
-src/encode/    VAAPI device selection, filter graph, H.264/HEVC encoder
+src/record/    Capture scheduling, frame pacing and recording sessions
+src/encode/    VAAPI device selection, filter graph, H.264 encoder
 src/audio/     PulseAudio capture, PCM ring buffers, AAC encoder
 src/camera/    V4L2 camera capture pipeline
 src/mux/       File workers, RTMP sink, fan-out to multiple outputs
