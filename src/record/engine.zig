@@ -38,6 +38,9 @@ pub const RecordConfig = struct {
     cfr: bool = false,
     audio_sources: []const []const u8 = &.{},
     audio_bitrate: u32 = audio.default_bitrate_bps,
+    video_opts: []const common.AvOption = &.{},
+    audio_opts: []const common.AvOption = &.{},
+    mux_opts: []const common.AvOption = &.{},
     paint_cursors: bool = true,
     track_path: ?[]const u8 = null,
     camera: ?camera.CameraTrackSpec = null,
@@ -192,6 +195,8 @@ fn initCameraPipelineIfEnabled(
         .drm_device_path = config.device_path,
         .rate_control = common.RateControlProfile.cqp(config.qp),
         .keyint_secs = config.keyint_secs,
+        .video_opts = config.video_opts,
+        .mux_opts = config.mux_opts,
     }) catch |err| return mapCameraError(err);
     errdefer cp.deinit();
     cp.start() catch |err| return mapCameraError(err);
@@ -229,7 +234,7 @@ fn initAudioPipelineIfEnabled(
         sink.needsGlobalHeader(),
         mode,
         packet_sink,
-        &.{},
+        config.audio_opts,
     ) catch |err| return mapAudioError(err);
     errdefer ap.deinit();
     ap.start() catch |err| return mapAudioError(err);
@@ -353,7 +358,7 @@ fn initFirstFrame(
         config.fps,
         gop_size,
         global_header,
-        &.{},
+        config.video_opts,
     ) catch return error.EncoderInitFailed;
 
     return .{ .filter = filter, .encoder = encoder, .first_out = first_out };
@@ -605,6 +610,7 @@ fn openFanoutStreams(
     sink: *mux.MuxFanout,
     encoder: *const encode.VaapiEncoder,
     maybe_audio: ?*const audio.AudioPipeline,
+    mux_opts: []const common.AvOption,
 ) !void {
     if (maybe_audio) |ap| {
         var specs: [common.max_audio_sources]mux.AudioTrackSpec = undefined;
@@ -615,9 +621,9 @@ fn openFanoutStreams(
                 .title = ap.laneTitle(i),
             };
         }
-        sink.openStreamsMulti(encoder.codec_ctx, specs[0..count], &.{}) catch |err| return mapMuxError(err);
+        sink.openStreamsMulti(encoder.codec_ctx, specs[0..count], mux_opts) catch |err| return mapMuxError(err);
     } else {
-        sink.openStreamsMulti(encoder.codec_ctx, &.{}, &.{}) catch |err| return mapMuxError(err);
+        sink.openStreamsMulti(encoder.codec_ctx, &.{}, mux_opts) catch |err| return mapMuxError(err);
     }
 }
 
@@ -694,7 +700,7 @@ fn runSessionPipeline(
     defer encoder.deinit();
     stats.frames_captured += 1;
 
-    try openFanoutStreams(sink, &encoder, sidecars.audio_pipeline);
+    try openFanoutStreams(sink, &encoder, sidecars.audio_pipeline, config.mux_opts);
 
     if (clock.start_ns) |ns| {
         if (sidecars.audio_pipeline) |ap| ap.setSessionStartNs(ns);
