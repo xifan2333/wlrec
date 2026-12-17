@@ -71,6 +71,14 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Do not expose FFmpeg-internal encoder names such as `h264_vaapi` as primary CLI values.
 - Advanced FFmpeg parameters use dedicated passthrough flags (e.g., `--video-opt key=value`, `--audio-opt key=value`, `--mux-opt key=value`).
 
+### FFmpeg Passthrough (`--video-opt`, `--audio-opt`, `--mux-opt`)
+- All three flags are repeatable (up to 32 values per flag) and accept `key=value` (for example `--mux-opt movflags=faststart` or `--audio-opt aac_coder=fast`).
+- Malformed values (missing `=`, empty key, or an overlong key/value over 255 bytes) are rejected during CLI parsing with exit code `2`.
+- Matching keys override wlrec's defaults through the codec or muxer option dictionary (`avcodec_open2` / `avformat_write_header`).
+- Unknown or unconsumed FFmpeg keys are rejected with a clear error instead of being silently ignored, so typos do not go unnoticed.
+- `--video-opt` applies to the screen encoder and camera encoder; `--mux-opt` applies to every configured output container/RTMP header. RTMP sinks retain the options and reapply them after reconnects.
+- Because one flag applies to all matching destinations, an option must be supported by every output format in use (for example `flvflags` cannot be combined with an `.mp4` output in the same invocation).
+
 ### Frame Pacing (`--cfr`)
 - `--cfr` emits a constant-frame-rate stream: when the compositor has no new frame, the previous picture is re-sent, so `avg_frame_rate` matches `--fps` exactly.
 - Without it the output is variable frame rate — idle screens emit nothing — which live platforms and some players handle badly (timestamp jitter, stutter).

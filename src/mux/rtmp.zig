@@ -10,6 +10,7 @@ const initial_backoff_ms: u64 = 500;
 const max_backoff_ms: u64 = 4000;
 
 const pq = @import("packet_queue.zig");
+const av_dict = @import("../c/av_dictionary.zig");
 
 pub const StreamKind = pq.StreamKind;
 const QueuedPacket = pq.QueuedPacket;
@@ -95,6 +96,7 @@ pub const RtmpWorker = struct {
     avg_frame_rate: c.AVRational,
     saved_audio_codecpar: ?*c.AVCodecParameters = null,
     audio_src_time_base: c.AVRational = .{ .num = 1, .den = 48_000 },
+    mux_opts: av_dict.AvDictionary = .{},
     queue: RtmpQueue,
 
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -114,9 +116,19 @@ pub const RtmpWorker = struct {
         target: []const u8,
         video_ctx: *const c.AVCodecContext,
         audio_ctx: ?*const c.AVCodecContext,
+        mux_opts: []const common.AvOption,
     ) sink.MuxError!*RtmpWorker {
         const target_z = allocator.dupeSentinel(u8, target, 0) catch return sink.MuxError.OutOfMemory;
         errdefer allocator.free(target_z);
+
+        var owned_opts = try av_dict.AvDictionary.init(mux_opts);
+        errdefer owned_opts.deinit();
+        var probe_ctx: ?*c.AVFormatContext = null;
+        if (c.avformat_alloc_output_context2(&probe_ctx, null, "flv", target_z.ptr) < 0 or probe_ctx == null) {
+            return sink.MuxError.MuxContextAllocFailed;
+        }
+        defer c.avformat_free_context(probe_ctx);
+        try owned_opts.validateFormat(probe_ctx.?);
 
         const video_par = try copyCodecParams(video_ctx);
         errdefer {
@@ -147,6 +159,7 @@ pub const RtmpWorker = struct {
             .avg_frame_rate = video_ctx.*.framerate,
             .saved_audio_codecpar = audio_par,
             .audio_src_time_base = audio_tb,
+            .mux_opts = owned_opts,
             .queue = queue,
         };
         return worker;
@@ -208,6 +221,7 @@ pub const RtmpWorker = struct {
             var ap_opt: ?*c.AVCodecParameters = ap;
             c.avcodec_parameters_free(&ap_opt);
         }
+        self.mux_opts.deinit();
         self.allocator.free(self.target_z);
         self.allocator.destroy(self);
     }
@@ -264,10 +278,14 @@ pub const RtmpWorker = struct {
         if (open_rc < 0) return sink.MuxError.OutputOpenFailed;
         errdefer _ = c.avio_closep(&ctx.*.pb);
 
+        var header_opts = try self.mux_opts.clone();
+        defer header_opts.deinit();
+
         self.io_deadline_ms.store(monotonicMs() + io_timeout_ms, .release);
-        const hdr_rc = c.avformat_write_header(ctx, null);
+        const header_ok = header_opts.writeHeader(ctx);
         self.io_deadline_ms.store(0, .release);
-        if (hdr_rc < 0) return sink.MuxError.HeaderWriteFailed;
+        if (!header_ok) return sink.MuxError.HeaderWriteFailed;
+        try header_opts.ensureAllConsumed("mux");
 
         return .{
             .fmt_ctx = ctx,
@@ -432,7 +450,9 @@ test "RtmpWorker drops overflow packets non-blockingly and interleaves A/V by DT
     var actx_opt: ?*c.AVCodecContext = actx;
     defer c.avcodec_free_context(&actx_opt);
 
-    const worker = try RtmpWorker.init(std.testing.allocator, "rtmp://127.0.0.1:19359/live/test", vctx, actx);
+    const mux_opts = [_]common.AvOption{.{ .key = "flush_packets", .value = "1" }};
+    const worker = try RtmpWorker.init(std.testing.allocator, "rtmp://127.0.0.1:19359/live/test", vctx, actx, &mux_opts);
+    try std.testing.expectEqual(@as(c_int, 1), worker.mux_opts.count());
     defer worker.deinit();
 
     const v_dts = [_]i64{ 0, 40, 100 };
@@ -494,7 +514,7 @@ test "RtmpWorker handles unreachable endpoint without blocking and cleans up" {
     var actx_opt: ?*c.AVCodecContext = actx;
     defer c.avcodec_free_context(&actx_opt);
 
-    const worker = try RtmpWorker.init(std.testing.allocator, "rtmp://127.0.0.1:19359/live/test", ctx, actx);
+    const worker = try RtmpWorker.init(std.testing.allocator, "rtmp://127.0.0.1:19359/live/test", ctx, actx, &.{});
     defer worker.deinit();
 
     try worker.start();

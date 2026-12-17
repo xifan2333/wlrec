@@ -1,6 +1,8 @@
 const std = @import("std");
 const c = @import("c");
+const common = @import("../common/lib.zig");
 const pcm = @import("pcm.zig");
+const av_dict = @import("../c/av_dictionary.zig");
 
 const averror_eagain: c_int = -@as(c_int, @backingInt(std.posix.E.AGAIN));
 
@@ -16,7 +18,7 @@ pub const AudioEncoderError = error{
     EncoderOpenFailed,
     SendSamplesFailed,
     ReceivePacketFailed,
-};
+} || av_dict.AvDictionaryError;
 
 fn configureCodecContext(
     ctx: *c.AVCodecContext,
@@ -58,7 +60,7 @@ pub const AudioEncoder = struct {
     frame: *c.AVFrame,
     scratch_pkt: *c.AVPacket,
 
-    pub fn init(bitrate_bps: u32, global_header: bool) AudioEncoderError!AudioEncoder {
+    pub fn init(bitrate_bps: u32, global_header: bool, audio_opts: []const common.AvOption) AudioEncoderError!AudioEncoder {
         if (bitrate_bps < min_bitrate_bps or bitrate_bps > max_bitrate_bps) {
             return AudioEncoderError.InvalidBitrate;
         }
@@ -74,9 +76,12 @@ pub const AudioEncoder = struct {
         }
 
         configureCodecContext(ctx, bitrate_bps, global_header);
-        if (c.avcodec_open2(ctx, codec, null) < 0) {
+        var av_opts = try av_dict.AvDictionary.init(audio_opts);
+        defer av_opts.deinit();
+        if (!av_opts.openCodec(ctx, codec)) {
             return AudioEncoderError.EncoderOpenFailed;
         }
+        try av_opts.ensureAllConsumed("audio");
 
         const frame = try allocPlanarFrame(ctx);
         errdefer {
@@ -148,9 +153,9 @@ test "AudioEncoder encodes stereo f32 blocks to AAC with global header and flush
     c.av_log_set_level(c.AV_LOG_ERROR);
     defer c.av_log_set_level(prev_log);
 
-    try std.testing.expectError(AudioEncoderError.InvalidBitrate, AudioEncoder.init(0, true));
+    try std.testing.expectError(AudioEncoderError.InvalidBitrate, AudioEncoder.init(0, true, &.{}));
 
-    var enc = try AudioEncoder.init(default_bitrate_bps, true);
+    var enc = try AudioEncoder.init(default_bitrate_bps, true, &.{});
     defer enc.deinit();
 
     try std.testing.expect(enc.codec_ctx.*.extradata_size > 0);
@@ -183,4 +188,20 @@ test "AudioEncoder encodes stereo f32 blocks to AAC with global header and flush
 
     try std.testing.expect(total_packets >= 6);
     try std.testing.expect(total_bytes > 0);
+}
+
+test "AudioEncoder accepts valid FFmpeg passthrough options and rejects unknown keys" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_ERROR);
+    defer c.av_log_set_level(prev_log);
+
+    const valid = [_]common.AvOption{.{ .key = "aac_coder", .value = "fast" }};
+    var enc = try AudioEncoder.init(default_bitrate_bps, true, &valid);
+    defer enc.deinit();
+
+    const invalid = [_]common.AvOption{.{ .key = "wlrec_unknown_audio_opt", .value = "1" }};
+    try std.testing.expectError(
+        AudioEncoderError.UnknownOption,
+        AudioEncoder.init(default_bitrate_bps, true, &invalid),
+    );
 }

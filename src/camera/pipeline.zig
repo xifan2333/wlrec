@@ -33,6 +33,8 @@ pub const CameraConfig = struct {
     drm_device_path: ?[*:0]const u8 = null,
     rate_control: common.RateControlProfile = common.RateControlProfile.cqp(23),
     keyint_secs: u32 = 0,
+    video_opts: []const common.AvOption = &.{},
+    mux_opts: []const common.AvOption = &.{},
 };
 
 pub const CameraStats = struct {
@@ -258,6 +260,8 @@ pub const CameraPipeline = struct {
     sink: mux.MuxSink,
     rate_control: common.RateControlProfile,
     keyint_secs: u32,
+    video_opts: []const common.AvOption,
+    mux_opts: []const common.AvOption,
     stop_ev: common.EventFd,
 
     thread: ?std.Thread = null,
@@ -300,6 +304,8 @@ pub const CameraPipeline = struct {
             .sink = sink,
             .rate_control = config.rate_control,
             .keyint_secs = config.keyint_secs,
+            .video_opts = config.video_opts,
+            .mux_opts = config.mux_opts,
             .stop_ev = stop_ev,
         };
         return self;
@@ -406,10 +412,11 @@ pub const CameraPipeline = struct {
             self.capture.fps,
             gop_size,
             self.sink.needsGlobalHeader(),
+            self.video_opts,
         );
         errdefer encoder.deinit();
 
-        try self.sink.openStreams(encoder.codec_ctx, null);
+        try self.sink.openStreams(encoder.codec_ctx, null, self.mux_opts);
         try encoder.sendFrame(&first_hw);
         if (!self.drainEncoder(&encoder)) return CameraPipelineError.EncodeDrainFailed;
 

@@ -3,6 +3,7 @@ const c = @import("c");
 const common = @import("../common/lib.zig");
 const rtmp = @import("rtmp.zig");
 const FileSink = @import("file_worker.zig").FileSink;
+const av_dict = @import("../c/av_dictionary.zig");
 
 pub const interleave_delta_us: i64 = 100_000;
 
@@ -16,7 +17,7 @@ pub const MuxError = error{
     HeaderWriteFailed,
     PacketWriteFailed,
     TrailerWriteFailed,
-};
+} || av_dict.AvDictionaryError;
 
 pub const MuxStats = struct {
     /// Packets the muxer or RTMP connection accepted without error. This is not a durable-write
@@ -85,8 +86,9 @@ const RtmpSink = struct {
         target_z: [:0]const u8,
         video_ctx: *const c.AVCodecContext,
         audio_ctx: ?*const c.AVCodecContext,
+        mux_opts: []const common.AvOption,
     ) MuxError!void {
-        const worker = try rtmp.RtmpWorker.init(allocator, target_z, video_ctx, audio_ctx);
+        const worker = try rtmp.RtmpWorker.init(allocator, target_z, video_ctx, audio_ctx, mux_opts);
         errdefer worker.deinit();
         try worker.start();
         self.worker = worker;
@@ -185,12 +187,13 @@ pub const MuxSink = struct {
         self: *MuxSink,
         video_ctx: *const c.AVCodecContext,
         audio_ctx: ?*const c.AVCodecContext,
+        mux_opts: []const common.AvOption,
     ) MuxError!void {
         if (audio_ctx) |actx| {
             const tracks = [_]AudioTrackSpec{.{ .codec_ctx = actx }};
-            return self.openStreamsMulti(video_ctx, &tracks);
+            return self.openStreamsMulti(video_ctx, &tracks, mux_opts);
         }
-        return self.openStreamsMulti(video_ctx, &.{});
+        return self.openStreamsMulti(video_ctx, &.{}, mux_opts);
     }
 
     /// Create video and 0..N independent audio streams, open the output, and write the container header.
@@ -198,16 +201,17 @@ pub const MuxSink = struct {
         self: *MuxSink,
         video_ctx: *const c.AVCodecContext,
         audio_tracks: []const AudioTrackSpec,
+        mux_opts: []const common.AvOption,
     ) MuxError!void {
         if (audio_tracks.len > 0 and !self.supportsAudio()) return MuxError.UnsupportedTarget;
         if (audio_tracks.len > 1 and !self.supportsMultiTrackAudio()) return MuxError.UnsupportedTarget;
         if (audio_tracks.len > common.max_audio_sources) return MuxError.UnsupportedTarget;
 
         switch (self.backend) {
-            .file => |*f| try f.openStreamsMulti(self.target_z, video_ctx, audio_tracks),
+            .file => |*f| try f.openStreamsMulti(self.target_z, video_ctx, audio_tracks, mux_opts),
             .rtmp => |*r| {
                 const actx = if (audio_tracks.len == 1) audio_tracks[0].codec_ctx else null;
-                try r.openStreams(self.allocator, self.target_z, video_ctx, actx);
+                try r.openStreams(self.allocator, self.target_z, video_ctx, actx, mux_opts);
             },
         }
     }
@@ -476,7 +480,7 @@ test "MuxSink supportsAudio rejects raw h264 with audio and muxes concurrent A/V
     var raw_sink = try MuxSink.init(std.testing.allocator, h264_path);
     defer raw_sink.deinit();
     try std.testing.expect(!raw_sink.supportsAudio());
-    try std.testing.expectError(MuxError.UnsupportedTarget, raw_sink.openStreams(vctx, actx));
+    try std.testing.expectError(MuxError.UnsupportedTarget, raw_sink.openStreams(vctx, actx, &.{}));
 
     const idr_slice_bytes = [_]u8{ 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0 };
     const aac_frame_bytes = [_]u8{ 0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c };
@@ -491,7 +495,7 @@ test "MuxSink supportsAudio rejects raw h264 with audio and muxes concurrent A/V
 
         var flv_sink = try MuxSink.init(std.testing.allocator, pause_path);
         defer flv_sink.deinit();
-        try flv_sink.openStreams(vctx, actx);
+        try flv_sink.openStreams(vctx, actx, &.{});
 
         const vp = c.av_packet_alloc() orelse return error.OutOfMemory;
         var vp_opt: ?*c.AVPacket = vp;
@@ -546,7 +550,7 @@ test "MuxSink supportsAudio rejects raw h264 with audio and muxes concurrent A/V
         var av_sink = try MuxSink.init(std.testing.allocator, path_slice);
         defer av_sink.deinit();
         try std.testing.expect(av_sink.supportsAudio());
-        try av_sink.openStreams(vctx, actx);
+        try av_sink.openStreams(vctx, actx, &.{});
 
         const audio_thread = try std.Thread.spawn(.{}, sendTestAudioBatch, .{&av_sink});
         try sendTestVideoBatch(&av_sink);
@@ -583,7 +587,7 @@ test "MuxSink writes valid MP4, MKV, FLV, and H264 files with synthetic packets"
         var ctx_opt: ?*c.AVCodecContext = ctx;
         defer c.avcodec_free_context(&ctx_opt);
 
-        try sink.openStreams(ctx, null);
+        try sink.openStreams(ctx, null, &.{});
         try sendTestVideoBatch(&sink);
 
         try sink.finish();
@@ -607,6 +611,38 @@ test "MuxSink writes valid MP4, MKV, FLV, and H264 files with synthetic packets"
     }
 }
 
+test "MuxSink validates mux options for file and RTMP targets" {
+    const prev_log = c.av_log_get_level();
+    c.av_log_set_level(c.AV_LOG_QUIET);
+    defer c.av_log_set_level(prev_log);
+
+    const ctx = try allocTestH264Context(true);
+    var ctx_opt: ?*c.AVCodecContext = ctx;
+    defer c.avcodec_free_context(&ctx_opt);
+
+    const valid = [_]common.AvOption{.{ .key = "movflags", .value = "faststart" }};
+    const invalid = [_]common.AvOption{.{ .key = "wlrec_unknown_mux_opt", .value = "1" }};
+
+    const path_z: [:0]const u8 = "/tmp/wlrec-mux-options-test.mp4";
+    defer _ = c.unlink(path_z.ptr);
+
+    var bad_file = try MuxSink.init(std.testing.allocator, path_z);
+    defer bad_file.deinit();
+    try std.testing.expectError(MuxError.UnknownOption, bad_file.openStreams(ctx, null, &invalid));
+    try std.testing.expect(c.access(path_z.ptr, c.F_OK) != 0);
+
+    var good_file = try MuxSink.init(std.testing.allocator, path_z);
+    defer good_file.deinit();
+    try good_file.openStreams(ctx, null, &valid);
+    try sendTestVideoBatch(&good_file);
+    try good_file.finish();
+    try std.testing.expectEqual(@as(u64, 3), good_file.getStats().packets_written);
+
+    var bad_rtmp = try MuxSink.init(std.testing.allocator, "rtmp://127.0.0.1:19359/live/opts");
+    defer bad_rtmp.deinit();
+    try std.testing.expectError(MuxError.UnknownOption, bad_rtmp.openStreams(ctx, null, &invalid));
+}
+
 test "MuxSink muxes two independent audio tracks with title metadata into MP4 and rejects FLV" {
     var ctxs = try TestAvContexts.init();
     defer ctxs.deinit();
@@ -619,7 +655,7 @@ test "MuxSink muxes two independent audio tracks with title metadata into MP4 an
     var flv_sink = try MuxSink.init(std.testing.allocator, "/tmp/wlrec-mt-reject.flv");
     defer flv_sink.deinit();
     try std.testing.expect(!flv_sink.supportsMultiTrackAudio());
-    try std.testing.expectError(MuxError.UnsupportedTarget, flv_sink.openStreamsMulti(ctxs.video, &tracks));
+    try std.testing.expectError(MuxError.UnsupportedTarget, flv_sink.openStreamsMulti(ctxs.video, &tracks, &.{}));
 
     var rtmp_sink = try MuxSink.init(std.testing.allocator, "rtmp://127.0.0.1/live/mt");
     defer rtmp_sink.deinit();
@@ -632,7 +668,7 @@ test "MuxSink muxes two independent audio tracks with title metadata into MP4 an
         var mp4_sink = try MuxSink.init(std.testing.allocator, path_z);
         defer mp4_sink.deinit();
         try std.testing.expect(mp4_sink.supportsMultiTrackAudio());
-        try mp4_sink.openStreamsMulti(ctxs.video, &tracks);
+        try mp4_sink.openStreamsMulti(ctxs.video, &tracks, &.{});
 
         try sendTestVideoBatch(&mp4_sink);
         for (testAudioSpecs(0)) |spec| {

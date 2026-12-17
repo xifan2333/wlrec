@@ -38,6 +38,12 @@ pub const RecordOptions = struct {
     track_path: ?[]const u8 = null,
     camera_device: ?[]const u8 = null,
     camera_output: ?[]const u8 = null,
+    video_opts: [common.max_av_options]common.AvOption = @splat(.{ .key = "", .value = "" }),
+    video_opt_count: usize = 0,
+    audio_opts: [common.max_av_options]common.AvOption = @splat(.{ .key = "", .value = "" }),
+    audio_opt_count: usize = 0,
+    mux_opts: [common.max_av_options]common.AvOption = @splat(.{ .key = "", .value = "" }),
+    mux_opt_count: usize = 0,
 
     pub fn outputs(self: *const RecordOptions) []const []const u8 {
         if (self.output_count == 0) return &default_outputs;
@@ -46,6 +52,18 @@ pub const RecordOptions = struct {
 
     pub fn audioSources(self: *const RecordOptions) []const []const u8 {
         return self.audio_sources[0..self.audio_source_count];
+    }
+
+    pub fn videoOpts(self: *const RecordOptions) []const common.AvOption {
+        return self.video_opts[0..self.video_opt_count];
+    }
+
+    pub fn audioOpts(self: *const RecordOptions) []const common.AvOption {
+        return self.audio_opts[0..self.audio_opt_count];
+    }
+
+    pub fn muxOpts(self: *const RecordOptions) []const common.AvOption {
+        return self.mux_opts[0..self.mux_opt_count];
     }
 
     pub fn cameraTrack(self: *const RecordOptions) ?camera.CameraTrackSpec {
@@ -75,7 +93,8 @@ pub const CliError = error{
     IncompleteCameraOptions,
     TooManyAudioSources,
     TooManyOutputs,
-};
+    TooManyAvOptions,
+} || common.AvOptionError;
 
 const FlagHandler = *const fn (*RecordOptions, []const u8) CliError!void;
 
@@ -149,6 +168,25 @@ fn setAudio(opts: *RecordOptions, val: []const u8) CliError!void {
     opts.audio_source_count += 1;
 }
 
+fn appendAvOption(storage: []common.AvOption, count: *usize, val: []const u8) CliError!void {
+    const parsed = try common.parseAvOption(val);
+    if (count.* >= storage.len) return error.TooManyAvOptions;
+    storage[count.*] = parsed;
+    count.* += 1;
+}
+
+fn setVideoOpt(opts: *RecordOptions, val: []const u8) CliError!void {
+    return appendAvOption(&opts.video_opts, &opts.video_opt_count, val);
+}
+
+fn setAudioOpt(opts: *RecordOptions, val: []const u8) CliError!void {
+    return appendAvOption(&opts.audio_opts, &opts.audio_opt_count, val);
+}
+
+fn setMuxOpt(opts: *RecordOptions, val: []const u8) CliError!void {
+    return appendAvOption(&opts.mux_opts, &opts.mux_opt_count, val);
+}
+
 fn setAudioBitrate(opts: *RecordOptions, val: []const u8) CliError!void {
     const abr = std.fmt.parseInt(u32, val, 10) catch return error.InvalidNumber;
     if (abr < audio.encoder.min_bitrate_bps or abr > audio.encoder.max_bitrate_bps) {
@@ -173,6 +211,9 @@ const flag_map = std.StaticStringMap(FlagHandler).initComptime(.{
     .{ "--camera-output", setCameraOutput },
     .{ "--audio", setAudio },
     .{ "--audio-bitrate", setAudioBitrate },
+    .{ "--video-opt", setVideoOpt },
+    .{ "--audio-opt", setAudioOpt },
+    .{ "--mux-opt", setMuxOpt },
     .{ "--keyint", setKeyint },
 });
 
@@ -342,6 +383,9 @@ pub fn printUsage(writer: anytype) !void {
         \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
         \\  --audio <source>        PulseAudio/PipeWire audio source name; repeatable up to 2 (omit for no audio)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
+        \\  --video-opt <k=v>       FFmpeg video encoder option; repeatable (overrides defaults, rejects unknown keys)
+        \\  --audio-opt <k=v>       FFmpeg audio encoder option; repeatable (overrides defaults, rejects unknown keys)
+        \\  --mux-opt <k=v>         FFmpeg muxer/container header option; repeatable (kept across RTMP reconnects)
         \\  --keyint <seconds>      H.264 keyframe interval in seconds; gop_size = fps * seconds (default: encoder)
         \\  --cfr                   Emit a constant-frame-rate stream, repeating the last frame on idle screens
         \\  --camera <device>       V4L2 camera device path (see `wlrec camera list`; requires --camera-output)
@@ -483,6 +527,48 @@ test "parseFromSlice audio options" {
         "--audio", "src3",
     };
     try std.testing.expectError(error.TooManyAudioSources, parseFromSlice(&too_many));
+}
+
+test "parseFromSlice collects repeatable FFmpeg passthrough options" {
+    const passthrough_args = [_][]const u8{
+        "wlrec",                                        "record",
+        "--video-opt",                                  "rc_mode=cbr",
+        "--video-opt=x264-params=keyint=60:scenecut=0", "--audio-opt",
+        "aac_coder=fast",                               "--mux-opt=movflags=faststart",
+        "--mux-opt",                                    "flvflags=no_duration_filesize",
+    };
+    const opts = try parseFromSlice(&passthrough_args);
+    try std.testing.expectEqual(@as(usize, 2), opts.record.videoOpts().len);
+    try std.testing.expectEqualStrings("rc_mode", opts.record.videoOpts()[0].key);
+    try std.testing.expectEqualStrings("cbr", opts.record.videoOpts()[0].value);
+    try std.testing.expectEqualStrings("x264-params", opts.record.videoOpts()[1].key);
+    try std.testing.expectEqualStrings("keyint=60:scenecut=0", opts.record.videoOpts()[1].value);
+    try std.testing.expectEqual(@as(usize, 1), opts.record.audioOpts().len);
+    try std.testing.expectEqualStrings("aac_coder", opts.record.audioOpts()[0].key);
+    try std.testing.expectEqualStrings("fast", opts.record.audioOpts()[0].value);
+    try std.testing.expectEqual(@as(usize, 2), opts.record.muxOpts().len);
+    try std.testing.expectEqualStrings("movflags", opts.record.muxOpts()[0].key);
+    try std.testing.expectEqualStrings("faststart", opts.record.muxOpts()[0].value);
+    try std.testing.expectEqualStrings("flvflags", opts.record.muxOpts()[1].key);
+    try std.testing.expectEqualStrings("no_duration_filesize", opts.record.muxOpts()[1].value);
+
+    const bad_format_args = [_][]const u8{ "wlrec", "record", "--video-opt", "profile" };
+    try std.testing.expectError(common.AvOptionError.InvalidOptionFormat, parseFromSlice(&bad_format_args));
+
+    const empty_key_args = [_][]const u8{ "wlrec", "record", "--audio-opt", "=fast" };
+    try std.testing.expectError(common.AvOptionError.InvalidOptionFormat, parseFromSlice(&empty_key_args));
+
+    const empty_inline_args = [_][]const u8{ "wlrec", "record", "--mux-opt=" };
+    try std.testing.expectError(error.MissingOptionValue, parseFromSlice(&empty_inline_args));
+
+    var too_many_args: [2 + (common.max_av_options + 1) * 2][]const u8 = undefined;
+    too_many_args[0] = "wlrec";
+    too_many_args[1] = "record";
+    for (0..common.max_av_options + 1) |i| {
+        too_many_args[2 + i * 2] = "--video-opt";
+        too_many_args[2 + i * 2 + 1] = "aq_mode=1";
+    }
+    try std.testing.expectError(error.TooManyAvOptions, parseFromSlice(&too_many_args));
 }
 
 test "parseFromSlice supports --flag=value, bare booleans, and universal --help" {

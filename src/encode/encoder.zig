@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("c");
 const common = @import("../common/lib.zig");
 const filter_graph = @import("filter_graph.zig");
+const av_dict = @import("../c/av_dictionary.zig");
 
 const averror_eagain: c_int = -@as(c_int, @backingInt(std.posix.E.AGAIN));
 
@@ -11,7 +12,7 @@ pub const EncoderError = error{
     EncoderOpenFailed,
     SendFrameFailed,
     ReceivePacketFailed,
-} || common.RateControlError;
+} || common.RateControlError || av_dict.AvDictionaryError;
 
 pub const EncodedPacket = struct {
     pts: i64,
@@ -44,6 +45,7 @@ pub const VaapiEncoder = struct {
         fps: u32,
         gop_size: u32,
         global_header: bool,
+        video_opts: []const common.AvOption,
     ) EncoderError!VaapiEncoder {
         try profile.validate();
 
@@ -78,9 +80,12 @@ pub const VaapiEncoder = struct {
 
         try applyRateControl(ctx, profile);
 
-        if (c.avcodec_open2(ctx, codec, null) < 0) {
+        var av_opts = try av_dict.AvDictionary.init(video_opts);
+        defer av_opts.deinit();
+        if (!av_opts.openCodec(ctx, codec)) {
             return EncoderError.EncoderOpenFailed;
         }
+        try av_opts.ensureAllConsumed("video");
 
         return .{
             .codec_ctx = ctx,
@@ -98,9 +103,10 @@ pub const VaapiEncoder = struct {
         fps: u32,
         gop_size: u32,
         global_header: bool,
+        video_opts: []const common.AvOption,
     ) EncoderError!VaapiEncoder {
         const hw_ctx = frame.raw_frame.*.hw_frames_ctx orelse return EncoderError.EncoderOpenFailed;
-        return init(width, height, hw_ctx, profile, fps, gop_size, global_header);
+        return init(width, height, hw_ctx, profile, fps, gop_size, global_header, video_opts);
     }
 
     pub fn deinit(self: *VaapiEncoder) void {
