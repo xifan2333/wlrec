@@ -131,11 +131,6 @@ pub const VaapiEncoder = struct {
         if (ret < 0) return EncoderError.SendFrameFailed;
     }
 
-    /// Submit a raw hardware frame, used to repeat the previous picture at a fixed cadence.
-    pub fn sendRawFrame(self: *VaapiEncoder, frame: *const c.AVFrame) EncoderError!void {
-        if (c.avcodec_send_frame(self.codec_ctx, frame) < 0) return EncoderError.SendFrameFailed;
-    }
-
     /// Poll for an encoded H.264 packet. Returns null on EAGAIN or EOF.
     pub fn receivePacket(self: *VaapiEncoder) EncoderError!?EncodedPacket {
         const pkt = c.av_packet_alloc() orelse return EncoderError.ReceivePacketFailed;

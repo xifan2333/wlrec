@@ -19,6 +19,10 @@ pub const FilterError = error{
 pub const FilteredFrame = struct {
     raw_frame: *c.AVFrame,
 
+    pub fn setPts(self: *const FilteredFrame, pts_ms: i64) void {
+        self.raw_frame.*.pts = pts_ms;
+    }
+
     pub fn deinit(self: *FilteredFrame) void {
         var f: ?*c.AVFrame = self.raw_frame;
         c.av_frame_free(&f);
