@@ -410,7 +410,7 @@ pub const CameraPipeline = struct {
         );
         errdefer encoder.deinit();
 
-        try self.sink.openStreams(encoder.codec_ctx, null);
+        try self.sink.openStreams(encoder.codec_ctx, null, &.{});
         try encoder.sendFrame(&first_hw);
         if (!self.drainEncoder(&encoder)) return CameraPipelineError.EncodeDrainFailed;
 

@@ -73,6 +73,23 @@ pub fn ensureAllConsumed(dict: ?*c.AVDictionary, scope: []const u8) AvOptionErro
     if (found) return AvOptionError.UnknownOption;
 }
 
+/// Validate dictionary keys against an FFmpeg output context (including muxer private options)
+/// before opening an output or starting an asynchronous worker.
+pub fn validateFormatOptions(ctx: *c.AVFormatContext, dict: ?*c.AVDictionary) AvOptionError!void {
+    if (dict == null) return;
+    var entry: ?*c.AVDictionaryEntry = null;
+    while (c.av_dict_get(dict, "", entry, c.AV_DICT_IGNORE_SUFFIX)) |next| {
+        entry = next;
+        if (c.av_opt_find(ctx, next.*.key, null, 0, c.AV_OPT_SEARCH_CHILDREN) == null) {
+            std.log.warn("unknown mux option: {s}={s}", .{
+                std.mem.span(next.*.key),
+                std.mem.span(next.*.value),
+            });
+            return AvOptionError.UnknownOption;
+        }
+    }
+}
+
 test "parseAvOption accepts valid key=value pairs and rejects malformed input" {
     const simple = try parseAvOption("profile=high");
     try std.testing.expectEqualStrings("profile", simple.key);
@@ -111,4 +128,19 @@ test "buildAvDictionary populates entries and ensureAllConsumed detects leftover
     defer c.av_dict_free(&dict);
     try std.testing.expectEqual(@as(c_int, 2), c.av_dict_count(dict));
     try std.testing.expectError(AvOptionError.UnknownOption, ensureAllConsumed(dict, "video"));
+}
+
+test "validateFormatOptions accepts muxer options and rejects unknown keys" {
+    var ctx: ?*c.AVFormatContext = null;
+    try std.testing.expectEqual(@as(c_int, 0), c.avformat_alloc_output_context2(&ctx, null, "mp4", "/tmp/probe.mp4"));
+    try std.testing.expect(ctx != null);
+    defer c.avformat_free_context(ctx);
+
+    var valid = try buildAvDictionary(&.{.{ .key = "movflags", .value = "faststart" }});
+    defer c.av_dict_free(&valid);
+    try validateFormatOptions(ctx.?, valid);
+
+    var invalid = try buildAvDictionary(&.{.{ .key = "wlrec_unknown_mux_opt", .value = "1" }});
+    defer c.av_dict_free(&invalid);
+    try std.testing.expectError(AvOptionError.UnknownOption, validateFormatOptions(ctx.?, invalid));
 }

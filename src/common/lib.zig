@@ -12,6 +12,7 @@ pub const max_av_options = av_options.max_av_options;
 pub const parseAvOption = av_options.parseAvOption;
 pub const buildAvDictionary = av_options.buildAvDictionary;
 pub const ensureAllConsumed = av_options.ensureAllConsumed;
+pub const validateFormatOptions = av_options.validateFormatOptions;
 
 pub const EventFd = event_fd.EventFd;
 pub const EventSignal = event_fd.EventSignal;

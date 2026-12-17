@@ -101,12 +101,13 @@ pub const MuxFanout = struct {
         self: *MuxFanout,
         video_ctx: *const c.AVCodecContext,
         audio_ctx: ?*const c.AVCodecContext,
+        mux_opts: []const common.AvOption,
     ) sink.MuxError!void {
         if (audio_ctx) |actx| {
             const tracks = [_]sink.AudioTrackSpec{.{ .codec_ctx = actx }};
-            return self.openStreamsMulti(video_ctx, &tracks);
+            return self.openStreamsMulti(video_ctx, &tracks, mux_opts);
         }
-        return self.openStreamsMulti(video_ctx, &.{});
+        return self.openStreamsMulti(video_ctx, &.{}, mux_opts);
     }
 
     /// Open video and 0..N independent audio tracks across all targets, rolling back on startup error.
@@ -114,6 +115,7 @@ pub const MuxFanout = struct {
         self: *MuxFanout,
         video_ctx: *const c.AVCodecContext,
         audio_tracks: []const sink.AudioTrackSpec,
+        mux_opts: []const common.AvOption,
     ) sink.MuxError!void {
         if (audio_tracks.len > 0 and !self.supportsAudio()) return sink.MuxError.UnsupportedTarget;
         if (audio_tracks.len > 1 and !self.supportsMultiTrackAudio()) return sink.MuxError.UnsupportedTarget;
@@ -129,7 +131,7 @@ pub const MuxFanout = struct {
         }
 
         for (self.slots) |*slot| {
-            try slot.sink.openStreamsMulti(video_ctx, audio_tracks);
+            try slot.sink.openStreamsMulti(video_ctx, audio_tracks, mux_opts);
             opened += 1;
         }
     }
@@ -313,7 +315,7 @@ test "MuxFanout writes multi-container A/V while isolating unreachable RTMP endp
 
     var fanout = try MuxFanout.init(std.testing.allocator, &targets);
     defer fanout.deinit();
-    try fanout.openStreams(vctx, actx);
+    try fanout.openStreams(vctx, actx, &.{});
 
     const audio_thread = try std.Thread.spawn(.{}, sendFanoutAudioBatch, .{&fanout});
     try sendFanoutVideoBatch(&fanout);
@@ -389,7 +391,7 @@ test "MuxFanout allows several raw .h264 outputs and writes identical streams to
     const targets = [_][]const u8{ a_slice, b_slice };
     var fanout = try MuxFanout.init(std.testing.allocator, &targets);
     defer fanout.deinit();
-    try fanout.openStreams(vctx, null);
+    try fanout.openStreams(vctx, null, &.{});
     try sendFanoutVideoBatch(&fanout);
     try fanout.finish();
 
@@ -447,7 +449,7 @@ test "MuxFanout isolates a sink whose target fails with a real I/O error" {
     const targets = [_][]const u8{ ok_slice, bad_slice };
     var fanout = try MuxFanout.init(std.testing.allocator, &targets);
     defer fanout.deinit();
-    try fanout.openStreams(vctx, null);
+    try fanout.openStreams(vctx, null, &.{});
 
     const total: usize = 20;
     const sent: u64 = total;
@@ -520,7 +522,7 @@ test "MuxFanout does not delay sibling sinks while a file target is slow" {
     const targets = [_][]const u8{ slow_z, ok_z };
     var fanout = try MuxFanout.init(std.testing.allocator, &targets);
     defer fanout.deinit();
-    try fanout.openStreams(vctx, null);
+    try fanout.openStreams(vctx, null, &.{});
 
     const total: usize = 12;
     var slowest_ms: u64 = 0;
@@ -839,7 +841,7 @@ fn collectResult(io: std.Io, fanout: *const MuxFanout, paths: *const RtmpPaths, 
 }
 
 /// One fan-out session over [archive.mp4, rtmp A, rtmp B]; receiver B is optionally disturbed mid-stream.
-fn runRtmpScenario(scenario: Scenario) !ScenarioResult {
+fn runRtmpScenario(scenario: Scenario, mux_opts: []const common.AvOption) !ScenarioResult {
     if (!ffmpegAvailable()) return error.SkipZigTest;
 
     const prev_log = c.av_log_get_level();
@@ -861,7 +863,7 @@ fn runRtmpScenario(scenario: Scenario) !ScenarioResult {
     const targets = [_][]const u8{ paths.mp4, paths.url_a, paths.url_b };
     var fanout = try MuxFanout.init(std.testing.allocator, &targets);
     defer fanout.deinit();
-    try fanout.openStreams(codecs.video, codecs.audio);
+    try fanout.openStreams(codecs.video, codecs.audio, mux_opts);
 
     const plan = planFor(scenario);
     try sendBurst(&fanout, 0, warmup_packets, 20);
@@ -886,7 +888,7 @@ fn expectFullDelivery(st: sink.MuxStats, video_sent: u64) !void {
 
 /// Receiver B misbehaves; the archive and receiver A must still get every packet.
 fn expectSiblingsUnaffected(scenario: Scenario) !void {
-    const r = try runRtmpScenario(scenario);
+    const r = try runRtmpScenario(scenario, &.{});
     try expectFullDelivery(r.stats[0], r.video_sent);
     try expectFullDelivery(r.stats[1], r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
@@ -896,7 +898,7 @@ fn expectSiblingsUnaffected(scenario: Scenario) !void {
 }
 
 test "MuxFanout delivers to a container and multiple reachable RTMP endpoints" {
-    const r = try runRtmpScenario(.delivery);
+    const r = try runRtmpScenario(.delivery, &.{});
     for (r.stats) |st| try expectFullDelivery(st, r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_b);
@@ -913,7 +915,8 @@ test "MuxFanout isolates an RTMP endpoint that stalls mid-stream" {
 }
 
 test "MuxFanout reconnects an RTMP endpoint without disturbing its siblings" {
-    const r = try runRtmpScenario(.reconnect);
+    const mux_opts = [_]common.AvOption{.{ .key = "flush_packets", .value = "1" }};
+    const r = try runRtmpScenario(.reconnect, &mux_opts);
     try expectFullDelivery(r.stats[0], r.video_sent);
     try expectFullDelivery(r.stats[1], r.video_sent);
     try std.testing.expectEqual(@as(?u64, r.video_sent), r.frames_a);

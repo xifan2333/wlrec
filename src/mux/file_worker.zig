@@ -310,8 +310,13 @@ pub const FileSink = struct {
         target_z: [:0]const u8,
         video_ctx: *const c.AVCodecContext,
         audio_tracks: []const sink.AudioTrackSpec,
+        mux_opts: []const common.AvOption,
     ) sink.MuxError!void {
         const ctx = self.fmt_ctx;
+        var av_opts = try common.buildAvDictionary(mux_opts);
+        defer c.av_dict_free(&av_opts);
+        try common.validateFormatOptions(ctx, av_opts);
+
         const v_stream = try registerStream(ctx, video_ctx, true);
 
         var a_streams: [common.max_audio_sources]*c.AVStream = undefined;
@@ -332,9 +337,10 @@ pub const FileSink = struct {
         }
         errdefer closeAvio(ctx);
 
-        if (c.avformat_write_header(ctx, null) < 0) {
+        if (c.avformat_write_header(ctx, &av_opts) < 0) {
             return sink.MuxError.HeaderWriteFailed;
         }
+        try common.ensureAllConsumed(av_opts, "mux");
 
         const worker = try FileWorker.init(
             self.allocator,
@@ -475,7 +481,7 @@ test "finish drains every queued packet before the trailer" {
 
     var file_sink = try sink.MuxSink.init(std.testing.allocator, path);
     defer file_sink.deinit();
-    try file_sink.openStreams(vctx, null);
+    try file_sink.openStreams(vctx, null, &.{});
 
     const payload = [_]u8{ 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0 };
     const total: usize = 300;

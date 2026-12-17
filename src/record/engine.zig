@@ -139,6 +139,10 @@ fn mapMuxError(err: mux.MuxError) (RecordError || error{OutOfMemory}) {
         mux.MuxError.CodecParamsCopyFailed,
         mux.MuxError.OutputOpenFailed,
         mux.MuxError.HeaderWriteFailed,
+        mux.MuxError.InvalidOptionFormat,
+        mux.MuxError.OptionTooLong,
+        mux.MuxError.DictSetFailed,
+        mux.MuxError.UnknownOption,
         => error.MuxInitFailed,
         mux.MuxError.PacketWriteFailed,
         mux.MuxError.TrailerWriteFailed,
@@ -611,9 +615,9 @@ fn openFanoutStreams(
                 .title = ap.laneTitle(i),
             };
         }
-        sink.openStreamsMulti(encoder.codec_ctx, specs[0..count]) catch |err| return mapMuxError(err);
+        sink.openStreamsMulti(encoder.codec_ctx, specs[0..count], &.{}) catch |err| return mapMuxError(err);
     } else {
-        sink.openStreamsMulti(encoder.codec_ctx, &.{}) catch |err| return mapMuxError(err);
+        sink.openStreamsMulti(encoder.codec_ctx, &.{}, &.{}) catch |err| return mapMuxError(err);
     }
 }
 
