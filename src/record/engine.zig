@@ -352,8 +352,6 @@ fn initFirstFrame(
     const rc = selectRateControl(config);
     const gop_size: u32 = if (config.keyint_secs > 0) config.fps *| config.keyint_secs else 0;
     const encoder = encode.VaapiEncoder.initFromFilteredFrame(
-        enc_dims.width,
-        enc_dims.height,
         &first_out,
         rc,
         config.fps,

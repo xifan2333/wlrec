@@ -401,12 +401,8 @@ pub const CameraPipeline = struct {
         var first_hw = try filter.upload(sw_frame, pts_ms);
         defer first_hw.deinit();
 
-        const width: u32 = @intCast(sw_frame.*.width);
-        const height: u32 = @intCast(sw_frame.*.height);
         const gop_size: u32 = if (self.keyint_secs > 0) self.capture.fps *| self.keyint_secs else 0;
         var encoder = try encode.VaapiEncoder.initFromFilteredFrame(
-            width,
-            height,
             &first_hw,
             self.rate_control,
             self.capture.fps,
