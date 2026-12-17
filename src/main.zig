@@ -127,6 +127,8 @@ fn handleRecordSubcommand(allocator: std.mem.Allocator, rec_opts: cli.args.Recor
         .qp = rec_opts.qp,
         .qp_explicit = rec_opts.qp_explicit,
         .bitrate = rec_opts.bitrate,
+        .keyint_secs = rec_opts.keyint_secs,
+        .cfr = rec_opts.cfr,
         .audio_sources = rec_opts.audioSources(),
         .audio_bitrate = rec_opts.audio_bitrate,
         .paint_cursors = rec_opts.paint_cursors,

@@ -71,6 +71,19 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Do not expose FFmpeg-internal encoder names such as `h264_vaapi` as primary CLI values.
 - Advanced FFmpeg parameters use dedicated passthrough flags (e.g., `--video-opt key=value`, `--audio-opt key=value`, `--mux-opt key=value`).
 
+### Frame Pacing (`--cfr`)
+- `--cfr` emits a constant-frame-rate stream: when the compositor has no new frame, the previous picture is re-sent, so `avg_frame_rate` matches `--fps` exactly.
+- Without it the output is variable frame rate — idle screens emit nothing — which live platforms and some players handle badly (timestamp jitter, stutter).
+- Repeated frames still count in the encoder loop, so `--keyint` stays aligned with wall-clock seconds.
+
+### Color
+- Captured frames are full-range RGB; the VA-API filter graph converts them to limited-range BT.709 NV12 and the H.264 stream is tagged `tv` / `bt709` (range, matrix, primaries, transfer) so players and streaming transcoders do not expand the range.
+
+### Keyframe Interval (`--keyint`)
+- `--keyint <seconds>` sets the H.264 keyframe interval by fixing `gop_size = fps * seconds` on the encoder; both the screen track and the camera track use it.
+- Omitting it leaves the encoder default. Live platforms typically want 2 seconds so a viewer joining mid-stream gets a picture quickly.
+- `gop_size` counts encoded frames, so under variable frame rate (static screens emit no new frames) the wall-clock spacing drifts above the requested value.
+
 ### Camera Track (`--camera`, `--camera-output`)
 - `--camera <device>` and `--camera-output <path>` must be passed together (passing only one is a usage error, exit code `2`).
 - Captures a V4L2 webcam (`MJPG` preferred, `YUYV` fallback, up to `1280x720@30fps`) into an **independent local video file** (`.mp4`/`.mkv`/`.flv`/`.h264`) encoded with VA-API H.264 (`nv12`, BT.709).

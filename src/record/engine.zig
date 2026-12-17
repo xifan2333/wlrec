@@ -1,4 +1,5 @@
 const std = @import("std");
+const c = @import("c");
 const common = @import("../common/lib.zig");
 const capture = @import("../capture/lib.zig");
 const encode = @import("../encode/lib.zig");
@@ -33,6 +34,8 @@ pub const RecordConfig = struct {
     qp: u8 = 23,
     qp_explicit: bool = false,
     bitrate: ?u32 = null,
+    keyint_secs: u32 = 0,
+    cfr: bool = false,
     audio_sources: []const []const u8 = &.{},
     audio_bitrate: u32 = audio.default_bitrate_bps,
     paint_cursors: bool = true,
@@ -62,6 +65,7 @@ pub const RecordStats = struct {
     camera_frames_encoded: u64 = 0,
     camera_frames_dropped: u64 = 0,
     camera_failed: bool = false,
+    repeated_frames: u64 = 0,
     telemetry_events: u64 = 0,
 };
 
@@ -183,6 +187,7 @@ fn initCameraPipelineIfEnabled(
         .output_path = cam.output,
         .drm_device_path = config.device_path,
         .rate_control = common.RateControlProfile.cqp(config.qp),
+        .keyint_secs = config.keyint_secs,
     }) catch |err| return mapCameraError(err);
     errdefer cp.deinit();
     cp.start() catch |err| return mapCameraError(err);
@@ -334,12 +339,14 @@ fn initFirstFrame(
     errdefer first_out.deinit();
 
     const rc = selectRateControl(config);
+    const gop_size: u32 = if (config.keyint_secs > 0) config.fps *| config.keyint_secs else 0;
     const encoder = encode.VaapiEncoder.initFromFilteredFrame(
         enc_dims.width,
         enc_dims.height,
         &first_out,
         rc,
         config.fps,
+        gop_size,
         global_header,
     ) catch return error.EncoderInitFailed;
 
@@ -360,6 +367,24 @@ const HwVideoPipeline = struct {
     stop_fd: ?std.posix.fd_t,
     deadline_ms: ?u64,
     stats: *RecordStats,
+    cfr: bool,
+    held: ?*c.AVFrame = null,
+
+    fn holdFrame(self: *HwVideoPipeline, src: *const c.AVFrame) void {
+        if (self.held == null) self.held = c.av_frame_alloc();
+        const dst = self.held orelse return;
+        c.av_frame_unref(dst);
+        _ = c.av_frame_ref(dst, src);
+    }
+
+    /// Re-send the most recent frame so a static screen still produces a constant frame rate.
+    fn encodeHeld(self: *HwVideoPipeline, pts_ms: i64) !void {
+        const frame = self.held orelse return;
+        frame.*.pts = pts_ms;
+        self.encoder.sendRawFrame(frame) catch return error.EncodeFailed;
+        try drainEncoderPackets(self.encoder, self.sink, self.stats);
+        self.stats.repeated_frames += 1;
+    }
 
     fn reinitFilter(self: *HwVideoPipeline) encode.FilterError!void {
         const new_filter = try encode.VaapiFilterGraph.init(
@@ -373,7 +398,11 @@ const HwVideoPipeline = struct {
     }
 
     fn captureSlot(self: *HwVideoPipeline, slot_idx: usize) !u64 {
-        return self.session.captureFrame(&self.slots[slot_idx].buffer, self.stop_fd, self.deadline_ms) catch |err| {
+        return self.captureSlotWithDeadline(slot_idx, self.deadline_ms);
+    }
+
+    fn captureSlotWithDeadline(self: *HwVideoPipeline, slot_idx: usize, deadline: ?u64) !u64 {
+        return self.session.captureFrame(&self.slots[slot_idx].buffer, self.stop_fd, deadline) catch |err| {
             if (isGracefulStop(err) or err == capture.CaptureError.BufferConstraints) return err;
             return error.CaptureFailed;
         };
@@ -393,6 +422,7 @@ const HwVideoPipeline = struct {
         defer out_frame.deinit();
 
         self.encoder.sendFrame(&out_frame) catch return error.EncodeFailed;
+        if (self.cfr) self.holdFrame(out_frame.raw_frame);
         try drainEncoderPackets(self.encoder, self.sink, self.stats);
     }
 
@@ -458,6 +488,81 @@ fn driveSession(
             .advance => slot_idx = (slot_idx + 1) % 2,
             .retry => {},
             .stop => break,
+        }
+    }
+    try pipeline.flush();
+}
+
+const CfrStep = union(enum) {
+    repeat,
+    skip,
+    stop,
+    emit: u64,
+};
+
+/// Wait for the next frame up to `capture_deadline`. A timeout means the screen is idle and the
+/// caller should repeat the previous picture; `emit` carries the frame's relative timestamp.
+fn cfrCapture(
+    pipeline: anytype,
+    slot_idx: usize,
+    capture_deadline: u64,
+    next_rel_ns: u64,
+    frame_ns: u64,
+    start_ns: u64,
+    stats: *RecordStats,
+) !CfrStep {
+    const pts_ns = pipeline.captureSlotWithDeadline(slot_idx, capture_deadline) catch |err| switch (err) {
+        error.Timeout => return .repeat,
+        error.BufferConstraints => {
+            try pipeline.rebind();
+            return .skip;
+        },
+        else => {
+            if (isGracefulStop(err)) return .stop;
+            return err;
+        },
+    };
+    if (pts_ns < start_ns) return .skip;
+    const rel_ns = pts_ns - start_ns;
+    // A frame that arrives before the next slot belongs to the frame already emitted.
+    if (rel_ns + frame_ns / 2 < next_rel_ns) return .skip;
+    stats.frames_captured += 1;
+    try pipeline.encodeSlot(slot_idx, @intCast(next_rel_ns / std.time.ns_per_ms));
+    return .{ .emit = rel_ns };
+}
+
+/// Constant-frame-rate driver: capture with a per-frame deadline and repeat the last frame when
+/// the compositor has nothing new, so encoders and live platforms see a fixed cadence.
+fn driveSessionCfr(
+    pipeline: anytype,
+    clock: *common.VfrClock,
+    config: *const RecordConfig,
+    deadline_ms: ?u64,
+    stats: *RecordStats,
+) !void {
+    const fps = if (config.fps == 0) 30 else config.fps;
+    const frame_ns: u64 = std.time.ns_per_s / fps;
+    const start_ns = clock.start_ns orelse 0;
+    // PTS zero was already submitted from the first frame before this loop starts.
+    var next_rel_ns: u64 = frame_ns;
+    var slot_idx: usize = 1;
+
+    while (!shouldStop(stats, config, deadline_ms)) {
+        const target_ms = (start_ns + next_rel_ns) / std.time.ns_per_ms;
+        const capture_deadline: u64 = if (deadline_ms) |dl| @min(dl, target_ms) else target_ms;
+        const step = try cfrCapture(pipeline, slot_idx, capture_deadline, next_rel_ns, frame_ns, start_ns, stats);
+        switch (step) {
+            .repeat => {
+                try pipeline.encodeHeld(@intCast(next_rel_ns / std.time.ns_per_ms));
+                next_rel_ns += frame_ns;
+            },
+            .skip => {},
+            .stop => break,
+            .emit => |rel_ns| {
+                slot_idx = (slot_idx + 1) % 2;
+                next_rel_ns += frame_ns;
+                while (next_rel_ns <= rel_ns) next_rel_ns += frame_ns;
+            },
         }
     }
     try pipeline.flush();
@@ -592,13 +697,6 @@ fn runSessionPipeline(
     // Anchor telemetry origin to VfrClock start before attaching cursor session so t_ms is strictly monotonic.
     if (sidecars.telemetryPtr()) |tw| attachTelemetryToSession(session, tw, clock.start_ns, config.fps);
 
-    {
-        var first_out = init_res.first_out;
-        defer first_out.deinit();
-        encoder.sendFrame(&first_out) catch return error.EncodeFailed;
-    }
-    try drainEncoderPackets(&encoder, sink, stats);
-
     var pipeline = HwVideoPipeline{
         .session = session,
         .device = device,
@@ -613,8 +711,27 @@ fn runSessionPipeline(
         .stop_fd = config.stop_fd,
         .deadline_ms = deadline_ms,
         .stats = stats,
+        .cfr = config.cfr,
     };
-    try driveSession(&pipeline, clock, &config, deadline_ms, stats);
+
+    {
+        var first_out = init_res.first_out;
+        defer first_out.deinit();
+        encoder.sendFrame(&first_out) catch return error.EncodeFailed;
+        // Seed the CFR repeat frame; PTS zero is this frame.
+        if (config.cfr) pipeline.holdFrame(first_out.raw_frame);
+    }
+    try drainEncoderPackets(&encoder, sink, stats);
+    if (config.cfr) {
+        try driveSessionCfr(&pipeline, clock, &config, deadline_ms, stats);
+    } else {
+        try driveSession(&pipeline, clock, &config, deadline_ms, stats);
+    }
+    if (pipeline.held) |h| {
+        var held: ?*c.AVFrame = h;
+        c.av_frame_free(&held);
+        pipeline.held = null;
+    }
 }
 
 fn finishTelemetry(
@@ -764,6 +881,7 @@ test "RecordStats default values and rate control selection" {
 
 const FakeStep = union(enum) {
     frame: u64,
+    timeout,
     constraints,
     interrupted,
     fatal,
@@ -778,13 +896,20 @@ const FakeVideoPipeline = struct {
     encoded_slots: [8]usize = @splat(99),
     encoded_pts_ms: [8]i64 = @splat(-1),
     encoded_count: usize = 0,
+    held_pts_ms: [8]i64 = @splat(-1),
+    held_count: usize = 0,
 
-    fn captureSlot(self: *FakeVideoPipeline, _: usize) !u64 {
+    fn captureSlot(self: *FakeVideoPipeline, slot_idx: usize) !u64 {
+        return self.captureSlotWithDeadline(slot_idx, null);
+    }
+
+    fn captureSlotWithDeadline(self: *FakeVideoPipeline, _: usize, _: ?u64) !u64 {
         if (self.cursor >= self.steps.len) return capture.CaptureError.Interrupted;
         const step = self.steps[self.cursor];
         self.cursor += 1;
         return switch (step) {
             .frame => |pts_ns| pts_ns,
+            .timeout => capture.CaptureError.Timeout,
             .constraints => capture.CaptureError.BufferConstraints,
             .interrupted => capture.CaptureError.Interrupted,
             .fatal => error.CaptureFailed,
@@ -800,6 +925,11 @@ const FakeVideoPipeline = struct {
         self.encoded_slots[self.encoded_count] = slot_idx;
         self.encoded_pts_ms[self.encoded_count] = pts_ms;
         self.encoded_count += 1;
+    }
+
+    fn encodeHeld(self: *FakeVideoPipeline, pts_ms: i64) !void {
+        self.held_pts_ms[self.held_count] = pts_ms;
+        self.held_count += 1;
     }
 
     fn flush(self: *FakeVideoPipeline) !void {
@@ -868,4 +998,34 @@ test "onCursorTelemetry bridges capture cursor events into TelemetryWriter" {
 
     try std.testing.expect(!tw.write_failed);
     try std.testing.expectEqual(@as(u64, 4), tw.events_written);
+}
+
+test "driveSessionCfr advances PTS strictly on early frames and repeats on timeout" {
+    const start_ns: u64 = 1_000_000_000;
+    const ms = std.time.ns_per_ms;
+    // At 30 fps (frame_ns = 33.33 ms):
+    // - 20 ms arrives within half a frame of slot 1 (33 ms) -> emits at 33 ms and MUST advance to 66 ms
+    // - 36 ms arrives before slot 2's window (66 - 16.6 = 50 ms) -> skipped, must not duplicate 33 ms
+    // - 55 ms arrives within slot 2's window -> emits at 66 ms and advances to 99 ms (3 * 33_333_333 ns)
+    // - timeout -> repeats held frame at 99 ms and advances to 133 ms
+    const steps = [_]FakeStep{
+        .{ .frame = start_ns + 20 * ms },
+        .{ .frame = start_ns + 36 * ms },
+        .{ .frame = start_ns + 55 * ms },
+        .timeout,
+        .interrupted,
+    };
+    var fake = FakeVideoPipeline{ .steps = &steps };
+    var clock = common.VfrClock.init(30);
+    _ = clock.registerFrame(start_ns);
+    const cfg = RecordConfig{ .output_paths = &.{"out.flv"}, .fps = 30, .cfr = true };
+    var stats = RecordStats{};
+
+    try driveSessionCfr(&fake, &clock, &cfg, null, &stats);
+
+    try std.testing.expectEqual(@as(usize, 1), fake.flushes);
+    try std.testing.expectEqual(@as(usize, 2), fake.encoded_count);
+    try std.testing.expectEqualSlices(i64, &.{ 33, 66 }, fake.encoded_pts_ms[0..2]);
+    try std.testing.expectEqual(@as(usize, 1), fake.held_count);
+    try std.testing.expectEqualSlices(i64, &.{99}, fake.held_pts_ms[0..1]);
 }

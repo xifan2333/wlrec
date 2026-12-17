@@ -3,6 +3,9 @@ const c = @import("c");
 const common = @import("../common/lib.zig");
 const vaapi_device = @import("vaapi_device.zig");
 
+/// RGB (full range) to NV12 conversion matching the BT.709 limited-range tags the encoder writes.
+const color_conversion_args: [:0]const u8 = "format=nv12:out_color_matrix=bt709:out_range=tv";
+
 pub const FilterError = error{
     GraphAllocFailed,
     InputFilterFailed,
@@ -113,12 +116,12 @@ pub const VaapiFilterGraph = struct {
         scale_ctx.*.hw_device_ctx = c.av_buffer_ref(device.hw_device_ctx);
 
         if (post_t.width == out_width and post_t.height == out_height) {
-            if (c.avfilter_init_str(scale_ctx, "format=nv12") < 0) return FilterError.ScaleFilterFailed;
+            if (c.avfilter_init_str(scale_ctx, color_conversion_args) < 0) return FilterError.ScaleFilterFailed;
             return scale_ctx;
         }
 
-        var args_buf: [64]u8 = undefined;
-        const args_slice = std.fmt.bufPrint(args_buf[0 .. args_buf.len - 1], "w={}:h={}:format=nv12", .{ out_width, out_height }) catch {
+        var args_buf: [128]u8 = undefined;
+        const args_slice = std.fmt.bufPrint(args_buf[0 .. args_buf.len - 1], "w={}:h={}:{s}", .{ out_width, out_height, color_conversion_args }) catch {
             return FilterError.ScaleFilterFailed;
         };
         args_buf[args_slice.len] = 0;

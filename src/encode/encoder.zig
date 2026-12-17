@@ -42,6 +42,7 @@ pub const VaapiEncoder = struct {
         hw_frames_ctx: *c.AVBufferRef,
         profile: common.RateControlProfile,
         fps: u32,
+        gop_size: u32,
         global_header: bool,
     ) EncoderError!VaapiEncoder {
         try profile.validate();
@@ -64,6 +65,13 @@ pub const VaapiEncoder = struct {
         ctx.*.framerate = c.AVRational{ .num = @intCast(safe_fps), .den = 1 };
         ctx.*.hw_frames_ctx = c.av_buffer_ref(hw_frames_ctx);
         ctx.*.max_b_frames = 0; // Disable B-frames for minimal latency
+        // The filter graph emits limited-range BT.709 NV12; tag the VUI to match so players and
+        // streaming transcoders do not expand the range and band gradients.
+        ctx.*.color_range = c.AVCOL_RANGE_MPEG;
+        ctx.*.colorspace = c.AVCOL_SPC_BT709;
+        ctx.*.color_primaries = c.AVCOL_PRI_BT709;
+        ctx.*.color_trc = c.AVCOL_TRC_BT709;
+        if (gop_size > 0) ctx.*.gop_size = @intCast(gop_size);
         if (global_header) {
             ctx.*.flags |= c.AV_CODEC_FLAG_GLOBAL_HEADER;
         }
@@ -88,10 +96,11 @@ pub const VaapiEncoder = struct {
         frame: *const filter_graph.FilteredFrame,
         profile: common.RateControlProfile,
         fps: u32,
+        gop_size: u32,
         global_header: bool,
     ) EncoderError!VaapiEncoder {
         const hw_ctx = frame.raw_frame.*.hw_frames_ctx orelse return EncoderError.EncoderOpenFailed;
-        return init(width, height, hw_ctx, profile, fps, global_header);
+        return init(width, height, hw_ctx, profile, fps, gop_size, global_header);
     }
 
     pub fn deinit(self: *VaapiEncoder) void {
@@ -125,6 +134,11 @@ pub const VaapiEncoder = struct {
         const raw: ?*const c.AVFrame = if (frame) |f| f.raw_frame else null;
         const ret = c.avcodec_send_frame(self.codec_ctx, raw);
         if (ret < 0) return EncoderError.SendFrameFailed;
+    }
+
+    /// Submit a raw hardware frame, used to repeat the previous picture at a fixed cadence.
+    pub fn sendRawFrame(self: *VaapiEncoder, frame: *const c.AVFrame) EncoderError!void {
+        if (c.avcodec_send_frame(self.codec_ctx, frame) < 0) return EncoderError.SendFrameFailed;
     }
 
     /// Poll for an encoded H.264 packet. Returns null on EAGAIN or EOF.
