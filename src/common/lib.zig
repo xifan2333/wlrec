@@ -4,6 +4,14 @@ pub const rate_control = @import("rate_control.zig");
 pub const types = @import("types.zig");
 pub const clock = @import("clock.zig");
 pub const event_fd = @import("event_fd.zig");
+pub const av_options = @import("av_options.zig");
+
+pub const AvOption = av_options.AvOption;
+pub const AvOptionError = av_options.AvOptionError;
+pub const max_av_options = av_options.max_av_options;
+pub const parseAvOption = av_options.parseAvOption;
+pub const buildAvDictionary = av_options.buildAvDictionary;
+pub const ensureAllConsumed = av_options.ensureAllConsumed;
 
 pub const EventFd = event_fd.EventFd;
 pub const EventSignal = event_fd.EventSignal;
