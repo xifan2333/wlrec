@@ -211,6 +211,7 @@ pub const AudioPipeline = struct {
         mode: AudioMode,
         bitrate_bps: u32,
         global_header: bool,
+        audio_opts: []const common.AvOption,
         out_lanes: *[common.max_audio_sources]?EncodedLane,
     ) AudioPipelineError!usize {
         const separate = mode == .separate and sources.len > 1;
@@ -225,7 +226,7 @@ pub const AudioPipeline = struct {
                 const track_slice = [_]*pcm.AudioTrackBuffer{&created[i].?.track};
                 var lane = EncodedLane{
                     .mixer = AudioSessionMixer.init(&track_slice),
-                    .enc = try encoder.AudioEncoder.init(bitrate_bps, global_header),
+                    .enc = try encoder.AudioEncoder.init(bitrate_bps, global_header, audio_opts),
                 };
                 lane.title.set(sources[i]);
                 out_lanes[i] = lane;
@@ -236,7 +237,7 @@ pub const AudioPipeline = struct {
             for (0..sources.len) |i| track_ptrs[i] = &created[i].?.track;
             var lane = EncodedLane{
                 .mixer = AudioSessionMixer.init(track_ptrs[0..sources.len]),
-                .enc = try encoder.AudioEncoder.init(bitrate_bps, global_header),
+                .enc = try encoder.AudioEncoder.init(bitrate_bps, global_header, audio_opts),
             };
             lane.title.set(if (sources.len == 1) sources[0] else "mixed");
             out_lanes[0] = lane;
@@ -252,6 +253,7 @@ pub const AudioPipeline = struct {
         global_header: bool,
         mode: AudioMode,
         packet_sink: AudioPacketSink,
+        audio_opts: []const common.AvOption,
     ) AudioPipelineError!*AudioPipeline {
         if (sources.len == 0 or sources.len > common.max_audio_sources) return AudioPipelineError.InvalidConfig;
 
@@ -271,7 +273,7 @@ pub const AudioPipeline = struct {
         }
 
         var lanes: [common.max_audio_sources]?EncodedLane = @splat(null);
-        const lane_count = try initLanes(created[0..count], sources, mode, bitrate_bps, global_header, &lanes);
+        const lane_count = try initLanes(created[0..count], sources, mode, bitrate_bps, global_header, audio_opts, &lanes);
         errdefer for (lanes[0..lane_count]) |*maybe_lane| {
             if (maybe_lane.*) |*lane| lane.enc.deinit();
         };
@@ -448,10 +450,10 @@ test "AudioSessionMixer + AudioEncoder dual-source silent endpoint resilience an
 
     try std.testing.expectError(
         AudioPipelineError.InvalidConfig,
-        AudioPipeline.init(std.testing.allocator, &.{}, encoder.default_bitrate_bps, true, .mixed, dummy_sink),
+        AudioPipeline.init(std.testing.allocator, &.{}, encoder.default_bitrate_bps, true, .mixed, dummy_sink, &.{}),
     );
 
-    var enc = try encoder.AudioEncoder.init(encoder.default_bitrate_bps, true);
+    var enc = try encoder.AudioEncoder.init(encoder.default_bitrate_bps, true, &.{});
     defer enc.deinit();
 
     var desk = pcm.AudioTrackBuffer{};

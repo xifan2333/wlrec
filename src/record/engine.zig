@@ -225,6 +225,7 @@ fn initAudioPipelineIfEnabled(
         sink.needsGlobalHeader(),
         mode,
         packet_sink,
+        &.{},
     ) catch |err| return mapAudioError(err);
     errdefer ap.deinit();
     ap.start() catch |err| return mapAudioError(err);
@@ -348,6 +349,7 @@ fn initFirstFrame(
         config.fps,
         gop_size,
         global_header,
+        &.{},
     ) catch return error.EncoderInitFailed;
 
     return .{ .filter = filter, .encoder = encoder, .first_out = first_out };

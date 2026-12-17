@@ -406,6 +406,7 @@ pub const CameraPipeline = struct {
             self.capture.fps,
             gop_size,
             self.sink.needsGlobalHeader(),
+            &.{},
         );
         errdefer encoder.deinit();
 
