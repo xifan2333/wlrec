@@ -104,24 +104,19 @@ pub const VaapiEncoder = struct {
     }
 
     fn applyRateControl(ctx: *c.AVCodecContext, profile: common.RateControlProfile) EncoderError!void {
-        const rc_str = profile.getFfmpegRcMode();
-        if (c.av_opt_set(ctx.*.priv_data, "rc_mode", rc_str.ptr, 0) < 0) {
-            return EncoderError.EncoderOpenFailed;
-        }
-
-        switch (profile.mode) {
-            .cqp => {
-                if (c.av_opt_set_int(ctx.*.priv_data, "qp", profile.qp, 0) < 0) {
-                    return EncoderError.EncoderOpenFailed;
-                }
+        const mode: [*:0]const u8 = switch (profile) {
+            .cqp => |qp| blk: {
+                if (c.av_opt_set_int(ctx.*.priv_data, "qp", qp, 0) < 0) return error.EncoderOpenFailed;
+                break :blk "CQP";
             },
-            .vbr, .cbr => {
-                ctx.*.bit_rate = @as(i64, profile.bitrate_kbps) * 1000;
-                ctx.*.rc_max_rate = @as(i64, profile.maxrate_kbps) * 1000;
-                const buf_bits: i64 = @as(i64, profile.bufsize_kb) * 1000 * 8;
-                ctx.*.rc_buffer_size = @intCast(buf_bits);
+            .vbr_kbps => |kbps| blk: {
+                ctx.*.bit_rate = @as(i64, kbps) * 1000;
+                ctx.*.rc_max_rate = @intCast(profile.peakKbps() * 1000);
+                ctx.*.rc_buffer_size = @intCast(profile.bufferBits());
+                break :blk "VBR";
             },
-        }
+        };
+        if (c.av_opt_set(ctx.*.priv_data, "rc_mode", mode, 0) < 0) return error.EncoderOpenFailed;
     }
 
     /// Submit a filtered hardware frame to the encoder. Pass null to flush the encoder.

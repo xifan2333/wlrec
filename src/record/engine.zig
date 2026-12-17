@@ -79,26 +79,15 @@ pub const SurfaceSlot = struct {
 /// Target bitrate for RTMP outputs when --bitrate is not given.
 pub const default_rtmp_bitrate_kbps: u32 = 4500;
 
-/// VBR profile for a target bitrate: the peak is 1.5x the target and the buffer a quarter of it.
-fn vbrProfile(kbps: u32) common.RateControlProfile {
-    const maxrate = kbps + @max(@as(u32, 1), kbps / 2);
-    const bufsize_kb = @max(@as(u32, 1), kbps / 4);
-    return common.RateControlProfile.vbr(kbps, maxrate, bufsize_kb);
-}
-
 pub fn selectRateControl(config: RecordConfig) common.RateControlProfile {
-    if (config.bitrate) |bps| return vbrProfile(@max(@as(u32, 1), bps / 1000));
-    if (config.qp_explicit) return common.RateControlProfile.cqp(config.qp);
-    for (config.output_paths) |path| {
-        if (mux.parseTarget(path)) |target| {
-            if (target.sink_type == .rtmp) {
-                return vbrProfile(default_rtmp_bitrate_kbps);
-            }
-        } else |err| {
-            std.log.debug("target rate-control fallback for {s}: {s}", .{ path, @errorName(err) });
+    if (config.bitrate) |bps| return .{ .vbr_kbps = @max(1, bps / 1000) };
+    if (!config.qp_explicit) {
+        for (config.output_paths) |path| {
+            const target = mux.parseTarget(path) catch continue;
+            if (target.sink_type == .rtmp) return .{ .vbr_kbps = default_rtmp_bitrate_kbps };
         }
     }
-    return common.RateControlProfile.cqp(config.qp);
+    return .{ .cqp = config.qp };
 }
 
 fn createSurfaceSlots(device: *encode.VaapiDevice, session: *capture.CopyCaptureSession, slots: *[2]SurfaceSlot) !void {
@@ -193,7 +182,7 @@ fn initCameraPipelineIfEnabled(
         .device_path = cam.device,
         .output_path = cam.output,
         .drm_device_path = config.device_path,
-        .rate_control = common.RateControlProfile.cqp(config.qp),
+        .rate_control = .{ .cqp = config.qp },
         .keyint_secs = config.keyint_secs,
         .video_opts = config.video_opts,
         .mux_opts = config.mux_opts,
@@ -741,34 +730,35 @@ test "RecordStats default values and rate control selection" {
     try std.testing.expectEqual(false, stats.first_keyframe_seen);
 
     const cqp_rc = selectRateControl(.{ .output_paths = &.{"a.h264"}, .qp = 21 });
-    try std.testing.expectEqual(common.RateControlProfile.Mode.cqp, cqp_rc.mode);
-    try std.testing.expectEqual(@as(u8, 21), cqp_rc.qp);
+    try std.testing.expect(cqp_rc == .cqp);
+    try std.testing.expectEqual(@as(u8, 21), cqp_rc.cqp);
 
     const rtmp_rc = selectRateControl(.{ .output_paths = &.{"rtmp://127.0.0.1/live/key"} });
-    try std.testing.expectEqual(common.RateControlProfile.Mode.vbr, rtmp_rc.mode);
-    try std.testing.expectEqual(@as(u32, 4500), rtmp_rc.bitrate_kbps);
-    try std.testing.expectEqual(@as(u32, 6750), rtmp_rc.maxrate_kbps);
+    try std.testing.expect(rtmp_rc == .vbr_kbps);
+    try std.testing.expectEqual(@as(u32, 4500), rtmp_rc.vbr_kbps);
+    try std.testing.expectEqual(@as(u64, 6750), rtmp_rc.peakKbps());
+    try std.testing.expectEqual(@as(u64, 9_000_000), rtmp_rc.bufferBits());
 
     const mixed_rc = selectRateControl(.{
         .output_paths = &.{ "archive.mp4", "rtmps://127.0.0.1/live/key" },
     });
-    try std.testing.expectEqual(common.RateControlProfile.Mode.vbr, mixed_rc.mode);
-    try std.testing.expectEqual(@as(u32, 4500), mixed_rc.bitrate_kbps);
+    try std.testing.expect(mixed_rc == .vbr_kbps);
+    try std.testing.expectEqual(@as(u32, 4500), mixed_rc.vbr_kbps);
 
     const vbr_rc = selectRateControl(.{
         .output_paths = &.{ "archive.mp4", "rtmp://127.0.0.1/live/key" },
         .bitrate = 6_000_000,
     });
-    try std.testing.expectEqual(common.RateControlProfile.Mode.vbr, vbr_rc.mode);
-    try std.testing.expectEqual(@as(u32, 6000), vbr_rc.bitrate_kbps);
+    try std.testing.expect(vbr_rc == .vbr_kbps);
+    try std.testing.expectEqual(@as(u32, 6000), vbr_rc.vbr_kbps);
 
     const explicit_qp_rc = selectRateControl(.{
         .output_paths = &.{ "archive.mp4", "rtmp://127.0.0.1/live/key" },
         .qp = 23,
         .qp_explicit = true,
     });
-    try std.testing.expectEqual(common.RateControlProfile.Mode.cqp, explicit_qp_rc.mode);
-    try std.testing.expectEqual(@as(u8, 23), explicit_qp_rc.qp);
+    try std.testing.expect(explicit_qp_rc == .cqp);
+    try std.testing.expectEqual(@as(u8, 23), explicit_qp_rc.cqp);
 
     try std.testing.expectEqual(RecordError.UnsupportedTarget, mapMuxError(mux.MuxError.UnsupportedTarget));
     try std.testing.expectEqual(RecordError.MuxInitFailed, mapMuxError(mux.MuxError.OutputOpenFailed));

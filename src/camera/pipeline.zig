@@ -31,7 +31,7 @@ pub const CameraConfig = struct {
     device_path: []const u8,
     output_path: []const u8,
     drm_device_path: ?[*:0]const u8 = null,
-    rate_control: common.RateControlProfile = common.RateControlProfile.cqp(23),
+    rate_control: common.RateControlProfile = .{ .cqp = 23 },
     keyint_secs: u32 = 0,
     video_opts: []const common.AvOption = &.{},
     mux_opts: []const common.AvOption = &.{},
