@@ -22,15 +22,13 @@ wlrec <command> [subcommand] [flags]
 ### Core Verbs
 - `wlrec record [flags]` — Capture and encode video/audio to one or more files or RTMP endpoints.
 - `wlrec doctor [flags]` — Inspect wlroots Wayland protocols (capture, DMA-BUF, optional foreign-toplevel), VAAPI/DRM hardware (required H.264 + optional HEVC/AV1 encode), and audio availability, with actionable hints in text mode. Replaces `probe`.
-- `wlrec version` — Print version and build metadata.
-- `wlrec help [command]` — Print help for the root command or a specific subcommand.
+- `wlrec version` — Print version information.
+- `wlrec help` — Print the command and flag reference.
 
 ### Resource Groups (`<resource> <action>`)
 - `wlrec source list [flags]` — List available capture sources (Wayland outputs, toplevels when supported).
 - `wlrec audio list [flags]` — List available PulseAudio/PipeWire audio sources (marking default monitor and default input).
 - `wlrec camera list [flags]` — List available V4L2 video-capture cameras (filtering metadata nodes, reporting preferred MJPG/YUYV mode).
-
-Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the same `<resource> <action>` pattern.
 
 ---
 
@@ -47,7 +45,7 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
   - `-v`, `--version`
 - **Environment overrides**: Development/hardware overrides stay out of CLI flags (e.g., `WLREC_DRM_DEVICE` overrides the default `/dev/dri/renderD128` render node).
 - **Universal help**: `-h` / `--help` works at any level (`wlrec --help`, `wlrec record --help`, `wlrec audio list --help`).
-- **Repeatable flags**: Only `-o`/`--output`, `--audio`, and FFmpeg option passthrough flags may be repeated. Repeating any other flag is a usage error.
+- **Repeatable flags** — `--output`, `--audio`, and the FFmpeg passthrough flags accumulate values. For scalar settings, the last value wins.
 
 ---
 
@@ -66,10 +64,11 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
   - `window:<id>` — capture a single foreign toplevel window by its 32-char identifier (via `ext-foreign-toplevel-list-v1` + `ext-foreign-toplevel-image-capture-source-manager-v1`).
 - Omitting `--source` captures the default output.
 
-### Video Codecs (`--codec`)
-- Use short, backend-agnostic names: `h264` (default), `hevc`, `av1`.
-- Do not expose FFmpeg-internal encoder names such as `h264_vaapi` as primary CLI values.
-- Advanced FFmpeg parameters use dedicated passthrough flags (e.g., `--video-opt key=value`, `--audio-opt key=value`, `--mux-opt key=value`).
+### Video Encoding (`-q`, `-b`)
+- The screen and camera encoders use VA-API H.264.
+- `-q <0–51>` selects CQP. Local recordings default to QP 23.
+- `-b <bps>` selects VBR. When any output uses RTMP or RTMPS, the screen track defaults to VBR at 4,500,000 bps unless a rate flag is given.
+- The last of `-q` and `-b` selects the screen mode. The camera uses the supplied QP or 23. FFmpeg options can override either encoder's defaults.
 
 ### FFmpeg Passthrough (`--video-opt`, `--audio-opt`, `--mux-opt`)
 - All three flags are repeatable (up to 32 values per flag) and accept `key=value` (for example `--mux-opt movflags=faststart` or `--audio-opt aac_coder=fast`).
@@ -80,12 +79,13 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 - Because one flag applies to all matching destinations, an option must be supported by every output format in use (for example `flvflags` cannot be combined with an `.mp4` output in the same invocation).
 
 ### Frame Pacing (`--cfr`)
-- `--cfr` emits a constant-frame-rate stream: when the compositor has no new frame, the previous picture is re-sent, so `avg_frame_rate` matches `--fps` exactly.
-- Without it the output is variable frame rate — idle screens emit nothing — which live platforms and some players handle badly (timestamp jitter, stutter).
-- Repeated frames still count in the encoder loop, so `--keyint` stays aligned with wall-clock seconds.
+- `--cfr` schedules screen frames at the requested rate. Each timestamp comes from the frame index in milliseconds. If no new picture arrives by the slot deadline, the encoder repeats the last picture.
+- Without `--cfr`, the recorder uses compositor timestamps and caps the frame rate at `--fps`. An idle screen can produce gaps between frames.
 
 ### Color
-- Captured frames are full-range RGB; the VA-API filter graph converts them to limited-range BT.709 NV12 and the H.264 stream is tagged `tv` / `bt709` (range, matrix, primaries, transfer) so players and streaming transcoders do not expand the range.
+- The screen filter converts RGB surfaces to NV12 on the GPU. The H.264 encoder uses color metadata from the first filtered frame. Missing fields can remain unspecified, so playback may depend on player defaults.
+- An RGB matrix and its range cannot describe the NV12 output. The encoder ignores that pair if the filter passes it through.
+- Encoder options can override the tags. Changing a tag does not convert pixels.
 
 ### Keyframe Interval (`--keyint`)
 - `--keyint <seconds>` sets the H.264 keyframe interval by fixing `gop_size = fps * seconds` on the encoder; both the screen track and the camera track use it.
@@ -107,8 +107,6 @@ Future extensions (e.g., `wlrec replay save`, `wlrec config get`) follow the sam
 
 ### Runtime Control (Signals)
 - `SIGINT` / `SIGTERM` — Graceful stop, flush queues, write trailers.
-- `SIGUSR1` — Save replay buffer (when replay mode is implemented).
-- `SIGUSR2` — Pause / resume recording (when implemented).
 
 ---
 

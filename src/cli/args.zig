@@ -376,17 +376,17 @@ pub fn printUsage(writer: anytype) !void {
         \\  --json                 Emit machine-readable JSON output
         \\
         \\Record Options:
-        \\  -o, --output <path>    Output file (.mp4/.mkv/.flv/.h264) or rtmp:// URL; repeatable (default: output.h264)
-        \\  --source <spec>        Capture source: output:<name> or window:<id> (see `wlrec source list`)
-        \\  -f, --fps <num>        Capture framerate (default: 60)
-        \\  -q, --qp <num>          H.264 CQP quantization parameter (default: 23; forces CQP even with rtmp targets)
-        \\  -b, --bitrate <num>     Target VBR bitrate in bps (overrides --qp)
+        \\  -o, --output <path>     Output file (.mp4/.mkv/.flv/.h264) or RTMP/RTMPS URL (repeatable, default: output.h264)
+        \\  --source <spec>         Capture source: output:<name> or window:<id> (see `wlrec source list`)
+        \\  -f, --fps <num>         Capture framerate (default: 60)
+        \\  -q, --qp <num>          H.264 CQP quantizer 0-51 (local default: 23, overrides earlier -b)
+        \\  -b, --bitrate <num>     Target VBR bitrate in bps (RTMP default: 4500000, overrides earlier -q)
         \\  --audio <source>        PulseAudio/PipeWire audio source name; repeatable up to 2 (omit for no audio)
         \\  --audio-bitrate <bps>   Audio AAC bitrate in bps, 32000-512000 (default: 128000)
         \\  --video-opt <k=v>       FFmpeg video encoder option; repeatable (overrides defaults, rejects unknown keys)
         \\  --audio-opt <k=v>       FFmpeg audio encoder option; repeatable (overrides defaults, rejects unknown keys)
         \\  --mux-opt <k=v>         FFmpeg muxer/container header option; repeatable (kept across RTMP reconnects)
-        \\  --keyint <seconds>      H.264 keyframe interval in seconds; gop_size = fps * seconds (default: encoder)
+        \\  --keyint <seconds>      H.264 keyframe interval in seconds, 1-60 (default: encoder)
         \\  --cfr                   Emit a constant-frame-rate stream, repeating the last frame on idle screens
         \\  --camera <device>       V4L2 camera device path (see `wlrec camera list`; requires --camera-output)
         \\  --camera-output <path>  Independent synced webcam output file (.mp4/.mkv/.flv/.h264; requires --camera)

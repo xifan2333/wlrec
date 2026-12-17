@@ -33,8 +33,7 @@ without CPU pixel readback.
 
 ### VaapiEncoder
 
-The hardware `h264_vaapi` / `hevc_vaapi` encoder consuming `AV_PIX_FMT_VAAPI` frames on a variable
-framerate timebase (`VfrClock`) and emitting compressed packets to `MuxSink`.
+The hardware H.264 encoder that consumes GPU-resident frames and sends compressed packets to a MuxSink.
 
 ---
 
@@ -46,13 +45,15 @@ Presentation-timestamp driven variable framerate clock. Converts Wayland monoton
 `presentation_time` into `AVRational` PTS anchored at session start (`t0 = 0`), eliminating
 software frame duplication on static screens while clamping minimum frame intervals to `--fps`.
 
+### CfrClock
+
+A fixed-rate timeline anchored to the first captured frame. Each slot receives a new picture or
+a repeat of the last picture.
+
 ### RateControlProfile
 
-Encoder rate-control policy selected by target sink:
-- **Streaming (`VBR`)**: bounded `maxrate` and `bufsize` so live RTMP streams do not saturate uplink
-  buffers or starve audio.
-- **Local high-quality (`CQP` / `ICQ`)**: constant-quality encoding without artificial bitrate caps.
-- **Strict constant (`CBR`)**: fixed bitrate for ingest endpoints requiring strict CBR.
+The default encoding policy for a video track. CQP specifies a quantizer and lets bitrate vary
+with the picture, while VBR specifies a target bitrate with a peak and buffer limit.
 
 ### AudioRingBuffer
 
