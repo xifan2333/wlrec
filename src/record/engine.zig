@@ -830,6 +830,14 @@ const FakeVideoPipeline = struct {
     held_pts_ms: [8]i64 = @splat(-1),
     held_count: usize = 0,
 
+    fn run(self: *FakeVideoPipeline, config: RecordConfig, start_ns: ?u64) !RecordStats {
+        var clock = common.VfrClock.init(config.fps);
+        if (start_ns) |start| _ = clock.registerFrame(start);
+        var stats = RecordStats{};
+        try driveSession(self, &clock, &config, null, &stats);
+        return stats;
+    }
+
     fn captureSlot(self: *FakeVideoPipeline, _: usize, _: ?u64) !u64 {
         if (self.cursor >= self.steps.len) return capture.CaptureError.Interrupted;
         const step = self.steps[self.cursor];
@@ -873,11 +881,7 @@ test "driveSession alternates slots, retries same slot on BufferConstraints, and
         .{ .frame = 1_060_000_000 }, // 60 ms -> slot 0, pts 60 ms
     };
     var fake = FakeVideoPipeline{ .steps = &steps };
-    var clock = common.VfrClock.init(60);
-    const cfg = RecordConfig{ .output_paths = &.{"out.mp4"}, .max_frames = 3 };
-    var stats = RecordStats{};
-
-    try driveSession(&fake, &clock, &cfg, null, &stats);
+    const stats = try fake.run(.{ .output_paths = &.{"out.mp4"}, .max_frames = 3 }, null);
 
     try std.testing.expectEqual(@as(usize, 1), fake.rebinds);
     try std.testing.expectEqual(@as(usize, 1), fake.flushes);
@@ -894,17 +898,15 @@ test "driveSession flushes on graceful Interrupted/rebind-Interrupted and aborts
         .steps = &rebind_int_steps,
         .rebind_err = capture.CaptureError.Interrupted,
     };
-    var clock = common.VfrClock.init(60);
     const cfg = RecordConfig{ .output_paths = &.{"out.mp4"} };
-    var stats = RecordStats{};
-    try driveSession(&fake_int, &clock, &cfg, null, &stats);
+    _ = try fake_int.run(cfg, null);
     try std.testing.expectEqual(@as(usize, 1), fake_int.rebinds);
     try std.testing.expectEqual(@as(usize, 1), fake_int.flushes);
 
     // Fatal capture error propagates without calling flush.
     const fatal_steps = [_]FakeStep{.fatal};
     var fake_fatal = FakeVideoPipeline{ .steps = &fatal_steps };
-    try std.testing.expectError(error.CaptureFailed, driveSession(&fake_fatal, &clock, &cfg, null, &stats));
+    try std.testing.expectError(error.CaptureFailed, fake_fatal.run(cfg, null));
     try std.testing.expectEqual(@as(usize, 0), fake_fatal.flushes);
 }
 
@@ -935,6 +937,14 @@ test "CFR deadlines allow ready after presentation and respect session end" {
     try std.testing.expectEqual(@as(i64, 3600000), clock.advance());
 }
 
+test "session deadline ends CFR capture without emitting another held frame" {
+    var fake = FakeVideoPipeline{ .steps = &.{.timeout} };
+    var clock = CfrClock{ .start_ns = std.time.ns_per_s, .fps = 30 };
+    try std.testing.expectError(error.Timeout, captureNext(&fake, 1, &clock, 1040));
+    try std.testing.expectEqual(@as(usize, 0), fake.held_count);
+    try std.testing.expectEqual(@as(u64, 1), clock.index);
+}
+
 test "driveSession advances CFR timestamps on early frames and repeats on timeout" {
     const start_ns: u64 = 1_000_000_000;
     const ms = std.time.ns_per_ms;
@@ -948,12 +958,8 @@ test "driveSession advances CFR timestamps on early frames and repeats on timeou
         .interrupted,
     };
     var fake = FakeVideoPipeline{ .steps = &steps };
-    var clock = common.VfrClock.init(30);
-    _ = clock.registerFrame(start_ns);
-    const cfg = RecordConfig{ .output_paths = &.{"out.flv"}, .fps = 30, .cfr = true };
-    var stats = RecordStats{};
-
-    try driveSession(&fake, &clock, &cfg, null, &stats);
+    const stats = try fake.run(.{ .output_paths = &.{"out.flv"}, .fps = 30, .cfr = true }, start_ns);
+    try std.testing.expectEqual(@as(u64, 2), stats.frames_captured);
     try std.testing.expectEqual(@as(usize, 1), fake.rebinds);
 
     try std.testing.expectEqual(@as(usize, 1), fake.flushes);
